@@ -143,6 +143,12 @@ func TestUsageEmptyWorkspace(t *testing.T) {
 	logs := &membershiptest.Logs{}
 	run(t, w.usageLeader(t, logs, usageTimes()))
 	eventually(t, soon, "both reports", func() bool { return w.usageSeq(w.home) > 0 && w.usageSeq(w.team) > 0 })
+	// The seq is taken before the report goes, and the sent line is
+	// logged after its answer: wait for both.
+	eventually(t, soon, "the empty workspace's report sent", func() bool {
+		_, ok := w.fake.UsageSent(App, w.home.String())
+		return ok && len(logs.Lines("contract: usage sent", "workspace="+w.home.String(), "rule_version=wappie-storage/1")) > 0
+	})
 	u, _ := w.fake.UsageSent(App, w.home.String())
 	if len(u.Items) != 0 || u.TotalBytes != 0 || u.RuleVersion != store.UsageRule {
 		t.Fatalf("the empty workspace's report: %v, %d items", u, len(u.Items))
