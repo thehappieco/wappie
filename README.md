@@ -345,12 +345,10 @@ asset, never from a local build); `npm install` in `packages/cli`,
 `node packages/client/test/kit/copy.mjs`. A bump that changes the kit's
 JavaScript changes the reader's PCR0, so the client's pin moves only in a
 reader release. Between reader releases `go.mod` alone may move ahead, for
-the server (kit v0.5.0's platform wrap check and relying party rule, then
-v0.8.0's contract client and THCSEAL envelopes, then v0.10.1's settings part
-and v0.11.0's relink,
-with the client still on v0.3.0); it never trails the client. `TestKitVersionsAgree`
-checks that, and that the client's manifest, its lockfile and every package
-linking it name the same asset.
+the server (it went from v0.5.0 to v0.11.0 with the client on v0.3.0, until
+the reader release after 0.6.1 moved the client to v0.12.0); it never trails
+the client. `TestKitVersionsAgree` checks that, and that the client's
+manifest, its lockfile and every package linking it name the same asset.
 
 Regenerate a fixture deliberately, never as a way to make a test pass (and,
 for the seal and frame fixtures, in the kit as well):
