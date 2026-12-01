@@ -189,3 +189,31 @@ func TestHousekeepingParksExpiredEvents(t *testing.T) {
 		t.Fatalf("the row: %q %v", code, err)
 	}
 }
+
+// The hourly pass deletes the usage reports kept past their 8 hours with
+// the contract and usage off, when no report is sent and the sender's own
+// prune never runs (the platform's decision 0068's ceiling), and keeps the
+// younger ones.
+func TestMaintainOnceTrimsUsageReports(t *testing.T) {
+	pool := pgtest.Fresh(t, migrate.Run)
+	ctx := context.Background()
+	ws := uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO contract_usage_reports (workspace_id, usage_seq, measured_at, body)
+		SELECT $1, s, clock_timestamp() - CASE WHEN s <= 3 THEN $2::interval ELSE $3::interval END, '{}'
+		FROM generate_series(1, 5) s`, ws, store.UsageKeep+time.Minute, store.UsageKeep-time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	logged := &warnings{}
+	a := &app{log: slog.New(logged), pools: &pg.Pools{Live: pool, History: pool, API: pool}}
+	a.maintainOnce(ctx, 30*24*time.Hour, &fakeObjects{})
+	if len(logged.lines) != 0 {
+		t.Fatalf("the pass warned: %q", logged.lines)
+	}
+	reports, err := store.NewContract(pool).UsageReports(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) != 2 || reports[0].Seq != 5 || reports[1].Seq != 4 {
+		t.Fatalf("the pass kept %d reports, want seqs 5 and 4", len(reports))
+	}
+}

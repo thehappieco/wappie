@@ -120,6 +120,14 @@ func (a *app) maintainOnce(ctx context.Context, grace time.Duration, objects obj
 	} else if rows > 0 {
 		a.log.Info("command ledger trimmed", "rows", rows)
 	}
+	// A usage report kept goes past its 8 hours (store.UsageKeep) here too,
+	// whatever the modes: with the reports switched off, or none sent any
+	// more, nothing else deletes the last ones (decision 0068's ceiling).
+	if rows, err := store.NewContract(a.pools.API).TrimUsageReports(ctx); err != nil {
+		a.log.Warn("usage report trim failed", "error", err)
+	} else if rows > 0 {
+		a.log.Info("usage reports trimmed", "rows", rows)
+	}
 	// A pause notice whose resume lost its mark is marked once its number
 	// has been unpaused a minute (DS17), so the person's document and
 	// Wappie's own page say it resumed.
