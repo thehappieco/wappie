@@ -1263,8 +1263,15 @@ feed again; each report of a workspace whose document says `closed`, or
 that no account document names any more, sends its GET. Both `kept`
 answers count as delivered. Each report is kept, written before its PUT
 goes so a lost answer loses no report, at least 8 hours after its
-`measured_at`. Its lines: "contract: usage started", "contract: usage
-stopped", "contract: usage sent" (`workspace`, `usage_seq`,
+`measured_at` (the spec's 15.8), then deleted: by the next send, and by
+every process's hourly maintenance whatever the modes, so the last reports
+go too once the contract, entitlements or usage is off, or nothing is sent
+any more. That holds the platform's decision 0068's ceiling: a report kept
+at most 30 days after a later report of its workspace was sent, or after
+its reports stop. A report named in the basis of a trim order Wappie took
+is to stay until that order's result is recorded (15.8); Wappie takes no
+trim order before E4. Its lines: "contract: usage started", "contract:
+usage stopped", "contract: usage sent" (`workspace`, `usage_seq`,
 `rule_version`, `kept`), WARN "contract: usage refused" (`workspace`,
 `usage_seq`, `code`), WARN "contract: usage not measured" (`workspace`,
 `class`), never a figure.
@@ -1272,7 +1279,9 @@ stopped", "contract: usage sent" (`workspace`, `usage_seq`,
 **Lock order.** `contract_state`, `contract_workspaces` (id order),
 `contract_ent_state`, `contract_ent_docs` (id order): Restart's, the account
 page's hook, a page's and a GET's; a usage measurement locks its own seq row
-alone (`TestCommitEntPageLockOrder`).
+alone (`TestCommitEntPageLockOrder`). The reports kept are deleted in key
+order (`workspace_id`, `usage_seq`), by a send and by the hourly maintenance
+alike (`TestTrimUsageReportsLocksInKeyOrder`).
 
 **Its lines** (INFO unless said; ids, enums and times only, never a figure,
 a label or a document): "contract: entitlements started", "contract:
@@ -1782,5 +1791,5 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | usage invalid | 1 hour | a usage report refused `invalid_request`, before it goes again |
 | usage crossing | 1 minute | a crossing's deadline, past which a report is late |
 | usage after | 10 minutes | a `usage_after`'s deadline, past which a report is late |
-| usage kept | 8 hours | a usage report sent, kept after its `measured_at` |
+| usage kept | 8 hours | a usage report sent, kept after its `measured_at`, then deleted by the next send or the hourly maintenance, whatever the modes (0068) |
 | check usage | 375 minutes | `--check`: a workspace's last usage report, while usage is on |

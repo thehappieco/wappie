@@ -18,7 +18,9 @@ import (
 // hosted number, read from one REPEATABLE READ snapshot that holds no lock
 // on tenants or contract_workspaces, its usage_seq from a row of its own
 // (contract_usage_seq), the cadence's state (contract_usage) and each
-// report sent, kept at least 8 hours. No figure here is ever logged.
+// report sent, kept at least 8 hours and pruned past them at each send and
+// in every hourly maintenance (decision 0068's ceiling). No figure here is
+// ever logged.
 
 // ContractUsageChannel carries a workspace's id when a deletion, a
 // recovery, a purge or a move out of one of its numbers commits (0053's
@@ -29,7 +31,8 @@ const ContractUsageChannel = "wappie_contract_usage"
 const UsageRule = "wappie-storage/1"
 
 // UsageKeep is how long a report sent is kept after its measured_at (the
-// spec's 15.8: the longest an order can name it).
+// spec's 15.8: the longest an order can name it), at least: the next send
+// or hourly maintenance deletes it (TrimUsageReports).
 const UsageKeep = 8 * time.Hour
 
 // usageStatementTimeout bounds one measurement: a timeout sends nothing,
@@ -394,6 +397,32 @@ func (c *Contract) UsageMark(ctx context.Context, ws uuid.UUID, trigger string, 
 	return err
 }
 
+// usageTrimSQL deletes the reports kept past UsageKeep after their
+// measured_at ($1), locking them in key order (workspace_id, usage_seq):
+// waiting on one, it holds no later one, so two of them never cross. It is
+// the one delete of them, the sender's (UsageSending, UsageSent) and the
+// hourly maintenance's (TrimUsageReports); the row a send writes first in
+// its transaction was just measured, never one past UsageKeep.
+//
+// E4: a report named in the basis of a trim order Wappie took stays until
+// that order's result is recorded (the spec's 15.8; decision 0068). Wappie
+// takes no trim order yet, so none is kept past UsageKeep.
+const usageTrimSQL = `DELETE FROM contract_usage_reports r
+	USING (SELECT workspace_id, usage_seq FROM contract_usage_reports WHERE measured_at < clock_timestamp() - $1::interval
+	       ORDER BY workspace_id, usage_seq FOR UPDATE) l
+	WHERE r.workspace_id = l.workspace_id AND r.usage_seq = l.usage_seq`
+
+// TrimUsageReports deletes the reports kept past UsageKeep, whatever the
+// modes: run by every process's hourly maintenance, it keeps the ceiling of
+// the platform's decision 0068 (a report kept at most 30 days after a later
+// one was sent, or after the reports stop) when nothing is sent any more,
+// the contract, entitlements or usage off. A report under UsageKeep old is
+// never deleted (the spec's 15.8). It returns how many went.
+func (c *Contract) TrimUsageReports(ctx context.Context) (int64, error) {
+	tag, err := c.pool.Exec(ctx, usageTrimSQL, UsageKeep)
+	return tag.RowsAffected(), err
+}
+
 // UsageSending keeps a report about to be sent, before its PUT goes, so a
 // report whose answer is lost after the platform took it is kept all the
 // same (the spec's 15.8: an order's basis may name it), and prunes every
@@ -404,7 +433,7 @@ func (c *Contract) UsageSending(ctx context.Context, m UsageMeasure, body []byte
 			VALUES ($1, $2, $3, $4) ON CONFLICT (workspace_id, usage_seq) DO NOTHING`, m.Workspace, m.Seq, m.MeasuredAt, body); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM contract_usage_reports WHERE measured_at < clock_timestamp() - $1::interval`, UsageKeep)
+		_, err := tx.Exec(ctx, usageTrimSQL, UsageKeep)
 		return err
 	})
 }
@@ -441,7 +470,7 @@ func (c *Contract) UsageSent(ctx context.Context, m UsageMeasure, body []byte, k
 			WHERE workspace_id = $1`, m.Workspace, m.Seq, m.MeasuredAt, kept, m.Total, floor, pct, lateTrigger, events); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM contract_usage_reports WHERE measured_at < clock_timestamp() - $1::interval`, UsageKeep)
+		_, err := tx.Exec(ctx, usageTrimSQL, UsageKeep)
 		return err
 	})
 }
