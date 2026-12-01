@@ -17,8 +17,10 @@
 #
 #   scripts/check-reader-inputs.sh [baseline]
 #
-# The baseline defaults to a9b06bc, reader 0.6.1's release commit
-# (2026-11-21). The check began at f7babbe (2026-11-10), main then, which was
+# The baseline defaults to 09bd4a3, the client's kit v0.12.0 bump for the
+# reader release after 0.6.1 (2026-12-01), which differs from reader
+# 0.6.1's release commit a9b06bc (2026-11-21) only in the kit URL that
+# packages/mcp's and packages/mcp-http's locks repeat. The check began at f7babbe (2026-11-10), main then, which was
 # not the image the pilot ran: main already differed from 2b540ba, which
 # reader 0.6.0's measurements name, in packages/mcp-http/enclave/main.mjs
 # (711465a) and deploy/enclave/build.sh (91fab1d). Reader 0.6.1 carries
@@ -27,7 +29,7 @@
 # the repository (CI fetches it).
 set -euo pipefail
 
-base=${1:-a9b06bc8daeedfcec93b1fd9706b9536231ea561}
+base=${1:-09bd4a345b6bc8092c86b03c7df274349c1e7418}
 root=$(git rev-parse --show-toplevel)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

@@ -108,14 +108,14 @@ client-check: client-test client-build ## Verify the public SDK
 
 # The attested reader measures packages/client's build into PCR0
 # (deploy/enclave/Dockerfile), so a change that moves those bytes needs a
-# reader release; this holds them equal to release A's, c9ec561.
-client-dist-check: ## The reader's measured client equals c9ec561's
+# reader release; this holds them equal to 09bd4a3's, the kit v0.12.0 bump.
+client-dist-check: ## The reader's measured client equals 09bd4a3's
 	scripts/check-client-dist.sh
 
 # The rest of the reader image's inputs: packages/mcp and packages/mcp-http
 # as the image keeps them, the attachment workers, nsm-attest (with
 # nsm-timefeed), media-jail and chrony.
-reader-inputs-check: ## The reader's other measured inputs equal reader 0.6.1's (a9b06bc)
+reader-inputs-check: ## The reader's other measured inputs equal 09bd4a3's (the kit v0.12.0 bump)
 	scripts/check-reader-inputs.sh
 
 mcp-check: client-build ## Install and verify the local MCP server
