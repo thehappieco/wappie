@@ -404,9 +404,11 @@ func (c *Contract) UsageMark(ctx context.Context, ws uuid.UUID, trigger string, 
 // hourly maintenance's (TrimUsageReports); the row a send writes first in
 // its transaction was just measured, never one past UsageKeep.
 //
-// E4: a report named in the basis of a trim order Wappie took stays until
-// that order's result is recorded (the spec's 15.8; decision 0068). Wappie
-// takes no trim order yet, so none is kept past UsageKeep.
+// E4: a report named in the basis of a trim order Wappie took is kept with
+// that order's record of judgement (decision 0068: 13 months after its
+// result), and never before its result is recorded (the spec's 15.8).
+// usageTrimSQL must then skip those reports. Wappie takes no trim order yet,
+// so none is kept past UsageKeep.
 const usageTrimSQL = `DELETE FROM contract_usage_reports r
 	USING (SELECT workspace_id, usage_seq FROM contract_usage_reports WHERE measured_at < clock_timestamp() - $1::interval
 	       ORDER BY workspace_id, usage_seq FOR UPDATE) l

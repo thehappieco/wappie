@@ -1269,12 +1269,15 @@ go too once the contract, entitlements or usage is off, or nothing is sent
 any more. That holds the platform's decision 0068's ceiling: a report kept
 at most 30 days after a later report of its workspace was sent, or after
 its reports stop. A report named in the basis of a trim order Wappie took
-is to stay until that order's result is recorded (15.8); Wappie takes no
-trim order before E4. Its lines: "contract: usage started", "contract:
-usage stopped", "contract: usage sent" (`workspace`, `usage_seq`,
-`rule_version`, `kept`), WARN "contract: usage refused" (`workspace`,
-`usage_seq`, `code`), WARN "contract: usage not measured" (`workspace`,
-`class`), never a figure.
+stays with that order's record of judgement (0068: 13 months after its
+result), and at least until that order's result is recorded (15.8); Wappie
+takes no trim order before E4. Its lines: "contract: usage started",
+"contract: usage stopped", "contract: usage sent" (`workspace`,
+`usage_seq`, `rule_version`, `kept`), WARN "contract: usage refused"
+(`workspace`, `usage_seq`, `code`), WARN "contract: usage not measured"
+(`workspace`, `class`), and the hourly maintenance's "usage reports
+trimmed" (`rows`) and WARN "usage report trim failed" (`error`), never a
+figure.
 
 **Lock order.** `contract_state`, `contract_workspaces` (id order),
 `contract_ent_state`, `contract_ent_docs` (id order): Restart's, the account
