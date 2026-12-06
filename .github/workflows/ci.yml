@@ -140,22 +140,23 @@ jobs:
       - run: npm pack --dry-run
         working-directory: packages/client
       # The attested reader's image measures packages/client's build into
-      # PCR0: what it keeps of the client must equal release A's (c9ec561),
-      # or the change needs a reader release. Type-only edits pass. Reader
-      # 0.6.1 (a9b06bc) measures c9ec561's client, so the gate equals the
-      # release's client; 0.6.0 was built from 2b540ba, whose client differs.
-      - name: The reader's measured client is release A's
+      # PCR0: what it keeps of the client must equal 09bd4a3's, the kit
+      # v0.12.0 bump for the reader release after 0.6.1, or the change needs
+      # a reader release. Type-only edits pass. Reader 0.6.1 (a9b06bc)
+      # measures release A's client (c9ec561), on kit v0.3.0.
+      - name: The reader's measured client is the kit v0.12.0 bump's
         run: |
-          git fetch --no-tags --depth=1 origin c9ec561ca2cc669cdec12d5d90523269c3c2396a
-          scripts/check-client-dist.sh c9ec561ca2cc669cdec12d5d90523269c3c2396a
+          git fetch --no-tags --depth=1 origin 09bd4a345b6bc8092c86b03c7df274349c1e7418
+          scripts/check-client-dist.sh 09bd4a345b6bc8092c86b03c7df274349c1e7418
       # The image also measures packages/mcp and packages/mcp-http whole
       # (src/ and test/ pruned), the attachment workers, nsm-attest with
-      # nsm-timefeed, media-jail and chrony. They must equal a9b06bc's, reader
-      # 0.6.1's release commit.
+      # nsm-timefeed, media-jail and chrony. They must equal 09bd4a3's, which
+      # differs from reader 0.6.1's release commit (a9b06bc) only in the mcp
+      # and mcp-http locks' kit URL.
       - name: The reader's other measured inputs are unchanged
         run: |
-          git fetch --no-tags --depth=1 origin a9b06bc8daeedfcec93b1fd9706b9536231ea561
-          scripts/check-reader-inputs.sh a9b06bc8daeedfcec93b1fd9706b9536231ea561
+          git fetch --no-tags --depth=1 origin 09bd4a345b6bc8092c86b03c7df274349c1e7418
+          scripts/check-reader-inputs.sh 09bd4a345b6bc8092c86b03c7df274349c1e7418
       - run: npm ci && npm test
         working-directory: packages/cli
       - run: npm ci && npm test && npm pack --dry-run
