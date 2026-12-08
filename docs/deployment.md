@@ -184,11 +184,14 @@ history-sync request (`RequireFullSync=false` and the upstream history-sync
 settings) and the QR code's client suffix are the same as before, so a new link
 should receive the same recent history. Check this on the first test pairing.
 
-`WS_WA_DEVICE_NAME` can stay unset; its one supported value is `wappie`. The
-retired values `whappie` and `whappie cloud` (the managed runtime environment
-still sets the latter) keep loading: the server uses `wappie` and logs one
-warning at start that the setting is obsolete and can be removed. Any other
-value is a configuration error.
+Leave `WS_WA_DEVICE_NAME` unset. The retired values `whappie` and `whappie
+cloud` (the managed runtime environment still sets the latter) keep loading:
+the server uses `wappie` and logs one warning in its journal right after the
+`starting` line, saying the setting is obsolete and can be removed. To act on
+it, delete the line; do not change it to `wappie`. Releases before this one
+accept only `whappie` or `whappie cloud` and would not start on a rollback,
+while an unset value loads in every release. `wappie` itself is accepted, and
+any other value is a configuration error.
 
 The name is sent during registration, for both QR and code pairing. The optional
 CLI `-display-name` / API `display_name` is a separate browser descriptor for code

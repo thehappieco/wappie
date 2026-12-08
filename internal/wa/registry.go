@@ -271,6 +271,13 @@ func applyClientPolicy(c *whatsmeow.Client) {
 	// the contacts table never gets written — the exact failure the v1 server
 	// shipped with, where contacts was created, queried, and always empty.
 	c.EmitAppStateEventsOnFullSync = true
+
+	// The QR code ends in a client-type suffix that whatsmeow otherwise derives
+	// from the registered platform type. The branding registers DESKTOP, which
+	// the pinned whatsmeow maps to "other web client", the suffix every link
+	// used before; fixing it here keeps that suffix if a whatsmeow bump ever
+	// gives DESKTOP a mapping of its own (TestLinkedDeviceBrandingPayload).
+	c.QRClientType = whatsmeow.PairClientOtherWebClient
 }
 
 // Get returns a supervised device.
