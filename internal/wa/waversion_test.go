@@ -247,6 +247,34 @@ func TestOutdatedDevicesShareOneFetch(t *testing.T) {
 	}
 }
 
+// TestLateOutdatedEventStillReconnects: two numbers connect at the old
+// version and both are refused, but the second's ClientOutdated is handled
+// only after the first's recovery moved the version on (whatsmeow dispatches
+// it on its own goroutine). The second number was refused at the old
+// version, not at the one advertised by then, so it connects again too,
+// without another fetch.
+func TestLateOutdatedEventStillReconnects(t *testing.T) {
+	w, v := newWebVersions(oldVersion, newVersion)
+	_, a, _ := outdatedDevice(t, v, false)
+	_, b, _ := outdatedDevice(t, v, false)
+	a.Emit(&events.ClientOutdated{})
+	waitFor(t, "the first number's reconnect", func() bool { return a.Connects() == 2 })
+	if adv, _ := w.state(); adv != newVersion {
+		t.Fatalf("advertised %v after the first recovery", adv)
+	}
+	b.Emit(&events.ClientOutdated{})
+	waitFor(t, "the second number's reconnect", func() bool { return b.Connects() == 2 })
+	if _, fetches := w.state(); fetches != 1 {
+		t.Fatalf("%d fetches", fetches)
+	}
+	// Refused again at the new version, it waits for a newer one: no loop.
+	b.Emit(&events.ClientOutdated{})
+	time.Sleep(100 * time.Millisecond) // twenty backoffs
+	if b.Connects() != 2 {
+		t.Fatalf("%d connects with no newer version", b.Connects())
+	}
+}
+
 // TestOutdatedPairingOnlyRefreshes: a pairing's attempt ends with its 405;
 // the version is refreshed for the next one, and nothing reconnects.
 func TestOutdatedPairingOnlyRefreshes(t *testing.T) {
