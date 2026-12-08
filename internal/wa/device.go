@@ -12,6 +12,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -91,6 +92,16 @@ type DeviceConfig struct {
 	// identity and nothing to the sink. The number's row stays as it was
 	// until the attach writes the new link into it.
 	Gated bool
+
+	// Pairing says the client has no session yet: a pairing's device,
+	// until PairSuccess.
+	Pairing bool
+	// Versions, when set, answers a 405 ("client outdated"): it looks for a
+	// newer WhatsApp Web version and, once the advertised one moved on,
+	// connects a paired device again. A pairing's refusal only refreshes
+	// the version, for the next attempt. Nil leaves a refused device
+	// offline, as before.
+	Versions *Versions
 }
 
 // ContactSource is whatsmeow's cached contact list.
@@ -148,6 +159,20 @@ type Device struct {
 	presenceMu     sync.Mutex
 	offlinePending bool
 	offlineRetried offlineReadiness
+
+	// paired is false while the client has no session (DeviceConfig.Pairing).
+	// Under mu, like the recovery's state: recovering says a recovery runs,
+	// outdatedSeq counts 405s, and outdatedAt is the version the last one
+	// refused. connectedAt is the version advertised when this device last
+	// called Connect, which is what a later 405 refused (see clientOutdated).
+	// recoveryWG lets Stop wait for a recovery before it disconnects, so no
+	// recovery connects a stopped client.
+	paired      bool
+	recovering  bool
+	outdatedSeq uint64
+	outdatedAt  store.WAVersionContainer
+	connectedAt store.WAVersionContainer
+	recoveryWG  sync.WaitGroup
 }
 
 // NewDevice builds a supervisor. It does not connect; call Start.
@@ -166,6 +191,7 @@ func NewDevice(cfg DeviceConfig) (*Device, error) {
 		log:          cfg.Log.With("device", cfg.ID, "tenant", cfg.TenantID),
 		status:       StatusNew,
 		gated:        cfg.Gated,
+		paired:       !cfg.Pairing,
 		loginRestart: make(chan struct{}),
 	}, nil
 }
@@ -330,6 +356,10 @@ func (d *Device) Stop(ctx context.Context) {
 	d.mu.Unlock()
 
 	stop()
+	// No recovery starts once running is false; one under way ends with
+	// the context, and must not connect the client after the Disconnect
+	// below.
+	d.recoveryWG.Wait()
 	d.cfg.Client.RemoveEventHandler(handle)
 
 	teardown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -372,6 +402,7 @@ func (d *Device) connectWithBackoff(ctx context.Context) error {
 				return err
 			}
 		}
+		d.noteConnectVersion()
 		if err := d.cfg.Client.Connect(); err == nil {
 			return nil
 		} else if errors.Is(err, whatsmeow.ErrAlreadyConnected) {
@@ -429,8 +460,15 @@ func (d *Device) handleEvent(ctx context.Context, evt any) {
 	gated := d.gated
 	d.mu.Unlock()
 	if gated {
-		if v, ok := evt.(*events.PairSuccess); ok {
+		switch v := evt.(type) {
+		case *events.PairSuccess:
 			d.identity.merge(Identity{LID: v.LID, PN: v.ID, BusinessName: v.BusinessName})
+			// A relink's link stays this Device's once the gate opens.
+			d.mu.Lock()
+			d.paired = true
+			d.mu.Unlock()
+		case *events.ClientOutdated:
+			d.clientOutdated(ctx)
 		}
 		return
 	}
@@ -439,6 +477,9 @@ func (d *Device) handleEvent(ctx context.Context, evt any) {
 		// BusinessName is the verified business name, not a push name. Our own
 		// push name arrives later, via events.PushNameSetting.
 		d.identity.merge(Identity{LID: v.LID, PN: v.ID, BusinessName: v.BusinessName})
+		d.mu.Lock()
+		d.paired = true
+		d.mu.Unlock()
 		d.persistIdentity(ctx)
 		d.setStatus(ctx, StatusPairing, "paired, connecting")
 
@@ -469,6 +510,7 @@ func (d *Device) handleEvent(ctx context.Context, evt any) {
 
 	case *events.ClientOutdated:
 		d.setStatus(ctx, StatusOffline, "client version rejected by the server")
+		d.clientOutdated(ctx)
 
 	case *events.PushNameSetting:
 		// Our own display name. Note this is PushNameSetting, not PushName:
@@ -496,6 +538,120 @@ func (d *Device) handleEvent(ctx context.Context, evt any) {
 
 	if d.cfg.Sink != nil {
 		d.cfg.Sink.Handle(ctx, d.cfg.ID, evt)
+	}
+}
+
+// clientOutdated answers a 405 (DeviceConfig.Versions). whatsmeow does not
+// reconnect after one. A paired device gets a recovery, one at a time,
+// which reconnects once a newer version is advertised; a pairing only
+// refreshes the version, since its attempt is over and the next one builds
+// a new client.
+func (d *Device) clientOutdated(ctx context.Context) {
+	versions := d.cfg.Versions
+	if versions == nil {
+		return
+	}
+	d.mu.Lock()
+	if !d.running {
+		d.mu.Unlock()
+		return
+	}
+	// The refused version is the one this connection's handshake sent, not
+	// the one advertised now: whatsmeow dispatches the event on its own
+	// goroutine, and another number's recovery may have moved the version on
+	// in between. Taking today's would make Refresh see nothing newer, and
+	// this number would wait for the web client's next release. The version
+	// only rises, so the one read before this device's last Connect is at
+	// most what any later handshake of its sent; at worst that costs one
+	// reconnect that is refused again, now at the version in effect, which
+	// then waits like any other.
+	rejected := d.connectedAt
+	if rejected == (store.WAVersionContainer{}) {
+		rejected = versions.Advertised()
+	}
+	d.outdatedSeq++
+	d.outdatedAt = rejected
+	paired, start := d.paired, !d.recovering
+	if paired && start {
+		d.recovering = true
+		d.recoveryWG.Add(1)
+	}
+	d.mu.Unlock()
+	if !paired {
+		// The pairing stops right after its 405, which must not cancel
+		// the fetch for the next attempt; Refresh bounds it, and it
+		// connects nothing, so Stop need not wait for it.
+		go versions.Refresh(context.WithoutCancel(ctx), rejected)
+		return
+	}
+	if !start {
+		return
+	}
+	d.log.Warn("WhatsApp refused the client version; looking for a newer one", "version", rejected.String())
+	go func() {
+		defer d.recoveryWG.Done()
+		d.recoverOutdated(ctx)
+	}()
+}
+
+// noteConnectVersion records the version advertised as this device
+// connects (connectedAt), for a 405 that follows, and logs it at INFO on
+// every connectWithBackoff attempt (the start and a 405 recovery): the
+// device id and the version, nothing else. whatsmeow's own auto-reconnects
+// don't come through here and log no version.
+func (d *Device) noteConnectVersion() {
+	if d.cfg.Versions == nil {
+		d.logConnectVersion(store.GetWAVersion())
+		return
+	}
+	v := d.cfg.Versions.Advertised()
+	d.logConnectVersion(v)
+	d.mu.Lock()
+	d.connectedAt = v
+	d.mu.Unlock()
+}
+
+// logConnectVersion logs on cfg.Log, not d.log, which carries the tenant too.
+func (d *Device) logConnectVersion(v store.WAVersionContainer) {
+	d.cfg.Log.Info("connecting with WhatsApp Web version", "device", d.cfg.ID, "version", v.String())
+}
+
+// recoverOutdated waits, with backoff, until the advertised version is newer
+// than the one WhatsApp refused, then connects again. It ends when the
+// device stops, or after a reconnect with no 405 since this recovery last
+// looked; a 405 that lands after it ended starts another.
+func (d *Device) recoverOutdated(ctx context.Context) {
+	versions := d.cfg.Versions
+	defer func() {
+		d.mu.Lock()
+		d.recovering = false
+		d.mu.Unlock()
+	}()
+	for attempt := 0; ; attempt++ {
+		d.mu.Lock()
+		seq, rejected := d.outdatedSeq, d.outdatedAt
+		d.mu.Unlock()
+		if versions.Refresh(ctx, rejected) && ctx.Err() == nil {
+			d.log.Info("connecting again with a newer WhatsApp Web version",
+				"refused", rejected.String(), "version", versions.Advertised().String())
+			d.cfg.Client.Disconnect()
+			err := d.connectWithBackoff(ctx)
+			if err == nil {
+				d.mu.Lock()
+				again := d.outdatedSeq != seq
+				d.mu.Unlock()
+				if !again {
+					return
+				}
+			} else if ctx.Err() == nil {
+				d.log.Warn("connecting again after a client version refusal failed", "error", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(versions.backoff(attempt)):
+		}
 	}
 }
 

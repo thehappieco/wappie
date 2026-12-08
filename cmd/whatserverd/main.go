@@ -553,6 +553,8 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 		Locker:           pg.NewLocker(pools.API),
 		Log:              lg,
 		WireLog:          cfg.Log.Wire,
+		// A 405 looks for a newer WhatsApp Web version (wa.Versions).
+		Versions: wa.NewVersions(lg),
 		OnStatus: func(tenantID, deviceID string, status wa.Status, reason string) {
 			if ws != nil {
 				ws.BroadcastDeviceStatus(tenantID, deviceID, string(status), reason)

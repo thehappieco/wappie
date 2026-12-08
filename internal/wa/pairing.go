@@ -541,7 +541,7 @@ func (r *Registry) adopt(ctx context.Context, tenantID, deviceID string,
 		Contacts:   contactSourceOf(client),
 		CheckStart: r.cfg.CheckStart,
 		Policy:     policy, Log: r.log, OnStatus: r.cfg.OnStatus,
-		Gated: o.relink,
+		Gated: o.relink, Pairing: o.pairing, Versions: r.cfg.Versions,
 	})
 	if err != nil {
 		if release != nil {

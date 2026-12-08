@@ -65,4 +65,4 @@ The chat's disappearing timer applies. Existing `message.poll.vote` handles
 voting and withdrawing a vote. A timeout does not imply delivery failed; check
 for the message before attempting another send.
 
-The implementation uses the [whatsmeow APIs for the pinned version](https://pkg.go.dev/go.mau.fi/whatsmeow@v0.0.0-20260821141805-33cfac511629).
+The implementation uses the [whatsmeow APIs for the pinned version](https://pkg.go.dev/go.mau.fi/whatsmeow@v0.0.0-20261202155347-f9f3b1a41006).
