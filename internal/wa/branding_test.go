@@ -15,15 +15,15 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Each installation has one process-wide brand. Run the cases in separate
-// processes to exercise that contract without changing globals under other tests.
+// The brand is process-wide. Run the cases in separate processes to exercise
+// that contract without changing globals under other tests.
 func TestLinkedDeviceBrandingPayload(t *testing.T) {
-	name := os.Getenv("WAPPIE_TEST_LINKED_DEVICE_NAME")
-	if name == "" {
-		for _, brand := range []string{"whappie", "whappie cloud"} {
-			t.Run(brand, func(t *testing.T) {
+	configured, ok := os.LookupEnv("WAPPIE_TEST_LINKED_DEVICE_NAME")
+	if !ok {
+		for name, value := range map[string]string{"default": "", "explicit": "wappie"} {
+			t.Run(name, func(t *testing.T) {
 				cmd := exec.Command(os.Args[0], "-test.run=^TestLinkedDeviceBrandingPayload$")
-				cmd.Env = append(os.Environ(), "WAPPIE_TEST_LINKED_DEVICE_NAME="+brand)
+				cmd.Env = append(os.Environ(), "WAPPIE_TEST_LINKED_DEVICE_NAME="+value)
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("branding process: %v\n%s", err, out)
 				}
@@ -32,18 +32,27 @@ func TestLinkedDeviceBrandingPayload(t *testing.T) {
 		return
 	}
 
+	const name = "wappie"
 	base := proto.Clone(store.BaseClientPayload)
-	wantProps := proto.Clone(store.DeviceProps).(*waCompanionReg.DeviceProps)
+	upstream := proto.Clone(store.DeviceProps).(*waCompanionReg.DeviceProps)
+	if upstream.GetPlatformType() != waCompanionReg.DeviceProps_UNKNOWN || upstream.GetRequireFullSync() {
+		t.Fatalf("upstream defaults moved; recheck the branding: %v", upstream)
+	}
+	// Only the name and the platform type that makes the phone show it differ
+	// from upstream. The history-sync request stays exactly as before.
+	wantProps := proto.Clone(upstream).(*waCompanionReg.DeviceProps)
 	wantProps.Os = proto.String(name)
+	wantProps.PlatformType = waCompanionReg.DeviceProps_DESKTOP.Enum()
 	container := &sqlstore.Container{}
-	if _, err := NewRegistry(RegistryConfig{Container: container, LinkedDeviceName: "whatsmeow"}); err == nil {
-		t.Fatal("accepted an unsupported brand")
+	for _, bad := range []string{"whatsmeow", "whappie", "whappie cloud", "wappie cloud"} {
+		if _, err := NewRegistry(RegistryConfig{Container: container, LinkedDeviceName: bad}); err == nil {
+			t.Fatalf("accepted an unsupported brand %q", bad)
+		}
 	}
-	configuredName := name
-	if name == "whappie" {
-		configuredName = "" // An unconfigured open-source installation is branded.
+	if !proto.Equal(store.DeviceProps, upstream) {
+		t.Fatal("a rejected brand changed the device properties")
 	}
-	registry, err := NewRegistry(RegistryConfig{Container: container, LinkedDeviceName: configuredName})
+	registry, err := NewRegistry(RegistryConfig{Container: container, LinkedDeviceName: configured})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,15 +96,15 @@ func TestLinkedDeviceBrandingPayload(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	other := "whappie"
-	if name == other {
-		other = "whappie cloud"
-	}
-	if _, err := NewRegistry(RegistryConfig{Container: container, LinkedDeviceName: other}); err == nil {
+	if _, err := NewRegistry(RegistryConfig{Container: container, LinkedDeviceName: "whappie cloud"}); err == nil {
 		t.Fatal("a live process accepted a conflicting installation brand")
 	}
-	if store.DeviceProps.GetOs() != name {
+	if !proto.Equal(store.DeviceProps, wantProps) {
 		t.Fatal("conflicting initialization changed the active brand")
+	}
+	if !proto.Equal(store.DeviceProps.GetHistorySyncConfig(), upstream.GetHistorySyncConfig()) ||
+		store.DeviceProps.GetRequireFullSync() != upstream.GetRequireFullSync() {
+		t.Fatal("branding changed the history-sync request")
 	}
 
 	// Existing sessions retain their identity. Upstream login does not resend

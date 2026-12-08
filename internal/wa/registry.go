@@ -35,8 +35,9 @@ type Locker interface {
 
 // RegistryConfig configures a Registry.
 type RegistryConfig struct {
-	// LinkedDeviceName identifies new links on the phone. It defaults to whappie;
-	// managed hosting sets whappie cloud. The name is fixed for this process.
+	// LinkedDeviceName identifies new links on the phone. Empty means wappie,
+	// which is also the only accepted value. It is sent only when a number is
+	// paired; existing links keep the name they registered with.
 	LinkedDeviceName string
 	// CheckStart enforces installation storage policy before connecting a device.
 	CheckStart func(context.Context, string) error

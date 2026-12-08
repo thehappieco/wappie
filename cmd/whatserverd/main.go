@@ -634,6 +634,7 @@ func serve() error {
 	checkDeletionLedger(a.cfg, a.ledger, a.log)
 	a.startContract(ctx, hup)
 	a.log.Info("starting", "config", a.cfg.String())
+	logObsoleteSettings(a.cfg, a.log)
 	if !a.cfg.Storage.Configured {
 		a.log.Warn("object storage is not configured; media features will be unavailable " +
 			"(set WS_S3_BUCKET, WS_S3_ACCESS_KEY and WS_S3_SECRET_KEY when you need them)")
