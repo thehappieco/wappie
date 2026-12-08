@@ -141,8 +141,14 @@ func (v *Versions) Refresh(ctx context.Context, rejected store.WAVersionContaine
 	if !v.lastFetch.IsZero() && now.Sub(v.lastFetch) < every {
 		return false
 	}
+	previous := v.lastFetch
 	v.lastFetch = now
 	latest, err := v.fetch(ctx)
+	if err != nil && ctx.Err() != nil {
+		// Cancelled with its number, not failed: the next number may ask.
+		v.lastFetch = previous
+		return false
+	}
 	if err != nil {
 		v.log().Warn("WhatsApp refused the client version, and the current web version could not be fetched",
 			"advertised", advertised.String(), "error", clip(err.Error(), 200))
