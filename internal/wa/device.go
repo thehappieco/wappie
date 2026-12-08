@@ -173,7 +173,24 @@ type Device struct {
 	outdatedAt  store.WAVersionContainer
 	connectedAt store.WAVersionContainer
 	recoveryWG  sync.WaitGroup
+
+	// refused is WhatsApp's last refusal since this device was last online,
+	// under mu: set at a 405 or a stream replaced, cleared at Connected.
+	// The status cannot say it: a 405 on whatsmeow's own reconnect after a
+	// Disconnected finds the status offline already, and setStatus writes
+	// nothing when the status is unchanged, so the row keeps the
+	// Disconnected's empty reason.
+	refused refusal
 }
+
+// refusal is why WhatsApp last refused a device's connection.
+type refusal int
+
+const (
+	refusedNone refusal = iota
+	refusedOutdated
+	refusedReplaced
+)
 
 // NewDevice builds a supervisor. It does not connect; call Start.
 func NewDevice(cfg DeviceConfig) (*Device, error) {
@@ -222,6 +239,26 @@ func (d *Device) Status() Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.status
+}
+
+// Outdated reports that WhatsApp's last refusal of this device since it
+// was last online was its client version (405).
+func (d *Device) Outdated() bool { return d.refusal() == refusedOutdated }
+
+// Replaced reports that WhatsApp's last refusal of this device since it was
+// last online was another session with the same credentials replacing it.
+func (d *Device) Replaced() bool { return d.refusal() == refusedReplaced }
+
+func (d *Device) refusal() refusal {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.refused
+}
+
+func (d *Device) setRefused(r refusal) {
+	d.mu.Lock()
+	d.refused = r
+	d.mu.Unlock()
 }
 
 // IsConnected reports an authenticated, live transport. A stopped device can
@@ -486,6 +523,7 @@ func (d *Device) handleEvent(ctx context.Context, evt any) {
 	case *events.Connected:
 		// Identity is only fully known after the post-pairing reconnect.
 		d.persistIdentity(ctx)
+		d.setRefused(refusedNone)
 		d.setStatus(ctx, StatusOnline, "")
 		if err := d.announceOffline(ctx, 0); err != nil {
 			d.log.Warn("could not set public presence to unavailable", "error", err)
@@ -506,9 +544,11 @@ func (d *Device) handleEvent(ctx context.Context, evt any) {
 	case *events.StreamReplaced:
 		// Another client connected with the same credentials. Reconnecting
 		// would start a fight neither side wins.
+		d.setRefused(refusedReplaced)
 		d.setStatus(ctx, StatusOffline, "replaced by another session")
 
 	case *events.ClientOutdated:
+		d.setRefused(refusedOutdated)
 		d.setStatus(ctx, StatusOffline, "client version rejected by the server")
 		d.clientOutdated(ctx)
 

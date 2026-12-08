@@ -49,6 +49,8 @@ const (
 
 	// mailGap is how often each kind of mail may go.
 	mailGap = 5 * time.Minute
+	// mailBudget bounds the mails of one pass together.
+	mailBudget = 20 * time.Second
 	// mailRetry is how often a kind whose mail failed is tried again.
 	mailRetry = 10 * time.Minute
 	// stateVersion is the state file's version.
@@ -149,7 +151,8 @@ type change struct {
 }
 
 // Observe takes one pass at now and mails what it calls for. It blocks
-// while a mail is sent.
+// while a mail is sent, for mailBudget at most, and a cancelled ctx does
+// not cut a claimed mail short.
 func (a *Alerts) Observe(ctx context.Context, pass Pass, now time.Time) {
 	if a == nil || a.Mail == nil {
 		return
@@ -247,8 +250,18 @@ func (a *Alerts) Observe(ctx context.Context, pass Pass, now time.Time) {
 		a.log().Info(c.msg, "event", "number_alert", "device", c.device, "tenant", c.ep.Tenant,
 			"state", c.ep.State, "reason", c.ep.Reason, "since", c.ep.Since.UTC().Format(time.RFC3339))
 	}
+	if len(claims) == 0 {
+		return
+	}
+	// A shutdown does not abort a mail already claimed: cancelling it would
+	// fail a send the mail server may have accepted, give the claim back
+	// and mail it again after the restart. The mails of one pass share one
+	// budget, so a slow mail server holds the pass up for mailBudget at
+	// most.
+	mailCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mailBudget)
+	defer cancel()
 	for _, c := range claims {
-		a.send(ctx, st, c, now)
+		a.send(mailCtx, st, c, now)
 	}
 }
 

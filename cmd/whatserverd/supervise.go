@@ -79,9 +79,10 @@ func (a *app) claimUnheldDevices(ctx context.Context, attempts map[string]int, e
 	}
 
 	listed := map[string]tenantList{}
-	// stopped are the workspaces whose capture is stopped: their numbers
-	// are stopped on purpose.
-	stopped := map[string]bool{}
+	// capture is each listed workspace's capture check, for the number
+	// offline alerts: a storage stop stops its numbers on purpose, and any
+	// other failure leaves them unread.
+	capture := map[string]error{}
 	for _, tenant := range tenants {
 		devices, err := a.devices.List(ctx, tenant.String())
 		listed[tenant.String()] = tenantList{devices: devices, err: err}
@@ -90,7 +91,7 @@ func (a *app) claimUnheldDevices(ctx context.Context, attempts map[string]int, e
 			continue
 		}
 		if err := a.checkCapture(ctx, tenant.String()); err != nil {
-			stopped[tenant.String()] = true
+			capture[tenant.String()] = err
 			for _, d := range devices {
 				if held[d.ID] {
 					a.registry.Stop(ctx, d.ID)
@@ -113,7 +114,7 @@ func (a *app) claimUnheldDevices(ctx context.Context, attempts map[string]int, e
 	for _, r := range toRelease(snapshot, listed, inactive) {
 		a.releaseHeld(ctx, r.HeldDevice, r.why)
 	}
-	a.observeNumbers(ctx, listed, stopped, elsewhere)
+	a.observeNumbers(ctx, listed, capture, elsewhere)
 }
 
 // inactiveTenants is every workspace whose status is not active. tenants

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
@@ -44,11 +45,11 @@ func numberOfflineAlerts(cfg config.Config, lg *slog.Logger) *numalert.Alerts {
 }
 
 // observeNumbers hands one supervisor pass to the number offline alerts.
-func (a *app) observeNumbers(ctx context.Context, listed map[string]tenantList, stopped map[string]bool, elsewhere map[string]bool) {
+func (a *app) observeNumbers(ctx context.Context, listed map[string]tenantList, capture map[string]error, elsewhere map[string]bool) {
 	if a.numberAlerts == nil {
 		return
 	}
-	pass := numberPass(listed, stopped, elsewhere, func(id string) (liveDevice, bool) {
+	pass := numberPass(listed, capture, elsewhere, func(id string) (liveDevice, bool) {
 		dev, ok := a.registry.Get(id)
 		if !ok {
 			return nil, false
@@ -62,31 +63,38 @@ func (a *app) observeNumbers(ctx context.Context, listed map[string]tenantList, 
 type liveDevice interface {
 	IsConnected() bool
 	Status() wa.Status
+	// Outdated and Replaced are WhatsApp's last refusal since the device
+	// was last online, which its status and its row may not say.
+	Outdated() bool
+	Replaced() bool
 }
 
 // numberPass is one pass as the number offline alerts see it, apart from
 // the I/O around it.
 //
 // listed is every active workspace's devices.List of this pass, which
-// leaves out deleted numbers; stopped the workspaces whose capture is
-// stopped (a storage stop), whose numbers are stopped on purpose; elsewhere
-// the numbers whose last claim found their lock held by another process;
-// get the devices this process holds.
+// leaves out deleted numbers; capture each listed workspace's capture check
+// of this pass, store.ErrStoragePaused for a workspace whose capture is
+// stopped (a storage stop), whose numbers are stopped on purpose, and any
+// other error for one this pass could not check, whose numbers are unread
+// like those of a failed list; elsewhere the numbers whose last claim found
+// their lock held by another process; get the devices this process holds.
 //
 // A live number is one Wappie is supposed to keep connected: listed, not
 // paused, paired at least once (it has an identity) and not new, its
 // workspace capturing. A logged-out or banned number is live: it is not
 // syncing, and needs somebody. It is online while this process holds it
 // with an authenticated, connected client, or while another process holds
-// its lock and its row says online.
-func numberPass(listed map[string]tenantList, stopped, elsewhere map[string]bool, get func(id string) (liveDevice, bool)) numalert.Pass {
+// its lock and its row says online. A number online has no state or reason.
+func numberPass(listed map[string]tenantList, capture map[string]error, elsewhere map[string]bool, get func(id string) (liveDevice, bool)) numalert.Pass {
 	pass := numalert.Pass{Unread: map[string]bool{}}
 	for tenant, list := range listed {
-		if list.err != nil {
+		switch err := capture[tenant]; {
+		case list.err != nil, err != nil && !errors.Is(err, store.ErrStoragePaused):
 			pass.Unread[tenant] = true
 			continue
-		}
-		if stopped[tenant] {
+		case err != nil:
+			// Its capture is stopped, and its numbers on purpose.
 			continue
 		}
 		for _, d := range list.devices {
@@ -98,6 +106,9 @@ func numberPass(listed map[string]tenantList, stopped, elsewhere map[string]bool
 			switch {
 			case held:
 				n.Online = dev.IsConnected()
+				if n.Online {
+					break
+				}
 				status := dev.Status()
 				if status == wa.StatusNew {
 					// No event yet since this process started it: the row
@@ -105,10 +116,19 @@ func numberPass(listed map[string]tenantList, stopped, elsewhere map[string]bool
 					// restart among others.
 					status = d.Status
 				}
-				n.State, n.Reason = numberState(d, status, true)
+				refused := ""
+				switch {
+				case dev.Outdated():
+					refused = "client_outdated"
+				case dev.Replaced():
+					refused = "replaced"
+				}
+				n.State, n.Reason = numberState(d, status, true, refused)
 			default:
 				n.Online = elsewhere[d.ID] && d.Status == wa.StatusOnline
-				n.State, n.Reason = numberState(d, d.Status, false)
+				if !n.Online {
+					n.State, n.Reason = numberState(d, d.Status, false, "")
+				}
 			}
 			pass.Numbers = append(pass.Numbers, n)
 		}
@@ -117,11 +137,15 @@ func numberPass(listed map[string]tenantList, stopped, elsewhere map[string]bool
 }
 
 // numberState is the state and the reason an alert names for a number not
-// online: status, this process's when it holds the number (unless it has
-// had no event yet) and the row's otherwise, and a fixed word for why, read from the row's status reason
-// when the row says the same status. Nothing of the row is passed on as
-// text.
-func numberState(d store.Device, status wa.Status, held bool) (string, string) {
+// online. status is this process's when it holds the number (unless it has
+// had no event yet) and the row's otherwise; refused is the reason word of
+// WhatsApp's last refusal of a held number since it was last online, which
+// wins, since the row may not have it. Otherwise the reason is a fixed word
+// read from the row's status reason when the row says the same status.
+// Nothing of the row is passed on as text. A status online (a row a stop or
+// an exit left saying online, or a held number with no event yet) is named
+// offline: the number is not online.
+func numberState(d store.Device, status wa.Status, held bool, refused string) (string, string) {
 	why := ""
 	if status == d.Status {
 		why = d.StatusReason
@@ -140,15 +164,18 @@ func numberState(d store.Device, status wa.Status, held bool) (string, string) {
 		}
 		return string(status), "connecting"
 	case wa.StatusOffline, wa.StatusOnline:
+		state := string(wa.StatusOffline)
 		switch {
+		case refused != "":
+			return state, refused
 		case why == "client version rejected by the server":
-			return string(status), "client_outdated"
+			return state, "client_outdated"
 		case why == "replaced by another session":
-			return string(status), "replaced"
+			return state, "replaced"
 		case !held:
-			return string(status), "not_connected"
+			return state, "not_connected"
 		default:
-			return string(status), "disconnected"
+			return state, "disconnected"
 		}
 	}
 	if !slices.Contains(mailer.NumberAlertStates, string(status)) {
