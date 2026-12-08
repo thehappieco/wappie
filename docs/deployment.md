@@ -188,7 +188,7 @@ Existing links retain their registered name: WhatsApp's reconnect payload does
 not resend these device properties. This update does not unlink or re-pair any
 number. Verify the new name on the phone after a new pairing; do not remove a
 working link solely to apply a cosmetic change. Protocol details are covered by
-the [pinned upstream registration and login payloads](https://github.com/tulir/whatsmeow/blob/33cfac511629/store/clientpayload.go).
+the [pinned upstream registration and login payloads](https://github.com/tulir/whatsmeow/blob/f9f3b1a41006/store/clientpayload.go).
 
 ```
 make build
@@ -201,6 +201,30 @@ dependencies, generated assets and Git history, and refuses UI components or
 secret configuration files. CI extracts that archive and builds it independently.
 The public container copies only server/CLI binaries. Publish the SDK with its
 own package metadata; inspect `npm pack --dry-run` before publishing.
+
+### WhatsApp client version (405)
+
+whatsmeow advertises the WhatsApp Web version compiled into it. When WhatsApp
+stops accepting that version, every number goes offline with the status
+reason "client version rejected by the server" and the log line
+`Client outdated (405) connect failure`, and whatsmeow does not reconnect.
+The fix is a build with a current whatsmeow.
+
+Until that build is deployed, the server bridges the gap itself: after a 405
+it fetches the web client's current version from web.whatsapp.com (at most
+once every 10 minutes for the whole process, 20-second timeout), advertises
+it if it is newer, and connects the refused numbers again, with a backoff of
+one minute up to half an hour. It logs both versions. A start never fetches;
+it always advertises the compiled-in version. If the web version is no newer,
+the numbers stay offline and the log says that a whatsmeow upgrade is needed.
+
+whatsmeow upgrades its own `whatsmeow_*` tables when the server starts. Check
+the release notes for the store version before a rollback: a store upgraded
+by a newer whatsmeow is still opened by an older one only while the
+`compat` column of `whatsmeow_version` is no higher than the older build's
+latest version. Store v16 (whatsmeow `f9f3b1a41006`) adds
+`whatsmeow_chat_settings.wasa_root_secret_id` with compat 8, so the previous
+build (store v15) opens it and ignores the column.
 
 ## Private hosted product
 

@@ -540,7 +540,7 @@ func TestTransferWaitsForARelink(t *testing.T) {
 	var moving atomic.Bool
 	var c *deletionConsole
 	relinks := &relink.Running{}
-	c = newDeletionConsoleWith(t, deletionOptions{relinks: relinks, registry: true, fakePairing: true,
+	c = newDeletionConsoleWith(t, deletionOptions{relinks: relinks, registry: true,
 		transfer: func(ctx context.Context, source, actor, device, target uuid.UUID) (store.PersonalTransferPreview, error) {
 			running, err := c.devices.MoveRunning(ctx, source)
 			if err != nil {

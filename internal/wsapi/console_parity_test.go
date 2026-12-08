@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	kc "github.com/thehappieco/kit/contract"
+	"go.mau.fi/whatsmeow"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -76,6 +77,11 @@ func newParityWith(t *testing.T, readers wsapi.MCPReaders) *parity {
 	unlinker := &fakeUnlinker{pool: pool}
 	registry, err := wa.NewRegistry(wa.RegistryConfig{Container: &sqlstore.Container{}, Store: devices, Log: slog.New(slog.DiscardHandler),
 		NewClient: func(*waStore.Device, waLog.Logger) wa.Client { return fakewa.New() },
+		// A pairing (a paused number's retry, TestRetryMarksResumed) on the
+		// fake client too: whatsmeow's own dialled WhatsApp from CI, and
+		// failed once WhatsApp refused its version (internal/nonet).
+		NewPairingDevice: func() *waStore.Device { return (&sqlstore.Container{}).NewDevice() },
+		NewPairingClient: func(*waStore.Device, waLog.Logger) wa.Client { return qrFake{fakewa.New()} },
 		LoadSession: func(ctx context.Context, jid types.JID) (*waStore.Device, error) {
 			var stored bool
 			if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM whatsmeow_device WHERE jid=$1)`, jid.String()).Scan(&stored); err != nil || !stored {
@@ -109,6 +115,18 @@ func newParityWith(t *testing.T, readers wsapi.MCPReaders) *parity {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// qrFake is a pairing's fake client: it shows one QR code, as WhatsApp's
+// first answer to a pairing socket does.
+type qrFake struct{ *fakewa.Client }
+
+func (c qrFake) GetQRChannel(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+	ch, err := c.Client.GetQRChannel(ctx)
+	if err == nil {
+		c.PushQR(whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "2@parity", Timeout: time.Minute})
+	}
+	return ch, err
 }
 
 // link gives user a sub, whose stored document names the team with role.
