@@ -459,6 +459,10 @@ func (d *Device) handleEvent(ctx context.Context, evt any) {
 		switch v := evt.(type) {
 		case *events.PairSuccess:
 			d.identity.merge(Identity{LID: v.LID, PN: v.ID, BusinessName: v.BusinessName})
+			// A relink's link stays this Device's once the gate opens.
+			d.mu.Lock()
+			d.paired = true
+			d.mu.Unlock()
 		case *events.ClientOutdated:
 			d.clientOutdated(ctx)
 		}
@@ -554,18 +558,17 @@ func (d *Device) clientOutdated(ctx context.Context) {
 	paired, start := d.paired, !d.recovering
 	if paired && start {
 		d.recovering = true
+		d.recoveryWG.Add(1)
 	}
-	d.recoveryWG.Add(1)
 	d.mu.Unlock()
 	if !paired {
-		go func() {
-			defer d.recoveryWG.Done()
-			versions.Refresh(ctx, rejected)
-		}()
+		// The pairing stops right after its 405, which must not cancel
+		// the fetch for the next attempt; Refresh bounds it, and it
+		// connects nothing, so Stop need not wait for it.
+		go versions.Refresh(context.WithoutCancel(ctx), rejected)
 		return
 	}
 	if !start {
-		d.recoveryWG.Done()
 		return
 	}
 	d.log.Warn("WhatsApp refused the client version; looking for a newer one", "version", rejected.String())

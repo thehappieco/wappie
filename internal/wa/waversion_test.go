@@ -27,6 +27,7 @@ type webVersions struct {
 	advertised store.WAVersionContainer
 	web        store.WAVersionContainer
 	err        error
+	delay      time.Duration
 	fetches    int
 	now        time.Time
 }
@@ -37,6 +38,17 @@ func newWebVersions(advertised, web store.WAVersionContainer) (*webVersions, *wa
 		Fetch: func(ctx context.Context) (store.WAVersionContainer, error) {
 			if _, ok := ctx.Deadline(); !ok {
 				return store.WAVersionContainer{}, errors.New("a fetch with no deadline")
+			}
+			w.mu.Lock()
+			delay := w.delay
+			w.mu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return store.WAVersionContainer{}, err
+			}
+			select {
+			case <-ctx.Done():
+				return store.WAVersionContainer{}, ctx.Err()
+			case <-time.After(delay):
 			}
 			w.mu.Lock()
 			defer w.mu.Unlock()
@@ -121,6 +133,23 @@ func TestVersionsRefreshSurvivesAFailedFetch(t *testing.T) {
 		t.Fatal("an older web version was adopted")
 	}
 	if adv, fetches := w.state(); adv != oldVersion || fetches != 2 {
+		t.Fatalf("advertised %v after %d fetches", adv, fetches)
+	}
+}
+
+// TestVersionsCancelledFetchKeepsTheLimitOpen: a fetch cancelled with its
+// number is not a failed fetch; the next number may ask at once.
+func TestVersionsCancelledFetchKeepsTheLimitOpen(t *testing.T) {
+	w, v := newWebVersions(oldVersion, newVersion)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if v.Refresh(ctx, oldVersion) {
+		t.Fatal("a cancelled fetch reported a newer version")
+	}
+	if !v.Refresh(context.Background(), oldVersion) {
+		t.Fatal("the fetch after a cancelled one was rate limited")
+	}
+	if adv, fetches := w.state(); adv != newVersion || fetches != 1 {
 		t.Fatalf("advertised %v after %d fetches", adv, fetches)
 	}
 }
@@ -222,10 +251,13 @@ func TestOutdatedDevicesShareOneFetch(t *testing.T) {
 // the version is refreshed for the next one, and nothing reconnects.
 func TestOutdatedPairingOnlyRefreshes(t *testing.T) {
 	w, v := newWebVersions(oldVersion, newVersion)
-	_, fake, _ := outdatedDevice(t, v, true)
+	w.delay = 30 * time.Millisecond
+	dev, fake, _ := outdatedDevice(t, v, true)
 	fake.Emit(&events.ClientOutdated{})
+	// The pairing ends at once, as runPairing's abandon does; the fetch
+	// for the next attempt carries on.
+	dev.Stop(context.Background())
 	waitFor(t, "the refresh", func() bool { adv, _ := w.state(); return adv == newVersion })
-	time.Sleep(50 * time.Millisecond)
 	if fake.Connects() != 1 {
 		t.Fatalf("a pairing connected again: %d connects", fake.Connects())
 	}
