@@ -595,15 +595,25 @@ func (d *Device) clientOutdated(ctx context.Context) {
 }
 
 // noteConnectVersion records the version advertised as this device
-// connects (connectedAt), for a 405 that follows.
+// connects (connectedAt), for a 405 that follows, and logs it at INFO on
+// every connectWithBackoff attempt (the start and a 405 recovery): the
+// device id and the version, nothing else. whatsmeow's own auto-reconnects
+// don't come through here and log no version.
 func (d *Device) noteConnectVersion() {
 	if d.cfg.Versions == nil {
+		d.logConnectVersion(store.GetWAVersion())
 		return
 	}
 	v := d.cfg.Versions.Advertised()
+	d.logConnectVersion(v)
 	d.mu.Lock()
 	d.connectedAt = v
 	d.mu.Unlock()
+}
+
+// logConnectVersion logs on cfg.Log, not d.log, which carries the tenant too.
+func (d *Device) logConnectVersion(v store.WAVersionContainer) {
+	d.cfg.Log.Info("connecting with WhatsApp Web version", "device", d.cfg.ID, "version", v.String())
 }
 
 // recoverOutdated waits, with backoff, until the advertised version is newer
