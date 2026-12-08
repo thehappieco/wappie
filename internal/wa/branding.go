@@ -15,8 +15,9 @@ const LinkedDeviceName = "wappie"
 // linkedDevicePlatform is the platform type registered with the name. The
 // phone hides the name of an UNKNOWN (whatsmeow's default) companion and lists
 // it as "Other device"; DESKTOP shows the name alone, without a browser label.
-// whatsmeow reads the type only for the QR suffix, where DESKTOP and UNKNOWN
-// both send "other web client", and for passkey pairing, which is unused here.
+// whatsmeow reads the type only for the QR suffix, which applyClientPolicy
+// fixes at "other web client" (what UNKNOWN sent), and for passkey pairing,
+// which is unused here.
 // The history-sync request (RequireFullSync, HistorySyncConfig) is unchanged.
 const linkedDevicePlatform = waCompanionReg.DeviceProps_DESKTOP
 

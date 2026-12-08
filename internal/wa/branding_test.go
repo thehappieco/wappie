@@ -8,6 +8,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waWa6"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -78,6 +79,26 @@ func TestLinkedDeviceBrandingPayload(t *testing.T) {
 		}
 		if client.GetClientPayload != nil {
 			t.Fatal("branding must preserve the upstream WhatsApp handshake")
+		}
+	}
+
+	// The QR string's client suffix stays "9" (other web client), the value
+	// the UNKNOWN type produced through the WEB user agent before the branding.
+	// It is fixed on every client the registry builds rather than left to
+	// whatsmeow's mapping of the registered platform type.
+	if store.BaseClientPayload.GetUserAgent().GetPlatform() != waWa6.ClientPayload_UserAgent_WEB {
+		t.Fatalf("upstream user agent platform moved: %v", store.BaseClientPayload.GetUserAgent().GetPlatform())
+	}
+	for kind, c := range map[string]Client{
+		"pairing": registry.newPairingClient(registry.cfg.Container.NewDevice(), "pair"),
+		"session": registry.newClient(registry.cfg.Container.NewDevice(), "client"),
+	} {
+		wc, ok := c.(*whatsmeow.Client)
+		if !ok {
+			t.Fatalf("%s client is %T", kind, c)
+		}
+		if wc.QRClientType != "9" { // whatsmeow.PairClientOtherWebClient
+			t.Fatalf("%s client QR suffix = %q, want 9", kind, wc.QRClientType)
 		}
 	}
 	if !proto.Equal(base, store.BaseClientPayload) {
