@@ -52,10 +52,10 @@ var NumberAlertReasons = map[string]string{
 	"client_outdated": "WhatsApp refused this build's WhatsApp Web version (405, client outdated). Wappie looks for a newer version and reconnects by itself; if the number stays offline, deploy a build with a current whatsmeow (docs/deployment.md, WhatsApp client version).",
 	"logged_out":      "The number was unlinked from its phone (logged out). An owner or an admin links it again from the console; until then nothing is archived and nothing can be sent.",
 	"session_missing": "The number's WhatsApp session is gone from this server's store, so it must be linked again from the console.",
-	"banned":          "WhatsApp banned the number temporarily. It cannot connect until the ban lifts.",
+	"banned":          "WhatsApp banned the number temporarily. Wappie stops supervising a banned number and does not reconnect it when the ban lifts: it needs operator action, and today there is no console resume or relink for a banned number.",
 	"replaced":        "Another session with the same credentials replaced this one, and Wappie does not reconnect over it. Look for a second server or a copied session store.",
 	"disconnected":    "The connection dropped and has not come back. Look at the server's network and at WhatsApp's status; the log has the connect failures.",
-	"not_connected":   "This server holds no connection for the number: its start failed or keeps failing (connect failures). The log says why, at \"supervise: could not start device\".",
+	"not_connected":   "This server holds no connection for the number: its start failed or keeps failing, or another process holds its lock. Look in the log for \"supervise: could not start device\" or \"device status\" lines for the device.",
 	"connecting":      "The number was paired and has been connecting since, without coming online.",
 	"unknown":         "This server does not know why. The log's \"device status\" lines for the device say what happened.",
 }

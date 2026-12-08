@@ -331,3 +331,35 @@ func TestNilAlerts(t *testing.T) {
 	var a *Alerts
 	a.Observe(context.Background(), Pass{Numbers: []Number{down(devA, tenantX, "disconnected")}}, t0)
 }
+
+// A pass whose ctx is cancelled (a shutdown) still sends the mail it
+// claimed, under a deadline: the send is neither cut short nor recorded as
+// failed, so it is not mailed again after the restart.
+func TestShutdownDoesNotCutAClaimedMail(t *testing.T) {
+	dir := t.TempDir()
+	r := newRig(t, dir)
+	var sawErr error
+	var sawDeadline bool
+	mail := r.a.Mail
+	r.a.Mail = func(ctx context.Context, kind string, nums []mailer.NumberAlert) error {
+		sawErr = ctx.Err()
+		_, sawDeadline = ctx.Deadline()
+		return mail(ctx, kind, nums)
+	}
+	r.observe(t0, Number{Device: devA, Tenant: tenantX, State: "offline", Reason: "client_outdated"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r.a.Observe(ctx, Pass{Numbers: []Number{{Device: devA, Tenant: tenantX, State: "offline", Reason: "client_outdated"}}}, t0.Add(30*time.Minute))
+	if got := summary(r.take()); got != "offline:0f8f" || sawErr != nil || !sawDeadline {
+		t.Fatalf("mail %q, ctx err %v, deadline %v", got, sawErr, sawDeadline)
+	}
+	if strings.Contains(r.logs.String(), "outcome=failed") {
+		t.Fatalf("logged a failure:\n%s", r.logs.String())
+	}
+	// After a restart nothing is due again.
+	r2 := newRig(t, dir)
+	r2.observe(t0.Add(40*time.Minute), Number{Device: devA, Tenant: tenantX, State: "offline", Reason: "client_outdated"})
+	if got := r2.take(); len(got) != 0 {
+		t.Fatalf("mailed again after the restart: %v", summary(got))
+	}
+}
