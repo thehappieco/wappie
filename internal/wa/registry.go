@@ -68,6 +68,10 @@ type RegistryConfig struct {
 	// test passes fakes.
 	NewPairingDevice func() *store.Device
 	NewPairingClient func(ds *store.Device, log waLog.Logger) Client
+	// Versions answers a device's 405 (DeviceConfig.Versions); one for the
+	// process, since the advertised version is whatsmeow's global. Nil
+	// leaves a refused device offline.
+	Versions *Versions
 }
 
 // Registry owns every supervised device in this process.
