@@ -122,6 +122,42 @@ func TestCompareNewColumn(t *testing.T) {
 	}
 }
 
+// TestCompareNewField: a devices or tenants field the schema before lacked
+// (absent_fields) that the schema after has appears, which migration
+// declares; a field that disappears, or one that was not absent, is never
+// declared.
+func TestCompareNewField(t *testing.T) {
+	const m = `{"format":"wappie-datacheck/2","taken_at":"T","scope":"all",
+ "absent_fields":{"devices":DEVABSENT,"tenants":[]},
+ "workspaces":{"w1":{"fields":{"last_seq":"1"},"devices":{"d1":{"present":true,"fields":{"current_epoch":"1"FIELDS}}}}}}`
+	before := edit(m, "DEVABSENT", `["logout_cause","paused_at"]`, "FIELDS", "")
+	after := edit(m, "DEVABSENT", `[]`, "FIELDS", `,"logout_cause":null,"paused_at":"P"`)
+	if n := Unexpected(mustCompare(t, before, after, Expectations{Kind: ExpectMigration})); n != 0 {
+		t.Fatalf("new fields: %d unexpected", n)
+	}
+	if n := Unexpected(mustCompare(t, before, after, Expectations{})); n == 0 {
+		t.Fatal("new fields passed as equal")
+	}
+	if n := Unexpected(mustCompare(t, after, before, Expectations{Kind: ExpectMigration})); n == 0 {
+		t.Fatal("fields that went passed as a migration")
+	}
+	// A field that was not absent before is not a new column.
+	other := edit(string(after), `"current_epoch":"1"`, `"current_epoch":"1","status":"S"`)
+	if n := Unexpected(mustCompare(t, before, other, Expectations{Kind: ExpectMigration})); n != 1 {
+		t.Fatalf("a field that was not absent: %d unexpected", n)
+	}
+}
+
+// TestCompareTwoFormats: manifests of two layouts are still read, and the
+// format difference says why everything the newer one added differs too.
+func TestCompareTwoFormats(t *testing.T) {
+	newer := edit(baseManifest, "wappie-datacheck/1", Format)
+	diffs := mustCompare(t, []byte(baseManifest), newer, Expectations{})
+	if len(diffs) != 1 || diffs[0].Path != "format" || diffs[0].Declared || !strings.Contains(diffs[0].Why, "one binary") {
+		t.Fatalf("two formats: %+v", diffs)
+	}
+}
+
 // TestCompareSeqOffsetOfSomeNumbers: with numbers named, only they are
 // renumbered, wherever the second manifest holds them; every other
 // number's max seq must stay equal; -allow declares a broken rule too.

@@ -652,14 +652,17 @@ value's hash. `-out` writes it to a new file (it refuses one that exists)
 and the summary to stdout; without `-out` the JSON goes to stdout and the
 summary to stderr. Per workspace and per number (`devices.id`) it holds:
 
-- messages by kind, the first and last `ts`, the count with no `ts`;
+- messages by kind and by the epoch of the content key each names
+  (`by_epoch`, adding up to the same total: `"none"` for a message that
+  names no content key, `"missing"` for one whose key is not there), the
+  first and last `ts`, the count with no `ts`;
 - per table (messages, chats, contacts, group members, receipts, group
   changes, events, media, `ai_derived`, `device_permissions`,
   `reader_preferences`): the row count; a row digest over the row key and
   every clear column; a digest of its own (`columns`) over the row key and
   each split column: `messages.sender_pn`, `chats.chat_pn`, `chats.uid`
-  and `contacts.contact_lid`, which the start's backfills fill, and every
-  column a later migration adds; a ciphertext digest over the row key and
+  and `contacts.contact_lid`, which the start's backfills fill,
+  `media.content_key` (0050), and every column a later migration adds; a ciphertext digest over the row key and
   the SHA-256 of each sealed column; a seq digest over the row key and each
   seq column less the number's lowest seq (a 0, "none yet", as itself, as
   a move keeps it), so a renumbering by one offset leaves it equal;
@@ -677,10 +680,20 @@ summary to stderr. Per workspace and per number (`devices.id`) it holds:
   numbers included, as the hash of its sealed key and the fingerprint of the
   archive key at its (number, epoch);
 - the device fields the database re-derives (`updated_at`, the pause and
-  logout causes and times, `current_epoch`, the deletion dates);
+  logout causes and times, `current_epoch`, the deletion dates). A field
+  the schema lacks is left out of every number's `fields` (never shown as
+  `null`, which is a value) and listed in `absent_fields.devices`
+  (`absent_fields.tenants` likewise for the workspace fields; both always
+  present, `[]` when none is absent);
 - per workspace: `last_seq` and the storage totals, `storage_inventory` per
-  source, `storage_objects`, each account's public key hash and platform
-  wrap hashes, and the read check's keyless and orphan numbers by id (over
+  source, `storage_objects`, each account's public key hash, platform
+  wrap hashes, and the hashes of the other wraps of its key, always
+  present: `wrapped_usk_sha256` (under the password) and
+  `recovery_wrap_sha256` (under the recovery code), `null` when there is
+  none, and `passkey_wraps`, the hash of each live passkey's wrap keyed by
+  the hash of its credential id, `{}` when there is none (a revoked passkey
+  is left out; an account linked to the platform has none of the three
+  after 0049); never the wraps themselves. And the read check's keyless and orphan numbers by id (over
   every live number, not only those a connection holds).
 
 Besides: `schema_migrations`; `mcp_reader_state` (generation and blob
@@ -693,9 +706,16 @@ were to be copied); and the tables left out on purpose (`mcp_outbound`,
 `device_notices`, `mcp_send_chats`, `ai_usage_daily`), with the reason.
 
 **Which binary.** Take both manifests of a change with the same binary.
-A binary newer than the schema still runs: a split column it knows that
-the schema lacks is listed as `absent` and covered by no digest (any other
-column the schema lacks stops the check). A binary older than the schema
+The manifest's `format` is `wappie-datacheck/2`; `compare` still reads a
+`/1` manifest, and reports the two formats as one unexpected difference
+on `format`, with everything `/2` added (`by_epoch`, the wrap hashes,
+`absent_fields`, `media.content_key`'s own digest and the media row digest
+without it) differing besides. A binary newer than the schema still runs:
+a split column it knows that the schema lacks is listed as `absent` and
+covered by no digest, and a device or workspace field it lacks is listed
+in `absent_fields` (any other column the schema lacks stops the check).
+So a restored copy at schema 49, 50 or 51, before the devices fields of
+0050 to 0052 and `media.content_key`, is read by the current binary. A binary older than the schema
 does not cover the columns it does not know. So for an additive migration
 take the manifest before it and the one after it with the new binary:
 `compare -expect migration` then requires every row digest equal and
@@ -728,8 +748,9 @@ differs, `unexpected` or `declared`, and exits 3 if any is unexpected
 
 - `equal` (the default): everything equal. A restore drill, a class a kit.
 - `migration`: new schema versions, and new columns (a shorter `absent`
-  list, the column's own digest and NULL count appearing); every row
-  digest and everything else equal unless allowed.
+  list, the column's own digest and NULL count appearing; a shorter
+  `absent_fields` list, the fields it listed appearing); every row digest
+  and everything else equal unless allowed.
 - `seq-offset`: an export round trip, a move or an import. Each renumbered
   number's `max_seq` (messages, receipts, events) is exactly `-offset`
   higher, each workspace's `last_seq` at least its numbers' highest, and

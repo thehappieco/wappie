@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // WriteSummary writes a short human reading of m: counts and ids only.
@@ -22,6 +23,11 @@ func WriteSummary(w io.Writer, m *Manifest) error {
 	for _, t := range sortedKeys(m.Digests) {
 		if a := m.Digests[t].Absent; len(a) > 0 {
 			fmt.Fprintf(&b, "schema: %s lacks %d columns this binary knows (no digest covers them)\n", t, len(a))
+		}
+	}
+	for _, t := range sortedKeys(m.AbsentFields) {
+		if a := m.AbsentFields[t]; len(a) > 0 {
+			fmt.Fprintf(&b, "schema: %s lacks %d fields this binary shows (%s; left out of its fields)\n", t, len(a), strings.Join(a, ", "))
 		}
 	}
 	for _, id := range sortedKeys(m.Workspaces) {
