@@ -163,12 +163,15 @@ type Device struct {
 	// paired is false while the client has no session (DeviceConfig.Pairing).
 	// Under mu, like the recovery's state: recovering says a recovery runs,
 	// outdatedSeq counts 405s, and outdatedAt is the version the last one
-	// refused. recoveryWG lets Stop wait for a recovery before it
-	// disconnects, so no recovery connects a stopped client.
+	// refused. connectedAt is the version advertised when this device last
+	// called Connect, which is what a later 405 refused (see clientOutdated).
+	// recoveryWG lets Stop wait for a recovery before it disconnects, so no
+	// recovery connects a stopped client.
 	paired      bool
 	recovering  bool
 	outdatedSeq uint64
 	outdatedAt  store.WAVersionContainer
+	connectedAt store.WAVersionContainer
 	recoveryWG  sync.WaitGroup
 }
 
@@ -399,6 +402,7 @@ func (d *Device) connectWithBackoff(ctx context.Context) error {
 				return err
 			}
 		}
+		d.noteConnectVersion()
 		if err := d.cfg.Client.Connect(); err == nil {
 			return nil
 		} else if errors.Is(err, whatsmeow.ErrAlreadyConnected) {
@@ -547,11 +551,23 @@ func (d *Device) clientOutdated(ctx context.Context) {
 	if versions == nil {
 		return
 	}
-	rejected := versions.Advertised()
 	d.mu.Lock()
 	if !d.running {
 		d.mu.Unlock()
 		return
+	}
+	// The refused version is the one this connection's handshake sent, not
+	// the one advertised now: whatsmeow dispatches the event on its own
+	// goroutine, and another number's recovery may have moved the version on
+	// in between. Taking today's would make Refresh see nothing newer, and
+	// this number would wait for the web client's next release. The version
+	// only rises, so the one read before this device's last Connect is at
+	// most what any later handshake of its sent; at worst that costs one
+	// reconnect that is refused again, now at the version in effect, which
+	// then waits like any other.
+	rejected := d.connectedAt
+	if rejected == (store.WAVersionContainer{}) {
+		rejected = versions.Advertised()
 	}
 	d.outdatedSeq++
 	d.outdatedAt = rejected
@@ -576,6 +592,18 @@ func (d *Device) clientOutdated(ctx context.Context) {
 		defer d.recoveryWG.Done()
 		d.recoverOutdated(ctx)
 	}()
+}
+
+// noteConnectVersion records the version advertised as this device
+// connects (connectedAt), for a 405 that follows.
+func (d *Device) noteConnectVersion() {
+	if d.cfg.Versions == nil {
+		return
+	}
+	v := d.cfg.Versions.Advertised()
+	d.mu.Lock()
+	d.connectedAt = v
+	d.mu.Unlock()
 }
 
 // recoverOutdated waits, with backoff, until the advertised version is newer
