@@ -19,7 +19,8 @@ const (
 	ExpectEqual = "equal"
 	// ExpectMigration: an additive migration or backfill. New schema
 	// versions, and the columns the schema before lacked (digests' absent
-	// lists shrink, their own digests and NULL counts appear); every row
+	// lists shrink, their own digests and NULL counts appear; absent_fields
+	// shrink, the devices or tenants fields they listed appear); every row
 	// digest and every other field equal unless allowed. Both manifests
 	// come from one binary.
 	ExpectMigration = "migration"
@@ -138,6 +139,9 @@ func Compare(before, after []byte, exp Expectations) ([]Difference, error) {
 			d.After = &av
 		}
 		d.Declared, d.Why = c.declared(d)
+		if k == "format" && !d.Declared {
+			d.Why = "two layouts: what one has and the other lacks differs too; take both manifests with one binary"
+		}
 		diffs = append(diffs, d)
 	}
 	diffs = append(diffs, c.rules()...)
@@ -352,6 +356,26 @@ func (c *comparer) absentBefore(t string) []string {
 	return jsonList(c.b["digests/"+t+"/absent"])
 }
 
+// absentFieldsBefore are the shown fields of table t ("devices" or
+// "tenants") that BEFORE's schema lacked.
+func (c *comparer) absentFieldsBefore(t string) []string {
+	return jsonList(c.b["absent_fields/"+t])
+}
+
+// shrinks says whether the list after (JSON, or nil for none) holds only
+// entries of before.
+func shrinks(before []string, after *string) bool {
+	if after == nil {
+		return true
+	}
+	for _, v := range jsonList(*after) {
+		if !slices.Contains(before, v) {
+			return false
+		}
+	}
+	return true
+}
+
 func jsonList(v string) []string {
 	var out []string
 	if v == "" {
@@ -391,16 +415,23 @@ func (c *comparer) declared(d Difference) (bool, string) {
 		// A column a migration added: the schema before lacked it, so it
 		// was absent; now it has its own digest (and NULL count).
 		if Match("digests/*/absent", d.Path) {
-			after := []string{}
-			if d.After != nil {
-				after = jsonList(*d.After)
+			if !shrinks(c.absentBefore(seg[1]), d.After) {
+				return false, "a column the schema had is gone"
 			}
-			before := c.absentBefore(seg[1])
-			for _, col := range after {
-				if !slices.Contains(before, col) {
-					return false, "a column the schema had is gone"
-				}
+			return true, "a new column"
+		}
+		// A devices or tenants field the schema before lacked: listed in
+		// absent_fields, left out of every Fields map; now shown.
+		if Match("absent_fields/*", d.Path) {
+			if !shrinks(c.absentFieldsBefore(seg[1]), d.After) {
+				return false, "a column the schema had is gone"
 			}
+			return true, "a new column"
+		}
+		if added && Match("workspaces/*/devices/*/fields/*", d.Path) && slices.Contains(c.absentFieldsBefore("devices"), seg[5]) {
+			return true, "a new column"
+		}
+		if added && Match("workspaces/*/fields/*", d.Path) && slices.Contains(c.absentFieldsBefore("tenants"), seg[3]) {
 			return true, "a new column"
 		}
 		if added && (Match("workspaces/*/devices/*/tables/*/columns/*", d.Path) || Match("workspaces/*/devices/*/tables/*/nulls/*", d.Path) ||

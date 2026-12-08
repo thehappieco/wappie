@@ -113,7 +113,17 @@ func Collect(ctx context.Context, tx pgx.Tx, opts Options) (*Manifest, error) {
 		}
 		m.Digests[s.name] = d
 	}
-	ids, err := collectWorkspaces(ctx, tx, m)
+	m.AbsentFields = map[string][]string{}
+	for table, fields := range shownFields {
+		m.AbsentFields[table] = []string{}
+		for _, f := range fields {
+			if absent[table][f] {
+				m.AbsentFields[table] = append(m.AbsentFields[table], f)
+			}
+		}
+		slices.Sort(m.AbsentFields[table])
+	}
+	ids, err := collectWorkspaces(ctx, tx, m, present(workspaceFields, absent["tenants"]))
 	if err != nil {
 		return nil, err
 	}
@@ -143,27 +153,15 @@ func Collect(ctx context.Context, tx pgx.Tx, opts Options) (*Manifest, error) {
 }
 
 // absentColumns are, per table, the spec's split columns this schema
-// lacks. Any other column of the spec that it lacks is ErrSchema.
+// lacks, and under "devices" and "tenants" the fields the manifest shows
+// that it lacks (a restored copy at an older schema). Any other column of
+// the spec that it lacks is ErrSchema.
 func absentColumns(ctx context.Context, tx pgx.Tx) (map[string]map[string]bool, error) {
 	out := map[string]map[string]bool{}
 	for _, s := range tables {
-		rows, err := tx.Query(ctx, `SELECT attname::text FROM pg_attribute
-			WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped`, s.name)
+		have, err := columnsOf(ctx, tx, s.name)
 		if err != nil {
-			return nil, fmt.Errorf("datacheck: columns of %s: %w", s.name, err)
-		}
-		have := map[string]bool{}
-		for rows.Next() {
-			var c string
-			if err := rows.Scan(&c); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("datacheck: columns of %s: %w", s.name, err)
-			}
-			have[c] = true
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, fmt.Errorf("datacheck: columns of %s: %w", s.name, err)
+			return nil, err
 		}
 		out[s.name] = map[string]bool{}
 		for _, list := range [][]string{s.key, s.clear, s.sealed, s.seq} {
@@ -179,7 +177,55 @@ func absentColumns(ctx context.Context, tx pgx.Tx) (map[string]map[string]bool, 
 			}
 		}
 	}
+	for table, fields := range shownFields {
+		have, err := columnsOf(ctx, tx, table)
+		if err != nil {
+			return nil, err
+		}
+		out[table] = map[string]bool{}
+		for _, f := range fields {
+			if !have[f] {
+				out[table][f] = true
+			}
+		}
+	}
 	return out, nil
+}
+
+// shownFields are the tables whose fields the manifest shows as they are.
+var shownFields = map[string][]string{"devices": deviceFields, "tenants": workspaceFields}
+
+// present are fields less those absent, in fields' order.
+func present(fields []string, absent map[string]bool) []string {
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if !absent[f] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// columnsOf are the columns table has in this schema.
+func columnsOf(ctx context.Context, tx pgx.Tx, table string) (map[string]bool, error) {
+	rows, err := tx.Query(ctx, `SELECT attname::text FROM pg_attribute
+		WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped`, table)
+	if err != nil {
+		return nil, fmt.Errorf("datacheck: columns of %s: %w", table, err)
+	}
+	defer rows.Close()
+	have := map[string]bool{}
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			return nil, fmt.Errorf("datacheck: columns of %s: %w", table, err)
+		}
+		have[c] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("datacheck: columns of %s: %w", table, err)
+	}
+	return have, nil
 }
 
 func collectSchema(ctx context.Context, tx pgx.Tx, m *Manifest) error {
@@ -200,9 +246,9 @@ func collectSchema(ctx context.Context, tx pgx.Tx, m *Manifest) error {
 }
 
 // collectWorkspaces reads the tenants rows in scope, in id order.
-func collectWorkspaces(ctx context.Context, tx pgx.Tx, m *Manifest) ([]string, error) {
-	cols := make([]string, len(workspaceFields))
-	for i, f := range workspaceFields {
+func collectWorkspaces(ctx context.Context, tx pgx.Tx, m *Manifest, fields []string) ([]string, error) {
+	cols := make([]string, len(fields))
+	for i, f := range fields {
 		cols[i] = f + "::text"
 	}
 	q := `SELECT id::text, ` + strings.Join(cols, ", ") + ` FROM tenants WHERE ($1 = 'all' OR id::text = $1) ORDER BY id::text COLLATE "C"`
@@ -213,7 +259,7 @@ func collectWorkspaces(ctx context.Context, tx pgx.Tx, m *Manifest) ([]string, e
 	defer rows.Close()
 	var ids []string
 	for rows.Next() {
-		vals, err := scanText(rows, 1+len(workspaceFields))
+		vals, err := scanText(rows, 1+len(fields))
 		if err != nil {
 			return nil, fmt.Errorf("datacheck: workspaces: %w", err)
 		}
@@ -222,7 +268,7 @@ func collectWorkspaces(ctx context.Context, tx pgx.Tx, m *Manifest) ([]string, e
 			Fields: map[string]*string{}, Inventory: map[string]Total{}, Users: map[string]User{},
 			ReadCheck: ReadCheck{Keyless: []string{}, Orphan: []string{}}, Devices: map[string]*Device{},
 		}
-		for i, f := range workspaceFields {
+		for i, f := range fields {
 			w.Fields[f] = vals[1+i]
 		}
 		m.Workspaces[id] = w
@@ -246,12 +292,18 @@ func collectWorkspace(ctx context.Context, tx pgx.Tx, id string, w *Workspace, a
 	if _, err := tx.Exec(ctx, `SELECT set_config($1, $2, true)`, pg.TenantGUC, id); err != nil {
 		return fmt.Errorf("scope: %w", err)
 	}
+	devicesStep := func(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
+		return collectDevices(ctx, tx, id, w, present(deviceFields, absent["devices"]))
+	}
 	tablesStep := func(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
 		return collectTables(ctx, tx, id, w, absent)
 	}
+	readCheckStep := func(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
+		return collectReadCheck(ctx, tx, id, w, !absent["devices"]["deleted_at"])
+	}
 	steps := []func(context.Context, pgx.Tx, string, *Workspace) error{
-		collectDevices, collectMessageStats, collectChatOrder, tablesStep, collectMedia,
-		collectContentKeys, collectArchiveKeys, collectGrants, collectUsers, collectStorage, collectReadCheck,
+		devicesStep, collectMessageStats, collectMessageEpochs, collectChatOrder, tablesStep, collectMedia,
+		collectContentKeys, collectArchiveKeys, collectGrants, collectUsers, collectPasskeys, collectStorage, readCheckStep,
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, id, w); err != nil {
@@ -268,7 +320,7 @@ func (w *Workspace) device(id string) *Device {
 		return d
 	}
 	d := &Device{
-		Messages:  MessageStats{ByKind: map[string]int64{}},
+		Messages:  MessageStats{ByKind: map[string]int64{}, ByEpoch: map[string]int64{}},
 		ChatOrder: map[string]string{}, Tables: map[string]*Table{}, Media: map[string]Total{},
 		ContentKeys: map[string]ContentKeys{}, ArchiveKeys: map[string]ArchiveKey{}, Grants: map[string]Grant{},
 	}
@@ -280,9 +332,10 @@ func (w *Workspace) device(id string) *Device {
 // number's in its quarantine included: the restrictive policy
 // device_quarantine (0050) hides those from a role subject to RLS unless
 // the read opts in, which the data check does in its READ ONLY snapshot.
-func collectDevices(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
-	cols := make([]string, len(deviceFields))
-	for i, f := range deviceFields {
+// fields are deviceFields less those the schema lacks.
+func collectDevices(ctx context.Context, tx pgx.Tx, id string, w *Workspace, fields []string) error {
+	cols := make([]string, len(fields))
+	for i, f := range fields {
 		cols[i] = f + "::text"
 	}
 	return store.ReadExcludedTx(ctx, tx, func() error {
@@ -292,14 +345,14 @@ func collectDevices(ctx context.Context, tx pgx.Tx, id string, w *Workspace) err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			vals, err := scanText(rows, 1+len(deviceFields))
+			vals, err := scanText(rows, 1+len(fields))
 			if err != nil {
 				return fmt.Errorf("devices: %w", err)
 			}
 			d := w.device(*vals[0])
 			d.Present = true
 			d.Fields = map[string]*string{}
-			for i, f := range deviceFields {
+			for i, f := range fields {
 				d.Fields[f] = vals[1+i]
 			}
 		}
@@ -330,6 +383,32 @@ func collectMessageStats(ctx context.Context, tx pgx.Tx, id string, w *Workspace
 		if hi != nil && (st.MaxTS == nil || *hi > *st.MaxTS) {
 			st.MaxTS = hi
 		}
+	}
+	return rows.Err()
+}
+
+// collectMessageEpochs counts each number's messages by the epoch of the
+// content key each names. content_key_id has no foreign key, so a key that
+// is not there is counted as "missing", not as "none" (no key named). The
+// join names the workspace on both sides, so a role subject to RLS and one
+// that bypasses it count the same rows.
+func collectMessageEpochs(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
+	rows, err := tx.Query(ctx, `SELECT m.device_id::text,
+		CASE WHEN m.content_key_id IS NULL THEN 'none' WHEN k.id IS NULL THEN 'missing' ELSE k.epoch::text END, count(*)
+		FROM messages m LEFT JOIN content_keys k
+			ON k.tenant_id = m.tenant_id AND k.device_id = m.device_id AND k.id = m.content_key_id
+		WHERE m.tenant_id = $1 GROUP BY 1, 2`, id)
+	if err != nil {
+		return fmt.Errorf("messages by epoch: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dev, epoch string
+		var n int64
+		if err := rows.Scan(&dev, &epoch, &n); err != nil {
+			return fmt.Errorf("messages by epoch: %w", err)
+		}
+		w.device(dev).Messages.ByEpoch[epoch] = n
 	}
 	return rows.Err()
 }
@@ -672,6 +751,7 @@ func collectGrants(ctx context.Context, tx pgx.Tx, id string, w *Workspace) erro
 
 func collectUsers(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
 	rows, err := tx.Query(ctx, `SELECT u.id::text, encode(sha256(u.public_key), 'hex'),
+		encode(sha256(u.wrapped_usk), 'hex'), encode(sha256(u.recovery_wrap), 'hex'),
 		encode(sha256(convert_to(p.product_key_id, 'UTF8')), 'hex'), encode(sha256(p.wrap), 'hex')
 		FROM users u LEFT JOIN platform_wraps p ON p.user_id = u.id WHERE u.tenant_id = $1`, id)
 	if err != nil {
@@ -680,12 +760,16 @@ func collectUsers(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error
 	defer rows.Close()
 	for rows.Next() {
 		var user, pub string
-		var keyID, wrap *string
-		if err := rows.Scan(&user, &pub, &keyID, &wrap); err != nil {
+		var password, recovery, keyID, wrap *string
+		if err := rows.Scan(&user, &pub, &password, &recovery, &keyID, &wrap); err != nil {
 			return fmt.Errorf("users: %w", err)
 		}
 		u := w.Users[user]
 		u.PublicKeySHA256 = pub
+		u.WrappedUSKSHA256, u.RecoveryWrapSHA256 = password, recovery
+		if u.PasskeyWraps == nil {
+			u.PasskeyWraps = map[string]string{}
+		}
 		if keyID != nil && wrap != nil {
 			if u.PlatformWraps == nil {
 				u.PlatformWraps = map[string]string{}
@@ -695,6 +779,47 @@ func collectUsers(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error
 		w.Users[user] = u
 	}
 	return rows.Err()
+}
+
+// collectPasskeys reads each account's live passkeys. user_passkeys shows a
+// role subject to RLS only the rows of app.user_id (own_passkeys), so each
+// account's are read with it set to that account, transaction-local, and
+// unset after: the server's role and one that bypasses RLS read the same
+// rows. A revoked passkey opens nothing and is left out, so a revocation
+// shows as a wrap gone.
+func collectPasskeys(ctx context.Context, tx pgx.Tx, _ string, w *Workspace) error {
+	users := make([]string, 0, len(w.Users))
+	for user := range w.Users {
+		users = append(users, user)
+	}
+	slices.Sort(users)
+	for _, user := range users {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.user_id', $1, true)`, user); err != nil {
+			return fmt.Errorf("passkeys: %w", err)
+		}
+		rows, err := tx.Query(ctx, `SELECT encode(sha256(credential_id), 'hex'), encode(sha256(wrapped_usk), 'hex')
+			FROM user_passkeys WHERE user_id = $1 AND revoked_at IS NULL`, user)
+		if err != nil {
+			return fmt.Errorf("passkeys: %w", err)
+		}
+		u := w.Users[user]
+		for rows.Next() {
+			var credential, wrap string
+			if err := rows.Scan(&credential, &wrap); err != nil {
+				rows.Close()
+				return fmt.Errorf("passkeys: %w", err)
+			}
+			u.PasskeyWraps[credential] = wrap
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("passkeys: %w", err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('app.user_id', '', true)`); err != nil {
+		return fmt.Errorf("passkeys: %w", err)
+	}
+	return nil
 }
 
 func collectStorage(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
@@ -725,10 +850,15 @@ func collectStorage(ctx context.Context, tx pgx.Tx, id string, w *Workspace) err
 // collectReadCheck counts the start's read check's numbers (DS48,
 // store.EndConnectionsWithoutRead) over every live number, not only those
 // a connection holds: keyless has no archive key (epoch 0); orphan has one
-// and no grant to anyone but a connection's or a consent's account.
-func collectReadCheck(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
+// and no grant to anyone but a connection's or a consent's account. A schema
+// before 0050 has no deleted numbers (deletions), so every number is live.
+func collectReadCheck(ctx context.Context, tx pgx.Tx, id string, w *Workspace, deletions bool) error {
+	live := ""
+	if deletions {
+		live = " AND d.deleted_at IS NULL"
+	}
 	rows, err := tx.Query(ctx, `SELECT d.id::text, d.current_epoch = 0 FROM devices d
-		WHERE d.tenant_id = $1 AND d.deleted_at IS NULL AND (d.current_epoch = 0 OR NOT EXISTS (
+		WHERE d.tenant_id = $1`+live+` AND (d.current_epoch = 0 OR NOT EXISTS (
 			SELECT 1 FROM device_key_grants g WHERE g.tenant_id = $1 AND g.device_id = d.id
 			AND NOT EXISTS (SELECT 1 FROM mcp_connections c WHERE c.tenant_id = $1 AND c.service_user_id = g.user_id)
 			AND NOT EXISTS (SELECT 1 FROM workspace_memberships m WHERE m.tenant_id = $1 AND m.user_id = g.user_id

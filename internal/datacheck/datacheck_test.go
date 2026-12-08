@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -70,13 +73,26 @@ type world struct {
 	messages                 *store.Messages
 	pub1                     seal.PublicKey
 	directMessages, allTexts int
+	// before50 is a schema before 0050 (no devices.deleted_at).
+	before50 bool
 }
 
 func seed(t *testing.T) *world {
 	t.Helper()
+	return seedAt(t, migrate.Run)
+}
+
+// seedAt seeds a database that apply migrates: a restored copy at an older
+// schema with migrate.Through.
+func seedAt(t *testing.T, apply pgtest.Migrator) *world {
+	t.Helper()
 	ctx := context.Background()
-	pool := pgtest.Fresh(t, migrate.Run)
+	pool := pgtest.Fresh(t, apply)
 	w := &world{pool: pool, bucket: newMemBucket(), keys: store.NewKeys(pool), messages: store.NewMessages(pool)}
+	if err := pool.QueryRow(ctx, `SELECT NOT EXISTS (SELECT 1 FROM pg_attribute
+		WHERE attrelid = to_regclass('devices') AND attname = 'deleted_at' AND NOT attisdropped)`).Scan(&w.before50); err != nil {
+		t.Fatal(err)
+	}
 	w.directChat, w.groupChat = devicePN+"@s.whatsapp.net", "120363000000000001@g.us"
 	for _, s := range []struct {
 		id   *uuid.UUID
@@ -223,6 +239,13 @@ func (w *world) exec(t *testing.T, tenant uuid.UUID, q string, args ...any) {
 
 func (w *world) grant(t *testing.T, user uuid.UUID, epoch uint16) {
 	t.Helper()
+	if w.before50 {
+		// store.Keys.PutGrant reads devices.deleted_at (0050): the row as
+		// it writes it.
+		w.exec(t, w.tenant, `INSERT INTO device_key_grants (tenant_id, device_id, user_id, epoch, sealed_dsk, granted_by)
+			VALUES ($1, $2, $3, $4, $5, $6)`, w.tenant, w.device, user, int16(epoch), []byte("grant for "+user.String()), w.owner)
+		return
+	}
 	fp, err := w.keys.ArchiveKeyFingerprintAt(context.Background(), w.tenant, w.device, epoch)
 	if err != nil {
 		t.Fatal(err)
@@ -780,5 +803,191 @@ func TestAFileWithNoPathIsAnError(t *testing.T) {
 	defer tx.Rollback(ctx) //nolint:errcheck // read only
 	if _, err := datacheck.Collect(ctx, tx, datacheck.Options{Files: map[string]string{"deletion_ledger": ""}}); !errors.Is(err, datacheck.ErrNoFilePath) {
 		t.Fatalf("an empty path: %v", err)
+	}
+}
+
+// TestMessagesByEpochAndKeyWraps: each number's messages are counted by the
+// epoch of the content key each names ("none" for no key, "missing" for a
+// key that is not there), adding up to the count by kind; each account has
+// the hash of its password and recovery wraps (null when none) and of each
+// live passkey's wrap by the hash of its credential id (empty when none),
+// read as the server's role, which sees a passkey only as its owner.
+func TestMessagesByEpochAndKeyWraps(t *testing.T) {
+	w := seed(t)
+	ctx := context.Background()
+	w.exec(t, w.tenant, `UPDATE messages SET content_key_id = NULL WHERE wa_id = 'WA001'`)
+	w.exec(t, w.tenant, `UPDATE messages SET content_key_id = 9999 WHERE wa_id = 'WA002'`)
+	w.exec(t, w.tenant, `UPDATE users SET recovery_wrap = 'recovery wrap' WHERE id = $1`, w.owner)
+	passkey := func(credential, wrap byte, revoked bool) {
+		t.Helper()
+		if err := pg.InTenantTx(ctx, w.pool, w.tenant.String(), func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT set_config('app.user_id', $1, true)`, w.owner.String()); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO user_passkeys (user_id, credential_id, credential, label, rp_id, prf_salt, wrapped_usk, revoked_at)
+				VALUES ($1, $2, '{}', 'Recognisable Passkey Label', 'label.test', $3, $4, CASE WHEN $5 THEN now() END)`,
+				w.owner, bytes.Repeat([]byte{credential}, 16), make([]byte, 32), bytes.Repeat([]byte{wrap}, 61), revoked)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	passkey(1, 0xa1, false)
+	passkey(2, 0xa2, true)
+	hash := func(b []byte) string {
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+
+	m, j, _ := w.run(t, "", false)
+	ws := m.Workspaces[w.tenant.String()]
+	d := ws.Devices[w.device.String()]
+	want := map[string]int64{"1": int64(w.allTexts - 2), "none": 1, "missing": 1}
+	if !maps.Equal(d.Messages.ByEpoch, want) {
+		t.Fatalf("messages by epoch: %v, want %v", d.Messages.ByEpoch, want)
+	}
+	var byKind, byEpoch int64
+	for _, n := range d.Messages.ByKind {
+		byKind += n
+	}
+	for _, n := range d.Messages.ByEpoch {
+		byEpoch += n
+	}
+	if byKind != byEpoch {
+		t.Fatalf("by epoch adds up to %d, by kind to %d", byEpoch, byKind)
+	}
+	if k := ws.Devices[w.keyless.String()]; k == nil || k.Messages.ByEpoch == nil || len(k.Messages.ByEpoch) != 0 {
+		t.Fatalf("a number without messages: %+v", k)
+	}
+
+	owner, person := ws.Users[w.owner.String()], ws.Users[w.person.String()]
+	if owner.WrappedUSKSHA256 == nil || *owner.WrappedUSKSHA256 != hash([]byte("wrapped")) ||
+		owner.RecoveryWrapSHA256 == nil || *owner.RecoveryWrapSHA256 != hash([]byte("recovery wrap")) {
+		t.Fatalf("the owner's wraps: %+v", owner)
+	}
+	wantPasskeys := map[string]string{hash(bytes.Repeat([]byte{1}, 16)): hash(bytes.Repeat([]byte{0xa1}, 61))}
+	if !maps.Equal(owner.PasskeyWraps, wantPasskeys) {
+		t.Fatalf("the owner's passkey wraps (the revoked one left out): %v", owner.PasskeyWraps)
+	}
+	if person.RecoveryWrapSHA256 != nil || person.PasskeyWraps == nil || len(person.PasskeyWraps) != 0 {
+		t.Fatalf("an account without a recovery wrap or a passkey: %+v", person)
+	}
+	// Always present: null and {} when there is none.
+	for _, field := range []string{`"recovery_wrap_sha256": null`, `"passkey_wraps": {}`, `"by_epoch": {}`, `"none": 1`, `"missing": 1`} {
+		if !bytes.Contains(j, []byte(field)) {
+			t.Fatalf("the manifest lacks %s", field)
+		}
+	}
+	if bytes.Contains(j, []byte("Recognisable Passkey Label")) || bytes.Contains(j, []byte("label.test")) {
+		t.Fatal("a passkey's label or relying party is in the manifest")
+	}
+
+	// The same snapshot read again is equal; a passkey revoked, or a key
+	// a message names changed, is a difference.
+	_, again, _ := w.run(t, "", false)
+	if diffs, report := compare(t, j, again, datacheck.Expectations{}); len(diffs) != 0 {
+		t.Fatalf("two runs differ:\n%s", report)
+	}
+	if err := pg.InTenantTx(ctx, w.pool, w.tenant.String(), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.user_id', $1, true)`, w.owner.String()); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE user_passkeys SET revoked_at = now() WHERE user_id = $1`, w.owner)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.exec(t, w.tenant, `UPDATE messages SET content_key_id = NULL WHERE wa_id = 'WA003'`)
+	_, changed, _ := w.run(t, "", false)
+	_, report := compare(t, j, changed, datacheck.Expectations{})
+	users := "workspaces/" + w.tenant.String() + "/users/" + w.owner.String() + "/passkey_wraps"
+	epochs := "workspaces/" + w.tenant.String() + "/devices/" + w.device.String() + "/messages/by_epoch/"
+	for _, p := range []string{users, epochs + "1", epochs + "none"} {
+		if !strings.Contains(report, "unexpected "+p) {
+			t.Fatalf("%s went unseen:\n%s", p, report)
+		}
+	}
+}
+
+// TestAnOlderSchema: a restored copy at schema 49, 50 or 51 (before the
+// devices fields of 0050 to 0052 and media.content_key of 0050) is read:
+// the fields it lacks are listed in absent_fields and left out of every
+// number's fields, the columns in digests' absent; every other part is
+// there. The same database migrated to the newest schema then compares to
+// it as a migration, with nothing unexpected.
+func TestAnOlderSchema(t *testing.T) {
+	deletion := []string{"deleted_at", "deleted_by", "pause_seq", "purge_after", "purge_started_at"}
+	settings := []string{"logout_cause", "paused_at", "paused_by_kind", "paused_by_user", "unpaused_at"}
+	for _, c := range []struct {
+		version int
+		absent  []string
+		media   []string
+	}{
+		{49, slices.Concat(deletion, []string{"pause_cause"}, settings), []string{"content_key"}},
+		{50, slices.Concat([]string{"pause_cause"}, settings), nil},
+		{51, settings, nil},
+	} {
+		t.Run(fmt.Sprint(c.version), func(t *testing.T) {
+			w := seedAt(t, migrate.Through(c.version))
+			m, before, _ := w.run(t, "", true)
+			slices.Sort(c.absent)
+			newest := 0
+			for v := range m.Schema {
+				if n, err := strconv.Atoi(v); err == nil && n > newest {
+					newest = n
+				}
+			}
+			if newest != c.version {
+				t.Fatalf("schema %d, want %d", newest, c.version)
+			}
+			if !slices.Equal(m.AbsentFields["devices"], c.absent) || m.AbsentFields["tenants"] == nil || len(m.AbsentFields["tenants"]) != 0 {
+				t.Fatalf("absent fields: %v, want devices %v", m.AbsentFields, c.absent)
+			}
+			if a := m.Digests["media"].Absent; !slices.Equal(a, c.media) {
+				t.Fatalf("media absent: %v, want %v", a, c.media)
+			}
+			ws := m.Workspaces[w.tenant.String()]
+			d := ws.Devices[w.device.String()]
+			for _, f := range c.absent {
+				if _, ok := d.Fields[f]; ok {
+					t.Fatalf("an absent field is shown: %s", f)
+				}
+			}
+			if d.Fields["current_epoch"] == nil || *d.Fields["current_epoch"] != "1" || d.Fields["paused"] == nil {
+				t.Fatalf("the number's fields: %v", d.Fields)
+			}
+			if !maps.Equal(d.Messages.ByEpoch, map[string]int64{"1": int64(w.allTexts)}) || len(d.Grants) != 2 ||
+				d.Tables["media"].Count != 2 || ws.Users[w.owner.String()].WrappedUSKSHA256 == nil {
+				t.Fatalf("the number at %d: %+v", c.version, d)
+			}
+			if !slices.Equal(ws.ReadCheck.Keyless, []string{w.keyless.String()}) {
+				t.Fatalf("read check: %+v", ws.ReadCheck)
+			}
+			var summary bytes.Buffer
+			if err := datacheck.WriteSummary(&summary, m); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(summary.String(), fmt.Sprintf("schema: devices lacks %d fields", len(c.absent))) {
+				t.Fatalf("summary:\n%s", summary.String())
+			}
+			_, again, _ := w.run(t, "", true)
+			if diffs, report := compare(t, before, again, datacheck.Expectations{}); len(diffs) != 0 {
+				t.Fatalf("two runs differ:\n%s", report)
+			}
+
+			if err := migrate.Run(context.Background(), w.pool, slog.New(slog.DiscardHandler)); err != nil {
+				t.Fatal(err)
+			}
+			m2, after, _ := w.run(t, "", true)
+			if len(m2.AbsentFields["devices"]) != 0 || len(m2.Digests["media"].Absent) != 0 {
+				t.Fatalf("absent after migrating: %v %v", m2.AbsentFields, m2.Digests["media"].Absent)
+			}
+			if diffs, report := compare(t, before, after, datacheck.Expectations{Kind: datacheck.ExpectMigration}); datacheck.Unexpected(diffs) != 0 {
+				t.Fatalf("migrated from %d:\n%s", c.version, report)
+			}
+			if diffs, report := compare(t, after, before, datacheck.Expectations{Kind: datacheck.ExpectMigration}); datacheck.Unexpected(diffs) == 0 {
+				t.Fatalf("back to %d passed as a migration:\n%s", c.version, report)
+			}
+		})
 	}
 }

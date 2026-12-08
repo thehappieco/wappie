@@ -104,7 +104,9 @@ var tables = []tableSpec{
 		device: "m.device_id",
 		clear: []string{"media_type", "mimetype", "file_length", "file_sha256", "file_enc_sha256", "direct_path", "url",
 			"width", "height", "seconds", "waveform", "sidecar", "is_gif", "content_key_id", "download_status",
-			"object_key", "object_size", "content_key"},
+			"object_key", "object_size"},
+		// content_key (0050) is generated from object_key.
+		split:   []string{"content_key"},
 		sealed:  []string{"media_key_sealed", "thumb_sealed", "filename_sealed"},
 		leftOut: []string{"download_error", "attempts", "next_attempt_at", "claimed_at", "downloaded_at", "created_at"},
 	},
@@ -137,7 +139,8 @@ var excluded = map[string]string{
 // deviceFields are the devices columns the manifest shows: those the
 // database re-derives (devices_touch, the pause and logout causes) and
 // those a change may declare. Never label, pn, lid, push_name,
-// status_reason or wa_leftover.
+// status_reason or wa_leftover. A field the schema lacks (those of 0050 to
+// 0052 in a restored copy before them) is listed in absent_fields.
 var deviceFields = []string{"archive_tenant_id", "current_epoch", "status", "receipt_mode", "paused", "pause_seq",
 	"pause_cause", "logout_cause", "paused_at", "paused_by_kind", "paused_by_user", "unpaused_at", "updated_at",
 	"deleted_at", "deleted_by", "purge_after", "purge_started_at"}

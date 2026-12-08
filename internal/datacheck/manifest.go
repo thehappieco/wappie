@@ -14,7 +14,10 @@ package datacheck
 
 // Format names this manifest's layout. A change to what a digest covers
 // changes the Digests section, so a comparison across two binaries shows it.
-const Format = "wappie-datacheck/1"
+// 2 added messages.by_epoch, the users' password, recovery and passkey wrap
+// hashes and absent_fields, and moved media.content_key (0050) from the row
+// digest to a split column, so a schema before 0050 can be read.
+const Format = "wappie-datacheck/2"
 
 // Manifest is the whole data check. Every collection is a JSON object keyed
 // by an id, so the encoding is sorted and two manifests diff line by line.
@@ -29,6 +32,12 @@ type Manifest struct {
 	// Digests says, per table, which columns each digest covers and which it
 	// leaves out, so a manifest explains itself.
 	Digests map[string]DigestSpec `json:"digests"`
+	// AbsentFields are, for "devices" and "tenants", the fields the manifest
+	// shows (Device.Fields, Workspace.Fields) that this database's schema
+	// lacks, sorted: a restored copy at an older schema (0049 to 0051). Such
+	// a field is left out of every Fields map, never shown as null, which
+	// is a value. Both keys are always present, empty when none is absent.
+	AbsentFields map[string][]string `json:"absent_fields"`
 	// Excluded names the tables that carry a number's data and are left out
 	// on purpose, with the reason.
 	Excluded   map[string]string     `json:"excluded"`
@@ -101,11 +110,24 @@ type Total struct {
 	Bytes int64 `json:"bytes"`
 }
 
-// User is one account's keys: the hash of its public key and of each of its
-// platform wraps, keyed by the hash of the product key id.
+// User is one account's keys: the hash of its public key and of each wrap of
+// its secret key, never the bytes. Every wrap field is always present: a
+// wrap the account has not got is null (WrappedUSK, RecoveryWrap) or an
+// empty map (PasskeyWraps). An account linked to the platform has none of
+// them after 0049, which deletes its passkeys and nulls the other two.
 type User struct {
-	PublicKeySHA256 string            `json:"public_key_sha256"`
-	PlatformWraps   map[string]string `json:"platform_wraps,omitempty"`
+	PublicKeySHA256 string `json:"public_key_sha256"`
+	// PlatformWraps are keyed by the hash of the product key id.
+	PlatformWraps map[string]string `json:"platform_wraps,omitempty"`
+	// WrappedUSKSHA256 is the hash of users.wrapped_usk, the key under the
+	// password.
+	WrappedUSKSHA256 *string `json:"wrapped_usk_sha256"`
+	// RecoveryWrapSHA256 is the hash of users.recovery_wrap, the key under
+	// the recovery code.
+	RecoveryWrapSHA256 *string `json:"recovery_wrap_sha256"`
+	// PasskeyWraps are the hash of each live (not revoked) passkey's
+	// user_passkeys.wrapped_usk, keyed by the hash of its credential id.
+	PasskeyWraps map[string]string `json:"passkey_wraps"`
 }
 
 // ReadCheck lists numbers by id.
@@ -144,9 +166,14 @@ type Device struct {
 // MessageStats are the messages of one number.
 type MessageStats struct {
 	ByKind map[string]int64 `json:"by_kind"`
-	MinTS  *string          `json:"min_ts"`
-	MaxTS  *string          `json:"max_ts"`
-	NullTS int64            `json:"null_ts"`
+	// ByEpoch counts the messages by the epoch of the content key they name
+	// (content_keys.epoch at the row's number and content_key_id): "none"
+	// for a message that names no content key, "missing" for one whose key
+	// is not there. It adds up to ByKind's total.
+	ByEpoch map[string]int64 `json:"by_epoch"`
+	MinTS   *string          `json:"min_ts"`
+	MaxTS   *string          `json:"max_ts"`
+	NullTS  int64            `json:"null_ts"`
 }
 
 // Table is one table's rows of one number.
