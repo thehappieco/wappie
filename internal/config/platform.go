@@ -60,7 +60,8 @@ type Platform struct {
 	LocalLogin LocalLogin
 	// AlertEmail, when set and mail is configured, also receives the alert
 	// raised when a sign-in presents another account key than the pinned one,
-	// and alone receives the reader clock alerts (docs/mcp-enclave.md §5.1).
+	// and alone receives the reader clock alerts (docs/mcp-enclave.md §5.1)
+	// and the number offline alerts (docs/deployment.md).
 	AlertEmail string
 }
 

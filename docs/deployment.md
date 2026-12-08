@@ -226,6 +226,98 @@ latest version. Store v16 (whatsmeow `f9f3b1a41006`) adds
 `whatsmeow_chat_settings.wasa_root_secret_id` with compat 8, so the previous
 build (store v15) opens it and ignores the column.
 
+### Number offline alerts
+
+On 2026-12-07 at 23:23Z the owner's number went offline (WhatsApp answered
+"Client outdated (405)") and nobody noticed for about 20 hours. Since then
+the server mails the operator when a number it is supposed to keep connected
+has not been online for 30 minutes (`internal/numalert`).
+
+**On or off.** They are on when `WS_SECURITY_ALERT_EMAIL`, a mail server
+(`WS_SMTP_ADDR`, `WS_MAIL_FROM`) and a state directory (the deletion
+ledger's, `WS_DELETION_LEDGER`) are set, as the reader clock alerts
+(`docs/mcp-enclave.md` §5.1), whether or not the assistant connector is on.
+Each serving start logs `number offline alerts on` (with the threshold and
+the directory) or `number offline alerts off` with the reason, once. A
+maintenance start runs no supervisor and logs neither.
+`WS_NUMBER_OFFLINE_ALERT_AFTER` sets the threshold: whole minutes from `5m`
+to `24h`, `30m` by default; anything else refuses the start.
+
+**Which numbers.** The supervisor's pass, every 30 seconds, looks at every
+live number: one in an active workspace whose capture is not stopped, not
+deleted, not paused (by a person, a key, a move or a deletion), and paired
+at least once. A number that was never linked, one mid-way through its first
+pairing, a paused or deleted one and every number of a workspace that is not
+active or whose storage stopped capture are not watched: they are stopped on
+purpose. A logged-out or banned number is watched: it is not syncing, and it
+needs somebody to link it again or wait out the ban, so it is mailed like
+any other. A number is online while this process holds it with an
+authenticated, connected client, or while another process holds its device
+lock (its last claim said so) and its row says online.
+
+**Episodes.** The first pass that sees a live number not online opens its
+episode; the first that sees it online closes it. An episode still open at
+the threshold is mailed once, and its close is mailed once more ("back
+online"). An episode that closes before the threshold mails nothing. A
+number that stops being live (paused, deleted, its workspace stopped) ends
+its episode with no mail. The count starts when this server first saw the
+number not online: a number that does not connect after a restart counts
+from the first pass after the start, about 30 seconds in, and an episode
+open before a restart keeps its start, so the downtime counts.
+
+**The mail.** To `WS_SECURITY_ALERT_EMAIL` alone. The subject is `Wappie: a
+number has been offline for 30 minutes` (or `Wappie: N numbers have been
+offline for 30 minutes`), and `Wappie: a number is back online` (or `N
+numbers are back online`). Each number is named by its `device` id and its
+`workspace` id, with its `state` (the device status: `offline`,
+`logged_out`, `banned`, `pairing`, ...), a `reason` word and `offline since`
+(UTC); the back-online mail has `online again` and `minutes offline`
+instead. Each reason named is followed by what it means and what to do. The
+mail ends with `server:` (`WS_APP_URL`) and the time. It never carries a
+phone number, a JID, a push name, a label or a message: the mailer refuses
+any id that is not a UUID and any state or reason that is not one of its
+fixed words. The reasons:
+
+| Reason | When |
+|---|---|
+| `client_outdated` | WhatsApp refused the client version (405); the server looks for a newer one ("WhatsApp client version (405)" above) |
+| `logged_out` | unlinked from the phone; link it again from the console |
+| `session_missing` | the session is gone from the store; link it again |
+| `banned` | temporarily banned by WhatsApp |
+| `replaced` | another session with the same credentials replaced this one |
+| `disconnected` | held here, the connection dropped and has not come back |
+| `not_connected` | not held by any process: its start failed or keeps failing (`supervise: could not start device`) |
+| `connecting` | paired, and connecting since without coming online |
+| `unknown` | none of the above |
+
+**Limits and state.** All the numbers due on one pass go in one mail, and
+each kind (offline, back online) goes at most once every 5 minutes: numbers
+that fall due meanwhile wait for the next. Per number that is at most one
+offline and one back-online mail per episode, and an episode lasts at least
+the threshold before its first mail. The state is `number-alerts.json` in
+the ledger's directory (`/var/lib/wappie` by default), mode 0600, written
+atomically under a `flock` on `number-alerts.lock` beside it, and only when
+a pass changes something. Each mail is claimed in it **before** it is sent,
+so a restart never mails an episode twice and never loses one; a crash
+between the claim and the send loses that mail rather than sending it
+twice. A send that fails gives its claim back and is tried again at most
+every 10 minutes. A file that is not this state stops the mail, with a
+WARN at most every 10 minutes, and is never overwritten; move it aside to
+start over. The mail is sent from the supervisor's goroutine, so a slow
+mail server delays that pass by up to 20 seconds.
+
+**Logs.** `event=number_alert` lines with the device and workspace ids, the
+state, the reason and the since-time: `number not online; its offline
+episode opened`, `number back online before its alert`, `number back online
+after its alert`, `number no longer live; its offline episode ended with no
+mail`, and per mailed number `number alert` with `kind=offline|online` and
+`outcome=sent|failed`.
+
+Known gaps: nothing is mailed while wappie-api itself or the mail server is
+down, as for the reader clock alerts; and the 30-second pass does not see a
+number that drops and comes back between two passes, which is not an outage
+worth a mail.
+
 ## Private hosted product
 
 The private `wappie-cloud` checkout owns `web/`, UI tests, billing, deployment
