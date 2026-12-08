@@ -184,11 +184,11 @@ func newDeletionConsoleWith(t *testing.T, opt deletionOptions) *deletionConsole 
 	var registry *wa.Registry
 	if opt.registry {
 		var err error
-		// Pairings too run on the fake client: whatsmeow's own would dial
-		// WhatsApp (internal/nonet).
+		// Pairings too run on the fake client, which shows one QR code:
+		// whatsmeow's own would dial WhatsApp (internal/nonet).
 		registry, err = wa.NewRegistry(wa.RegistryConfig{Container: &sqlstore.Container{}, Store: devices, Log: slog.New(slog.DiscardHandler),
 			NewPairingDevice: func() *waStore.Device { return (&sqlstore.Container{}).NewDevice() },
-			NewPairingClient: func(*waStore.Device, waLog.Logger) wa.Client { return fakewa.New() },
+			NewPairingClient: func(*waStore.Device, waLog.Logger) wa.Client { return qrFake{fakewa.New()} },
 			NewClient:        func(*waStore.Device, waLog.Logger) wa.Client { return fakewa.New() },
 			// A session is stored while its row is in the session store's
 			// table, so a start runs, on a fake client, until that row goes.
