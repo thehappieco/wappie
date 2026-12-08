@@ -320,3 +320,23 @@ func TestFullyConfiguredStorage(t *testing.T) {
 		t.Error("Configured should be true when all three are set")
 	}
 }
+
+// The number offline alerts' threshold is 30 minutes unless set, and only
+// whole minutes from 5m to 24h are taken.
+func TestNumberOfflineAlertAfter(t *testing.T) {
+	minimalEnv(t)
+	cfg, err := Load()
+	if err != nil || cfg.NumberOfflineAlertAfter != 30*time.Minute {
+		t.Fatalf("default: %v, %v", cfg.NumberOfflineAlertAfter, err)
+	}
+	t.Setenv("WS_NUMBER_OFFLINE_ALERT_AFTER", "2h")
+	if cfg, err := Load(); err != nil || cfg.NumberOfflineAlertAfter != 2*time.Hour {
+		t.Fatalf("2h: %v, %v", cfg.NumberOfflineAlertAfter, err)
+	}
+	for _, v := range []string{"4m", "25h", "90s", "30m30s", "0s", "-30m", "half an hour"} {
+		t.Setenv("WS_NUMBER_OFFLINE_ALERT_AFTER", v)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WS_NUMBER_OFFLINE_ALERT_AFTER") {
+			t.Errorf("%q accepted: %v", v, err)
+		}
+	}
+}

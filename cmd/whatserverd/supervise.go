@@ -43,6 +43,10 @@ func (a *app) superviseDevices(ctx context.Context) {
 	// this goroutine touches it, and a restart should try again promptly
 	// because a restart is usually somebody fixing whatever was wrong.
 	attempts := map[string]int{}
+	// The numbers whose last claim found their lock held by another
+	// process, for the number offline alerts: such a number is online when
+	// its row says so.
+	elsewhere := map[string]bool{}
 
 	t := time.NewTicker(interval)
 	defer t.Stop()
@@ -51,14 +55,15 @@ func (a *app) superviseDevices(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			a.claimUnheldDevices(ctx, attempts)
+			a.claimUnheldDevices(ctx, attempts, elsewhere)
 		}
 	}
 }
 
 // claimUnheldDevices is one pass: start anything that should be running here
-// and is not.
-func (a *app) claimUnheldDevices(ctx context.Context, attempts map[string]int) {
+// and is not, let go of what should not, and hand what the pass saw to the
+// number offline alerts.
+func (a *app) claimUnheldDevices(ctx context.Context, attempts map[string]int, elsewhere map[string]bool) {
 	tenants, err := a.listTenantIDs(ctx)
 	if err != nil {
 		a.log.Error("supervise: list tenants", "error", err)
@@ -74,6 +79,9 @@ func (a *app) claimUnheldDevices(ctx context.Context, attempts map[string]int) {
 	}
 
 	listed := map[string]tenantList{}
+	// stopped are the workspaces whose capture is stopped: their numbers
+	// are stopped on purpose.
+	stopped := map[string]bool{}
 	for _, tenant := range tenants {
 		devices, err := a.devices.List(ctx, tenant.String())
 		listed[tenant.String()] = tenantList{devices: devices, err: err}
@@ -82,6 +90,7 @@ func (a *app) claimUnheldDevices(ctx context.Context, attempts map[string]int) {
 			continue
 		}
 		if err := a.checkCapture(ctx, tenant.String()); err != nil {
+			stopped[tenant.String()] = true
 			for _, d := range devices {
 				if held[d.ID] {
 					a.registry.Stop(ctx, d.ID)
@@ -90,7 +99,7 @@ func (a *app) claimUnheldDevices(ctx context.Context, attempts map[string]int) {
 			continue
 		}
 		for _, d := range needsClaim(devices, held) {
-			a.claim(ctx, tenant.String(), d, attempts)
+			a.claim(ctx, tenant.String(), d, attempts, elsewhere)
 		}
 	}
 	// A workspace that is not active captures nothing: a suspended one
@@ -104,6 +113,7 @@ func (a *app) claimUnheldDevices(ctx context.Context, attempts map[string]int) {
 	for _, r := range toRelease(snapshot, listed, inactive) {
 		a.releaseHeld(ctx, r.HeldDevice, r.why)
 	}
+	a.observeNumbers(ctx, listed, stopped, elsewhere)
 }
 
 // inactiveTenants is every workspace whose status is not active. tenants
@@ -236,7 +246,7 @@ func needsClaim(devices []store.Device, held map[string]bool) []store.Device {
 	return out
 }
 
-func (a *app) claim(ctx context.Context, tenant string, d store.Device, attempts map[string]int) {
+func (a *app) claim(ctx context.Context, tenant string, d store.Device, attempts map[string]int, elsewhere map[string]bool) {
 	// Exponential in the number of consecutive failures, so a device that is
 	// simply gone costs one attempt every few minutes rather than one every
 	// thirty seconds for the life of the process.
@@ -257,6 +267,10 @@ func (a *app) claim(ctx context.Context, tenant string, d store.Device, attempts
 	policy := wa.ReceiptPolicy{Mode: mode, Recorder: a.recordReceipt}
 
 	_, err = a.registry.StartExisting(ctx, tenant, d.ID, policy, d.Identity.PN, d.Identity.LID)
+	elsewhere[d.ID] = errors.Is(err, wa.ErrAlreadyRunning)
+	if !elsewhere[d.ID] {
+		delete(elsewhere, d.ID)
+	}
 	switch {
 	case err == nil:
 		// A pause can race the network connection after the list was read.
