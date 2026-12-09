@@ -176,17 +176,33 @@ private hosted product.
 
 ### Name in WhatsApp's Linked devices
 
-`WS_WA_DEVICE_NAME` defaults to `whappie` for independent installations. Managed
-hosting sets `WS_WA_DEVICE_NAME=whappie cloud` in its runtime environment. These
-are the two supported values. Restart the server after changing the setting.
+New links are registered as `wappie`, with WhatsApp's desktop platform type.
+The phone shows a companion of unknown type as "Other device" and drops its
+name; the desktop type makes it show the name alone, without a browser label.
+Only the name and the platform type differ from whatsmeow's defaults: the
+history-sync request (`RequireFullSync=false` and the upstream history-sync
+settings) and the QR code's client suffix are the same as before, so a new link
+should receive the same recent history. Check this on the first test pairing.
+
+Leave `WS_WA_DEVICE_NAME` unset. The retired values `whappie` and `whappie
+cloud` (the managed runtime environment still sets the latter) keep loading:
+the server uses `wappie` and logs one warning in its journal right after the
+`starting` line, saying the setting is obsolete and can be removed. To act on
+it, delete the line; do not change it to `wappie`. Releases before this one
+accept only `whappie` or `whappie cloud` and would not start on a rollback,
+while an unset value loads in every release. `wappie` itself is accepted, and
+any other value is a configuration error.
 
 The name is sent during registration, for both QR and code pairing. The optional
 CLI `-display-name` / API `display_name` is a separate browser descriptor for code
 pairing and keeps its required `Browser (OS)` format, such as `Chrome (Linux)`.
 
-Existing links retain their registered name: WhatsApp's reconnect payload does
-not resend these device properties. This update does not unlink or re-pair any
-number. Verify the new name on the phone after a new pairing; do not remove a
+Existing links retain their registered name and type, still shown as "Other
+device" or the old name: WhatsApp's reconnect payload does not resend these
+device properties, and a restart or upgrade does not rename them. Only a new
+pairing (unlink, then link the number again) shows `wappie`. This update does
+not unlink or re-pair any number. Verify the new name on the phone after a new
+pairing, on Android and on iOS, for QR and for code pairing; do not remove a
 working link solely to apply a cosmetic change. Protocol details are covered by
 the [pinned upstream registration and login payloads](https://github.com/tulir/whatsmeow/blob/f9f3b1a41006/store/clientpayload.go).
 
