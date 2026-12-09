@@ -43,7 +43,7 @@ func TestLogObsoleteDeviceName(t *testing.T) {
 }
 
 // The warning is documented as one line at start, right after "starting". In
-// serve (runServe), logObsoleteSettings is called once, after that line.
+// serve, logObsoleteSettings is called once, after that line.
 func TestServeLogsObsoleteSettingsAfterStarting(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
 	if err != nil {
@@ -52,7 +52,7 @@ func TestServeLogsObsoleteSettingsAfterStarting(t *testing.T) {
 	var order []string
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "runServe" {
+		if !ok || fn.Name.Name != "serve" {
 			continue
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
