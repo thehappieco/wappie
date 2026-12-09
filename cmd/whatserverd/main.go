@@ -41,6 +41,7 @@ import (
 	"whatserver2/internal/media"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/migrate"
+	"whatserver2/internal/numalert"
 	"whatserver2/internal/obs"
 	"whatserver2/internal/pg"
 	"whatserver2/internal/ratelimit"
@@ -214,6 +215,10 @@ type app struct {
 	// operator's configuration beneath them: every gate on text,
 	// attachments, drafts and AI asks them (docs/mcp-enclave.md §19.35).
 	switches *mcpauth.WorkspaceSwitches
+	// numberAlerts mails the operator about numbers that are not online
+	// (docs/deployment.md, "Number offline alerts"), nil when off; serve
+	// builds it, and the supervisor's passes feed it.
+	numberAlerts *numalert.Alerts
 	// ledger is the deletion ledger (WS_DELETION_LEDGER), nil when none is
 	// configured: every deletion, recovery, purge and move is appended to
 	// it after its commit, and a restore replays it.
@@ -629,6 +634,7 @@ func serve() error {
 	checkDeletionLedger(a.cfg, a.ledger, a.log)
 	a.startContract(ctx, hup)
 	a.log.Info("starting", "config", a.cfg.String())
+	logObsoleteSettings(a.cfg, a.log)
 	if !a.cfg.Storage.Configured {
 		a.log.Warn("object storage is not configured; media features will be unavailable " +
 			"(set WS_S3_BUCKET, WS_S3_ACCESS_KEY and WS_S3_SECRET_KEY when you need them)")
@@ -664,6 +670,10 @@ func serve() error {
 	if err := a.resumeDevices(ctx); err != nil {
 		return err
 	}
+
+	// The operator hears when a number stays offline (docs/deployment.md,
+	// "Number offline alerts"); the log says once whether that is on.
+	a.numberAlerts = numberOfflineAlerts(a.cfg, a.log)
 
 	// And keep trying. One attempt at boot is one too few: a restart overlaps
 	// with the process it replaces, the new one loses the race for the device

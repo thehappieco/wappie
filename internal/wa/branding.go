@@ -4,34 +4,42 @@ import (
 	"fmt"
 	"sync"
 
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/store"
 	"google.golang.org/protobuf/proto"
 )
 
-var linkedDeviceBrand struct {
-	sync.Once
-	name string
-}
+// LinkedDeviceName is the name new links show in the phone's Linked devices.
+const LinkedDeviceName = "wappie"
+
+// linkedDevicePlatform is the platform type registered with the name. The
+// phone hides the name of an UNKNOWN (whatsmeow's default) companion and lists
+// it as "Other device"; DESKTOP shows the name alone, without a browser label.
+// whatsmeow reads the type only for the QR suffix, which applyClientPolicy
+// fixes at "other web client" (what UNKNOWN sent), and for passkey pairing,
+// which is unused here.
+// The history-sync request (RequireFullSync, HistorySyncConfig) is unchanged.
+const linkedDevicePlatform = waCompanionReg.DeviceProps_DESKTOP
+
+var linkedDeviceBrand sync.Once
 
 // configureLinkedDeviceName runs before NewRegistry can create any clients.
-// whatsmeow's supported OS-name setting is process-global. Initialize it once,
-// then never write it while pairing or reconnect goroutines can build payloads.
-// A conflicting registry fails instead of changing other clients' identity.
+// whatsmeow's device properties are process-global. Initialize them once,
+// then never write them while pairing or reconnect goroutines can build
+// payloads. Any other name fails instead of changing other clients' identity.
 func configureLinkedDeviceName(name string) error {
 	if name == "" {
-		name = "whappie"
+		name = LinkedDeviceName
 	}
-	if name != "whappie" && name != "whappie cloud" {
-		return fmt.Errorf("wa: linked device name must be whappie or whappie cloud, got %q", name)
+	if name != LinkedDeviceName {
+		return fmt.Errorf("wa: linked device name must be %s, got %q", LinkedDeviceName, name)
 	}
 	linkedDeviceBrand.Do(func() {
-		// Only the display name changes. Keep the upstream version, platform,
-		// history-sync capabilities and registration/login payload generation.
-		store.DeviceProps.Os = proto.String(name)
-		linkedDeviceBrand.name = name
+		// Only the display name and its platform type change. Keep the
+		// upstream version, history-sync request and capabilities, and the
+		// registration/login payload generation.
+		store.DeviceProps.Os = proto.String(LinkedDeviceName)
+		store.DeviceProps.PlatformType = linkedDevicePlatform.Enum()
 	})
-	if linkedDeviceBrand.name != name {
-		return fmt.Errorf("wa: linked device name already initialized as %q; restart to change it", linkedDeviceBrand.name)
-	}
 	return nil
 }
