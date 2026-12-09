@@ -336,25 +336,55 @@ func TestCodesCatchUpOnKeyLoad(t *testing.T) {
 	ctx := context.Background()
 	k := w.trialKMS(t)
 	logs := w.logs
-	l := w.leader(w.members, logs, lockKeyOf(w.world))
-	l.Trial = trialTimes()
-	l.EventBackoffMin, l.EventBackoffMax = time.Hour, time.Hour
-	run(t, l)
+	newLeader := func() *Leader {
+		l := w.leader(w.members, logs, lockKeyOf(w.world))
+		l.Trial = trialTimes()
+		l.EventBackoffMin, l.EventBackoffMax = time.Hour, time.Hour
+		return l
+	}
+	stop := run(t, newLeader())
 	noKey := w.linkNumber(t, w.team, &w.owner, 3)
 	eventually(t, soon, "the link with no key settled", func() bool {
 		r := w.rowsOf(t, w.team, noKey, "linked")
 		return len(r) == 1 && r[0] == "not_sent"
 	})
 	before := w.device // linked before slice 19: its phone number, no row
+	// The owed number is linked while no leader runs. A leader whose last
+	// load found no key settles a new item.linked not_sent at once, and if
+	// its event sender beat the reload installKey's notice wakes, the
+	// number would be owed a catch-up too (count=3). A stopped leader
+	// forgets the key (trialNotLoaded), and the next leader's event sender
+	// waits for its first load, which opens the key: the row goes with
+	// its codes, is refused, and stays owed.
+	stop()
 	w.fake.RefuseAlways(contracttest.CallEvents, kc.CodeUnavailable)
 	owed := w.linkNumber(t, w.team, &w.owner, 4)
 	w.installKey(t, k)
+	run(t, newLeader())
 	eventually(t, soon, "the catch-up", func() bool {
-		return len(w.rowsOf(t, w.team, noKey, "identity_updated")) == 1 && len(w.rowsOf(t, w.team, before, "identity_updated")) == 1
+		return len(logs.Lines("contract: codes caught up", "workspace="+w.team.String())) == 1
 	})
+	for _, d := range []uuid.UUID{noKey, before} {
+		if n := len(w.rowsOf(t, w.team, d, "identity_updated")); n != 1 {
+			t.Fatalf("%s: %d item.identity_updated at the first load", d, n)
+		}
+	}
 	if n := len(w.rowsOf(t, w.team, owed, "identity_updated")); n != 0 {
 		t.Fatalf("a number with an owed row caught up: %d", n)
 	}
+	if r := w.rowsOf(t, w.team, owed, "linked"); len(r) != 1 || r[0] != "" {
+		t.Fatalf("the owed row: %v", r)
+	}
+	if n := len(logs.Lines("contract: an event goes with no code; not sent")); n != 1 {
+		t.Fatalf("%d events settled with no code (the no-key link's alone):\n%s", n, logs.String())
+	}
+	// The queue's first send refused: it backs off an hour, so the
+	// suspension below settles none of its rows not_sent (which would make
+	// them owed a catch-up at the resume).
+	eventually(t, soon, "the owed row refused", func() bool {
+		qs, err := w.contract.EventQueues(ctx, []uuid.UUID{w.team})
+		return err == nil && len(qs) == 1 && qs[0].Tries > 0 && !qs[0].Due
+	})
 	// Another load, a resume's: nothing new (the rows are owed).
 	if _, err := w.contract.SetTrialCodes(ctx, store.TrialCodesSuspended); err != nil {
 		t.Fatal(err)
@@ -367,6 +397,9 @@ func TestCodesCatchUpOnKeyLoad(t *testing.T) {
 		if n := len(w.rowsOf(t, w.team, d, "identity_updated")); n != 1 {
 			t.Fatalf("%s: %d item.identity_updated after a second load", d, n)
 		}
+	}
+	if r := w.rowsOf(t, w.team, owed, "linked"); len(r) != 1 || r[0] != "" {
+		t.Fatalf("the owed row after a second load: %v", r)
 	}
 	if len(logs.Lines("contract: codes caught up", "workspace="+w.team.String(), "count=2")) != 1 {
 		t.Fatalf("the catch-up's line:\n%s", logs.String())
