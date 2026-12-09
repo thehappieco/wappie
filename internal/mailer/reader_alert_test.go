@@ -15,9 +15,9 @@ import (
 	"time"
 )
 
-// readerAlertParts reads a built alert back: its subject and its plain and
-// HTML bodies.
-func readerAlertParts(t *testing.T, model readerAlert) (string, string, string) {
+// readerAlertParts reads a built alert, a reader or a number alert, back:
+// its subject and its plain and HTML bodies.
+func readerAlertParts(t *testing.T, model rendered) (string, string, string) {
 	t.Helper()
 	data, _, _, err := message("Wappie <alerts@example.test>", "ops@example.test", model)
 	if err != nil {

@@ -63,7 +63,17 @@ type Config struct {
 	// (decision 0040), off unless WS_CONTRACT_SOCKET (or, in development,
 	// WS_CONTRACT_ADDR) is set.
 	Contract Contract
+	// NumberOfflineAlertAfter is how long a number this server should keep
+	// connected stays not online before the operator is mailed
+	// (WS_NUMBER_OFFLINE_ALERT_AFTER, whole minutes from 5m to 24h; 30m by
+	// default). The mail needs WS_SECURITY_ALERT_EMAIL, a mail server and
+	// the deletion ledger's directory, as the reader clock alerts do.
+	NumberOfflineAlertAfter time.Duration
 }
+
+// DefaultNumberOfflineAlertAfter is NumberOfflineAlertAfter unless
+// WS_NUMBER_OFFLINE_ALERT_AFTER says otherwise.
+const DefaultNumberOfflineAlertAfter = 30 * time.Minute
 
 // Deletion holds the deletion ledger's path and the purge's valve.
 type Deletion struct {
@@ -208,8 +218,12 @@ func Load() (Config, error) {
 			Format: strings.ToLower(str("WS_LOG_FORMAT", defaultLogFormat(env))),
 			Wire:   boolean("WS_LOG_WIRE", false, &errs),
 		},
-		Deletion: Deletion{Ledger: strings.TrimSpace(str("WS_DELETION_LEDGER", DefaultDeletionLedger))},
-		Contract: loadContract(),
+		Deletion:                Deletion{Ledger: strings.TrimSpace(str("WS_DELETION_LEDGER", DefaultDeletionLedger))},
+		Contract:                loadContract(),
+		NumberOfflineAlertAfter: dur("WS_NUMBER_OFFLINE_ALERT_AFTER", DefaultNumberOfflineAlertAfter, &errs),
+	}
+	if a := cfg.NumberOfflineAlertAfter; a < 5*time.Minute || a > 24*time.Hour || a%time.Minute != 0 {
+		bad("WS_NUMBER_OFFLINE_ALERT_AFTER: want whole minutes from 5m to 24h, got %v", a)
 	}
 	switch purge := strings.ToLower(strings.TrimSpace(str("WS_DELETED_NUMBER_PURGE", "on"))); purge {
 	case "on":

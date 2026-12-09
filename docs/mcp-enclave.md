@@ -324,8 +324,9 @@ Known gaps, accepted while there are no real customers:
 - **One path.** Nothing is mailed while wappie-api, the mail server or the
   8443 path is down, or while the parent cuts that path. Before real
   customers, name what watches wappie-api itself.
-- **One address.** `WS_SECURITY_ALERT_EMAIL` also turns on the operator's
-  copy of the account-key-changed and step-up mails
+- **One address.** `WS_SECURITY_ALERT_EMAIL` also turns on the number
+  offline alerts (`docs/deployment.md`, "Number offline alerts") and the
+  operator's copy of the account-key-changed and step-up mails
   (`docs/platform-sign-in.md`), and it needs `WS_PLATFORM_ISSUER`, so
   turning platform sign-in off silences these alerts. Before the first
   account that is not the owner's, either decouple the operator copy of
