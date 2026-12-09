@@ -385,10 +385,13 @@ func TestCodesCatchUpOnKeyLoad(t *testing.T) {
 		qs, err := w.contract.EventQueues(ctx, []uuid.UUID{w.team})
 		return err == nil && len(qs) == 1 && qs[0].Tries > 0 && !qs[0].Due
 	})
-	// Another load, a resume's: nothing new (the rows are owed).
+	// Another load, a resume's: nothing new (the rows are owed). The
+	// leader must see the suspension, or its next load finds the codes on
+	// under the same key and no second catch-up runs.
 	if _, err := w.contract.SetTrialCodes(ctx, store.TrialCodesSuspended); err != nil {
 		t.Fatal(err)
 	}
+	eventually(t, soon, "the suspension seen", func() bool { return len(logs.Lines("contract: trial codes suspended")) == 1 })
 	if _, err := w.contract.SetTrialCodes(ctx, store.TrialCodesOn); err != nil {
 		t.Fatal(err)
 	}
