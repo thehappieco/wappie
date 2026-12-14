@@ -19,9 +19,14 @@ import (
 // Migration 0055, Wappie Cloud's share of the settings part (R7): its
 // CHECKs, its notice and its down-step.
 
+// execer is a pool or one connection of it.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
 // cloudRow inserts a decoded ledger row of producer in workspace, open,
 // delivered again or not: its id.
-func cloudRow(t *testing.T, pool *pgxpool.Pool, workspace uuid.UUID, producer string, again bool) uuid.UUID {
+func cloudRow(t *testing.T, pool execer, workspace uuid.UUID, producer string, again bool) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
 	kind, section := "installation.add", "installations"
@@ -98,6 +103,15 @@ func TestMigration0055(t *testing.T) {
 	if _, err := conn.Exec(ctx, `LISTEN wappie_contract_cloud`); err != nil {
 		t.Fatal(err)
 	}
+	// Every test shares the database, so a notice of another test's
+	// session reaches this listener too: the writes below go through one
+	// connection, and only its notices count.
+	writer, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Release()
+	mine := writer.Conn().PgConn().PID()
 	notified := func(what string, want bool) {
 		t.Helper()
 		wait, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
@@ -106,6 +120,9 @@ func TestMigration0055(t *testing.T) {
 		}
 		defer cancel()
 		n, err := conn.WaitForNotification(wait)
+		for err == nil && n.PID != mine {
+			n, err = conn.WaitForNotification(wait)
+		}
 		switch {
 		case want && (err != nil || n.Payload != "cmd"):
 			t.Fatalf("%s: %+v %v, want the notice cmd", what, n, err)
@@ -113,15 +130,15 @@ func TestMigration0055(t *testing.T) {
 			t.Fatalf("%s notified: %+v", what, n)
 		}
 	}
-	cloudRow(t, pool, w.tenant, "wappie", false)
+	cloudRow(t, writer, w.tenant, "wappie", false)
 	notified("a Wappie row taken", false)
-	again := cloudRow(t, pool, w.tenant, "wappie-cloud", false)
+	again := cloudRow(t, writer, w.tenant, "wappie-cloud", false)
 	notified("a wappie-cloud row taken", true)
-	if _, err := pool.Exec(ctx, `UPDATE contract_commands SET again = true WHERE id = $1`, again); err != nil {
+	if _, err := writer.Exec(ctx, `UPDATE contract_commands SET again = true WHERE id = $1`, again); err != nil {
 		t.Fatal(err)
 	}
 	notified("a wappie-cloud row delivered again", true)
-	if _, err := pool.Exec(ctx, `UPDATE contract_commands SET outcome = 'refused', code = 'kind_not_accepted', result_at = now()
+	if _, err := writer.Exec(ctx, `UPDATE contract_commands SET outcome = 'refused', code = 'kind_not_accepted', result_at = now()
 		WHERE id = $1`, again); err != nil {
 		t.Fatal(err)
 	}
