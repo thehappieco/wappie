@@ -120,13 +120,13 @@ func cloudLines(w *lines, st store.ContractCloudStatus) {
 		version = "unknown"
 	}
 	w.f("cloud: %s (since %s), heartbeat %s (%s), version %s", st.Mode, stamp(st.UpdatedAt), ago(st.Now, st.BeatAt), fresh, version)
-	w.f("cloud: documents %d, delivered again and waiting over %d minutes %d, installations sections parked %d",
-		st.Documents, int(store.CloudAgainCheck/time.Minute), st.AgainWaiting, st.Parked)
+	w.f("cloud: documents %d, delivered again and waiting over %d minutes %d, unanswered while fresh over %d minutes %d, installations sections parked %d",
+		st.Documents, int(store.CloudAgainCheck/time.Minute), st.AgainWaiting, int(store.CloudAgainCheck/time.Minute), st.Unanswered, st.Parked)
 }
 
 // cloudFindings are --check's lines of Wappie Cloud's share: Cloud on with
-// a heartbeat that is not fresh, and rows delivered again that wait for
-// Cloud. A parked installations section is the settings part's finding
+// a heartbeat that is not fresh, rows delivered again that wait for
+// Cloud, and rows a fresh Cloud has not answered. A parked installations section is the settings part's finding
 // (settingsFindings), as any section's.
 func cloudFindings(st store.ContractCloudStatus) []string {
 	var out []string
@@ -137,6 +137,11 @@ func cloudFindings(st store.ContractCloudStatus) []string {
 	if st.AgainWaiting > 0 {
 		out = append(out, fmt.Sprintf("%d wappie-cloud commands delivered again have waited over %d minutes for Wappie Cloud: "+
 			"the leader never answers them", st.AgainWaiting, int(store.CloudAgainCheck/time.Minute)))
+	}
+	if st.Unanswered > 0 {
+		out = append(out, fmt.Sprintf("%d wappie-cloud commands have had no answer for over %d minutes while Wappie Cloud is fresh: "+
+			"its runner is not answering them, and the leader leaves them to it (look at wappie-billing)", st.Unanswered,
+			int(store.CloudAgainCheck/time.Minute)))
 	}
 	return out
 }

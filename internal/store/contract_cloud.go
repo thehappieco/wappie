@@ -38,7 +38,8 @@ import (
 //     act's body locks (memberships, Cloud's tables),
 //     contract_cloud_sections, contract_sections.
 //   - Cloud's measurement: REPEATABLE READ, its first statement taking the
-//     seq on the record as NumbersOf does, then contract_sections,
+//     seq on the record as NumbersOf does, then contract_cloud_state (FOR
+//     KEY SHARE: it measures only while on), contract_sections,
 //     contract_cloud_sections.
 //   - The leader's stand-in: actSeqTx, then contract_sections.
 //   - A refusal: RefuseCommand's order (the record FOR UPDATE, the row,
@@ -71,8 +72,9 @@ const ContractCloudChannel = "wappie_contract_cloud"
 // database's clock (cloudFreshSQL's interval).
 const CloudFreshFor = 120 * time.Second
 
-// CloudAgainCheck is how long an open wappie-cloud row delivered again
-// may wait for Wappie Cloud before CloudStatus counts it (--check warns).
+// CloudAgainCheck is how long an open wappie-cloud row delivered again,
+// or any while Cloud is fresh, may wait for Wappie Cloud before
+// CloudStatus counts it (--check warns).
 const CloudAgainCheck = 5 * time.Minute
 
 // CloudBehindRetry is memberships_behind's retry_after, in seconds, as the
@@ -99,7 +101,8 @@ var (
 	ErrCommandUnreadable = errors.New("store: a command's fields cannot be read")
 	// ErrCloudCommandWaits is a wappie-cloud row the leader must not
 	// answer now: Cloud is fresh, or the row was delivered again and waits
-	// for Cloud. It is an ErrCommandFinished for the leader's executor, so
+	// for Cloud; or one Cloud must not answer with the retry it judged, as
+	// it was delivered again meanwhile (RefuseCloudCommand). It is an ErrCommandFinished for the leader's executor, so
 	// a caller that counts that as no failure counts this too.
 	ErrCloudCommandWaits = fmt.Errorf("%w: it is Wappie Cloud's to answer", ErrCommandFinished)
 	// ErrCloudNoDocument is what a render returns for a document it would
@@ -108,6 +111,11 @@ var (
 	// stand-in of it at a seq above the act's would break DS3), so nothing
 	// goes until Cloud's next measurement; a measurement stores nothing.
 	ErrCloudNoDocument = errors.New("store: no installations document to store")
+	// ErrCloudOff is a measurement while the switch is off: nothing is
+	// measured or stored, so no installations section goes before an
+	// operator first turns Cloud on (0055), and after a switch off the last
+	// document stays for the leader's stand-in.
+	ErrCloudOff = errors.New("store: Wappie Cloud is off; nothing is measured")
 )
 
 // CloudMode reads the switch.
@@ -212,6 +220,12 @@ type ContractCloudStatus struct {
 	// taken more than CloudAgainCheck ago (--check warns: they wait for
 	// Cloud).
 	AgainWaiting int
+	// Unanswered counts, while Cloud is fresh, the open wappie-cloud rows
+	// not delivered again and taken more than CloudAgainCheck ago: the
+	// leader leaves them to a fresh Cloud, whose runner answers each within
+	// seconds, so one that old says the runner is not running (--check
+	// warns).
+	Unanswered int
 	// Parked counts the installations sections parked.
 	Parked int
 }
@@ -224,9 +238,11 @@ func (c *Contract) CloudStatus(ctx context.Context) (ContractCloudStatus, error)
 		(SELECT count(*) FROM contract_cloud_sections),
 		(SELECT count(*) FROM contract_commands c WHERE c.producer = 'wappie-cloud' AND c.again AND c.outcome IS NULL
 		   AND c.`+commandLive+` AND c.taken_at < clock_timestamp() - $1::interval),
+		(SELECT count(*) FROM contract_commands c WHERE `+cloudFreshSQL+` AND c.producer = 'wappie-cloud' AND NOT c.again
+		   AND c.outcome IS NULL AND c.`+commandLive+` AND c.taken_at < clock_timestamp() - $1::interval),
 		(SELECT count(*) FROM contract_sections WHERE section = 'installations' AND parked_at IS NOT NULL)
 		FROM contract_cloud_state`, CloudAgainCheck).Scan(&s.Mode, &s.BeatAt, &s.Version, &s.UpdatedAt, &s.Now, &s.Fresh, &s.StaleAt,
-		&s.Documents, &s.AgainWaiting, &s.Parked)
+		&s.Documents, &s.AgainWaiting, &s.Unanswered, &s.Parked)
 	return s, err
 }
 
@@ -469,8 +485,12 @@ func (c *Contract) CloudAct(ctx context.Context, run ContractRun, body CloudBody
 // installations section due now (a parked one for one try). For the
 // leader it checks again, inside the transaction, that Cloud is stale or
 // off and that the row was not delivered again: else ErrCloudCommandWaits,
-// and nothing is written. ErrNotCloudCommand for a row of another
-// producer.
+// and nothing is written. For Cloud it checks the row's again as the claim
+// reads it, not as the caller read it before: a row delivered again
+// meanwhile is never answered with a retry (a code of the retry class for
+// its kind, as kc.CommandRefusalClass says): ErrCloudCommandWaits, nothing
+// written, and the caller lets it wait. ErrNotCloudCommand for a row of
+// another producer.
 func (c *Contract) RefuseCloudCommand(ctx context.Context, id uuid.UUID, r CommandResult, by string) error {
 	if by != ProducerWappie && by != ProducerWappieCloud {
 		return fmt.Errorf("store: a refusal by %q", by)
@@ -480,8 +500,8 @@ func (c *Contract) RefuseCloudCommand(ctx context.Context, id uuid.UUID, r Comma
 		r := r
 		return pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
 			var workspace *uuid.UUID
-			var producer string
-			err := tx.QueryRow(ctx, `SELECT workspace_id, producer FROM contract_commands WHERE id = $1`, id).Scan(&workspace, &producer)
+			var producer, kind string
+			err := tx.QueryRow(ctx, `SELECT workspace_id, producer, kind FROM contract_commands WHERE id = $1`, id).Scan(&workspace, &producer, &kind)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrCommandFinished
 			}
@@ -504,7 +524,7 @@ func (c *Contract) RefuseCloudCommand(ctx context.Context, id uuid.UUID, r Comma
 			if err != nil {
 				return err
 			}
-			if by == ProducerWappie && (again || fresh) {
+			if by == ProducerWappie && (again || fresh) || by == ProducerWappieCloud && again && cloudRetry(kind, r.Code) {
 				return ErrCloudCommandWaits
 			}
 			if r.StateSeq == nil && r.Code != CommandExpired && r.Code != CommandInvalid {
@@ -523,6 +543,14 @@ func (c *Contract) RefuseCloudCommand(ctx context.Context, id uuid.UUID, r Comma
 	})
 }
 
+// cloudRetry reports whether code, answered for kind (a wappie-cloud
+// kind of the app wappie), is a retry: what a row delivered again must
+// never be answered with (the spec's 14.8).
+func cloudRetry(kind, code string) bool {
+	k, known := kc.CommandKindOf("wappie", kind)
+	return kc.CommandRefusalClass(code, !known || k.Tightening) == kc.ClassRetry
+}
+
 // CloudMeasure is a Cloud document as MeasureCloudSection stored it.
 type CloudMeasure struct {
 	Seq        int64
@@ -539,10 +567,18 @@ type CloudMeasure struct {
 // outranks a stand-in the leader sent meanwhile. The installations section
 // takes the seq and is due now (a parked one stays parked). False when the
 // workspace is not recorded. A render's error, ErrCloudNoDocument
-// included, stores nothing.
+// included, stores nothing. ErrCloudOff, with nothing written, while the
+// switch is off: read first, and again FOR KEY SHARE after the record (as
+// CloudAct reads it), so a switch waits for a measurement under way.
 func (c *Contract) MeasureCloudSection(ctx context.Context, workspace uuid.UUID, render CloudRender) (CloudMeasure, bool, error) {
 	var out CloudMeasure
 	var ok bool
+	if mode, err := c.CloudMode(ctx); err != nil || mode != CloudOn {
+		if err == nil {
+			err = ErrCloudOff
+		}
+		return out, false, err
+	}
 	err := retrySerialization(ctx, func() error {
 		out, ok = CloudMeasure{}, false
 		return pgx.BeginTxFunc(ctx, c.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
@@ -554,6 +590,13 @@ func (c *Contract) MeasureCloudSection(ctx context.Context, workspace uuid.UUID,
 			}
 			if err != nil {
 				return err
+			}
+			var mode string
+			if err := tx.QueryRow(ctx, `SELECT mode FROM contract_cloud_state FOR KEY SHARE`).Scan(&mode); err != nil {
+				return err
+			}
+			if mode != CloudOn {
+				return ErrCloudOff
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section, state_seq) VALUES ($1, 'installations', $2)
 				ON CONFLICT (workspace_id, section) DO UPDATE SET state_seq = excluded.state_seq,

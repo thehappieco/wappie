@@ -163,7 +163,9 @@ func TestCloudFreshness(t *testing.T) {
 	w.cloud(t, store.CloudOff, ago(0))
 	fresh("off, beating now", false)
 
-	// The switch: a document stored, its section due later.
+	// The switch: a document stored (Cloud measures only while on), its
+	// section due later.
+	w.cloud(t, store.CloudOn, ago(0))
 	if _, _, err := w.c.MeasureCloudSection(ctx, w.tenant, staticRender(`{"marks":0}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -600,11 +602,12 @@ func TestCloudDS3(t *testing.T) {
 	w := newActWorld(t)
 	w.marks(t)
 	admin, adminSub := w.actor(t, "admin", "admin")
+	// On (Cloud's acts run and it measures) but stale (the leader's
+	// stand-ins go).
+	w.cloud(t, store.CloudOn, ago(121*time.Second))
 	if _, _, err := w.c.MeasureCloudSection(ctx, w.tenant, markRender(nil)); err != nil {
 		t.Fatal(err)
 	}
-	// On (Cloud's acts run) but stale (the leader's stand-ins go).
-	w.cloud(t, store.CloudOn, ago(121*time.Second))
 	type seen struct {
 		seq   int64
 		marks int
@@ -837,4 +840,82 @@ func TestCloudLeaderLooks(t *testing.T) {
 	defer1("another seq", read.Seq-1, read.ReadAt, false)
 	defer1("due again after the read", read.Seq, read.ReadAt.Add(-time.Second), false)
 	defer1("as read", read.Seq, read.ReadAt.Add(time.Second), true)
+}
+
+// TestCloudMeasureOff: while the switch is off, a measurement measures and
+// stores nothing (ErrCloudOff): no document, no seq taken, no
+// installations section, so no stand-in goes before Cloud is first turned
+// on. Once on, it stores; after a switch off the last document stays, and
+// the leader's stand-in carries it.
+func TestCloudMeasureOff(t *testing.T) {
+	ctx := context.Background()
+	w := newActWorld(t)
+	before, _, _, _ := w.clock(t)
+	for _, beat := range []*time.Duration{nil, ago(0)} {
+		w.cloud(t, store.CloudOff, beat)
+		m, ok, err := w.c.MeasureCloudSection(ctx, w.tenant, staticRender(`{"marks":1}`))
+		if !errors.Is(err, store.ErrCloudOff) || ok || m.Seq != 0 {
+			t.Fatalf("a measurement while off (beat %v): %+v %v %v", beat, m, ok, err)
+		}
+	}
+	if after, _, _, _ := w.clock(t); after != before {
+		t.Fatalf("a measurement while off took a seq: %d, was %d", after, before)
+	}
+	if _, _, _, ok := w.installations(t); ok {
+		t.Fatal("a measurement while off made an installations section")
+	}
+	var docs int
+	if err := w.pool.QueryRow(ctx, `SELECT count(*) FROM contract_cloud_sections`).Scan(&docs); err != nil || docs != 0 {
+		t.Fatalf("documents while off: %d %v", docs, err)
+	}
+	if doc, err := w.c.CloudSectionOf(ctx, w.tenant); err != nil || doc.State != store.CloudSectionNone {
+		t.Fatalf("the leader while off, never on: %+v %v", doc, err)
+	}
+
+	w.cloud(t, store.CloudOn, ago(0))
+	m, ok, err := w.c.MeasureCloudSection(ctx, w.tenant, staticRender(`{"marks":2}`))
+	if err != nil || !ok {
+		t.Fatalf("a measurement while on: %v %v", ok, err)
+	}
+	w.cloud(t, store.CloudOff, ago(0))
+	if _, _, err := w.c.MeasureCloudSection(ctx, w.tenant, staticRender(`{"marks":3}`)); !errors.Is(err, store.ErrCloudOff) {
+		t.Fatalf("a measurement after a switch off: %v", err)
+	}
+	stand, err := w.c.CloudSectionOf(ctx, w.tenant)
+	if err != nil || stand.State != store.CloudSectionStandIn || stand.Seq <= m.Seq || string(stand.Data) != `{"marks":2}` {
+		t.Fatalf("the stand-in after a switch off: %+v %v, measured at %d", stand, err, m.Seq)
+	}
+}
+
+// TestCloudRefusalDeliveredAgain: Cloud judged a row before it was
+// delivered again; its refusal reads again as the claim sees it. A retry
+// for the kind (memberships_behind, kind_not_accepted of a tightening,
+// rate_limited) waits (ErrCloudCommandWaits, nothing written, no claim);
+// a final code is written.
+func TestCloudRefusalDeliveredAgain(t *testing.T) {
+	ctx := context.Background()
+	w := newActWorld(t)
+	admin, adminSub := w.actor(t, "admin", "admin")
+	w.cloud(t, store.CloudOn, ago(0))
+	run := w.cloudCommand(t, admin, adminSub, false)
+	w.execOne(t, `UPDATE contract_commands SET again = true WHERE id = $1`, run.ID)
+	for _, r := range []store.CommandResult{
+		{Code: kc.CodeMembershipsBehind, RetryAfter: store.CloudBehindRetry},
+		{Code: store.CommandKindNotAccepted},
+		{Code: store.CommandRateLimited, RetryAfter: store.CommandStuckRetryAfter},
+	} {
+		err := w.c.RefuseCloudCommand(ctx, run.ID, r, store.ProducerWappieCloud)
+		if !errors.Is(err, store.ErrCloudCommandWaits) {
+			t.Fatalf("Cloud's %s for a row delivered again: %v", r.Code, err)
+		}
+		if l, claimed := w.cloudLedger(t, run.ID); l.outcome != "" || claimed != "" {
+			t.Fatalf("Cloud's %s that waits wrote %+v, claimed by %q", r.Code, l, claimed)
+		}
+	}
+	if err := w.c.RefuseCloudCommand(ctx, run.ID, store.CommandResult{Code: kc.CodeNotFound}, store.ProducerWappieCloud); err != nil {
+		t.Fatalf("Cloud's not_found for a row delivered again: %v", err)
+	}
+	if l, claimed := w.cloudLedger(t, run.ID); l.code != kc.CodeNotFound || claimed != store.ProducerWappieCloud {
+		t.Fatalf("Cloud's final refusal: %+v, claimed by %q", l, claimed)
+	}
 }

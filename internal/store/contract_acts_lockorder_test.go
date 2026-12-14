@@ -472,10 +472,10 @@ func TestCloudActsLockOrder(t *testing.T) {
 			WHERE t.id = $1 AND m.user_id = $2 FOR UPDATE OF t, m`, w.tenant, admin)
 		return err
 	}
+	w.cloud(t, store.CloudOn, ago(121*time.Second))
 	if _, _, err := w.c.MeasureCloudSection(ctx, w.tenant, markRender(nil)); err != nil {
 		t.Fatal(err)
 	}
-	w.cloud(t, store.CloudOn, ago(121*time.Second))
 	label := "Vendas"
 	for round := range 200 {
 		act := w.cloudCommand(t, admin, adminSub, false)
@@ -501,7 +501,12 @@ func TestCloudActsLockOrder(t *testing.T) {
 				return err
 			},
 			"a measurement": func() error {
+				// The switch below may have it off for a moment: then it
+				// measures nothing.
 				_, _, err := w.c.MeasureCloudSection(lctx, w.tenant, markRender(nil))
+				if errors.Is(err, store.ErrCloudOff) {
+					return nil
+				}
 				return err
 			},
 			"the switch": func() error {

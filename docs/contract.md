@@ -808,7 +808,10 @@ whatserverd contract cloud status [--check]
   at once; it starts `off`. Both ways need `--platform-told` (exit `4`
   without it, nothing changed): the platform reads the section's
   `accepts` as what Wappie runs. Either way makes every installations
-  section with a Cloud document due now.
+  section with a Cloud document due now. Cloud measures and stores a
+  document only while the switch is `on`: before it is first turned on
+  no workspace has a document, so no installations section goes; after a
+  switch `off` the last document stays, for the stand-in.
 - **The shared ledger.** Every command of the section is taken into
   `contract_commands` with the producer `wappie-cloud`. Every answer to
   such a row, from either side, is written in one transaction that takes
@@ -856,11 +859,16 @@ section's.
 `contract cloud status` prints the switch and since when, the
 heartbeat's age and until when it is fresh, Cloud's version, how many
 workspaces have a Cloud document, the rows delivered again that have
-waited over 5 minutes, and the installations sections parked. `--check`,
-and `contract status --check`, find `Wappie Cloud is on but its heartbeat
-was last … (look at wappie-billing)` and `N wappie-cloud commands
-delivered again have waited over 5 minutes for Wappie Cloud: the leader
-never answers them`. A parked installations section is the settings
+waited over 5 minutes, the rows a fresh Cloud has left unanswered over 5
+minutes, and the installations sections parked. `--check`, and `contract
+status --check`, find `Wappie Cloud is on but its heartbeat was last …
+(look at wappie-billing)`, `N wappie-cloud commands delivered again have
+waited over 5 minutes for Wappie Cloud: the leader never answers them`
+and `N wappie-cloud commands have had no answer for over 5 minutes while
+Wappie Cloud is fresh: its runner is not answering them, and the leader
+leaves them to it (look at wappie-billing)`. Cloud's heartbeat also stops
+while its runner has not read the ledger for a minute, so a runner that
+cannot run turns Cloud stale and the leader answers its kinds. A parked installations section is the settings
 part's finding, as any section's; one with no Cloud document is owed
 nothing.
 

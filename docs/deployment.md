@@ -1123,7 +1123,8 @@ heartbeat and switch, and which side answered each `wappie-cloud` row
 (the results stay in the ledger). An older leader answers every
 `wappie-cloud` row `kind_not_accepted` and sends no installations section.
 A release with 0055 deployed again starts with Cloud `off`, and Cloud
-measures every workspace again.
+measures every workspace again once it is turned on (it measures nothing
+while off).
 
 ### Rolling back below 0054
 

@@ -5,7 +5,9 @@
 -- every section. Wappie Cloud (wappie-billing) runs its three kinds from the
 -- shared ledger and measures the installations section into its own table.
 -- Nothing here calls the platform, and nothing changes until an operator
--- turns Cloud on (whatserverd contract cloud on --platform-told).
+-- turns Cloud on (whatserverd contract cloud on --platform-told): Wappie
+-- Cloud measures and stores no document while the switch is off, so no
+-- installations section goes before that.
 --
 --   contract_cloud_state     one row: the switch (off until an operator
 --                            turns it on), Wappie Cloud's heartbeat
@@ -51,7 +53,7 @@
 -- nothing. It deletes every installations section (counted: an older
 -- binary never renders one, DS25), drops the trigger, the index, claimed_by
 -- and both tables, and loses Cloud's documents and heartbeat. After a later
--- re-up Cloud starts off and measures every workspace again.
+-- re-up Cloud starts off and measures every workspace again once on.
 --
 --      BEGIN;
 --      SELECT pg_advisory_xact_lock(6289348710053007958);
@@ -99,7 +101,8 @@ CREATE TABLE contract_cloud_state (
     -- off: the leader answers every wappie-cloud row kind_not_accepted (but
     -- one delivered again, which waits) and sends a stand-in of Cloud's last
     -- document, if any, with accepts []. on: Wappie Cloud runs its kinds and
-    -- measures while its heartbeat is fresh.
+    -- measures (only while on), its documents going while its heartbeat is
+    -- fresh.
     mode       text        NOT NULL DEFAULT 'off' CHECK (mode IN ('off', 'on')),
     -- Wappie Cloud's heartbeat, on the database's clock, and its version.
     beat_at    timestamptz,

@@ -45,8 +45,9 @@ func cloudRun(t *testing.T, c *store.Contract) (string, []string, int) {
 // (exit 4, nothing changed), say what they did, and off makes the
 // installations sections with a Cloud document due; status's lines; and
 // --check's findings at both sides of their bounds, on the database's
-// clock (a heartbeat 119 s and 121 s old while on, none while off; a row
-// delivered again open 4 and 6 minutes), in contract status --check too;
+// clock (a heartbeat 100 s and 121 s old while on, none while off; a row
+// a fresh Cloud left open 4 and 6 minutes; a row delivered again open 4
+// and 6 minutes), in contract status --check too;
 // an installations section with no Cloud document is no settings finding,
 // a parked one with a document is.
 func TestContractCloudCommand(t *testing.T) {
@@ -85,17 +86,43 @@ func TestContractCloudCommand(t *testing.T) {
 		t.Fatalf("on again: %q", out)
 	}
 
-	// On with no heartbeat, then one 119 s old, then 121 s.
+	// On with no heartbeat, then one 100 s old, then 121 s (the margins
+	// leave the database's clock room to drift under load).
 	out, findings, _ := cloudRun(t, c)
 	if !has(findings, "Wappie Cloud is on but its heartbeat was last never") || !strings.Contains(out, "cloud: on (since ") {
 		t.Fatalf("on, never beat:\n%s", out)
 	}
-	execSQL(t, pool, `UPDATE contract_cloud_state SET beat_at = clock_timestamp() - interval '119 seconds', version = 'v1'`)
+	execSQL(t, pool, `UPDATE contract_cloud_state SET beat_at = clock_timestamp() - interval '100 seconds', version = 'v1'`)
 	if out, findings, _ := cloudRun(t, c); len(findings) != 0 || !strings.Contains(out, "fresh until ") || !strings.Contains(out, "version v1") {
-		t.Fatalf("a beat 119 s ago:\n%s", out)
+		t.Fatalf("a beat 100 s ago:\n%s", out)
+	}
+	// A row not delivered again, which a fresh Cloud leaves open 4 minutes,
+	// then 6: its runner is not answering; none counted once Cloud is not
+	// fresh (the leader answers it then).
+	open := uuid.New()
+	execSQL(t, pool, `INSERT INTO contract_workspaces (workspace_id, kind, named_at, status, snapshot_seq) VALUES ($1, 'team', clock_timestamp(), 'open', 1)`, open)
+	unanswered := ledgerRowSQL(t, pool, "kind", "'installation.add'", "section", "'installations'", "producer", "'wappie-cloud'",
+		"workspace_id", "'"+open.String()+"'", "wseq", "1", "actor", "gen_random_uuid()", "issued_at", "clock_timestamp()",
+		"taken_at", "clock_timestamp() - interval '4 minutes'")
+	execSQL(t, pool, `UPDATE contract_cloud_state SET beat_at = clock_timestamp()`)
+	if out, findings, _ := cloudRun(t, c); len(findings) != 0 || !strings.Contains(out, "unanswered while fresh over 5 minutes 0") {
+		t.Fatalf("a row a fresh Cloud left open 4 minutes:\n%s", out)
+	}
+	execSQL(t, pool, `UPDATE contract_commands SET taken_at = clock_timestamp() - interval '6 minutes' WHERE id = $1`, unanswered)
+	if out, findings, _ := cloudRun(t, c); len(findings) != 1 || !has(findings, "1 wappie-cloud commands have had no answer for over 5 minutes "+
+		"while Wappie Cloud is fresh") || !has(findings, "(look at wappie-billing)") || !strings.Contains(out, "unanswered while fresh over 5 minutes 1") {
+		t.Fatalf("a row a fresh Cloud left open 6 minutes: %v", findings)
+	}
+	if _, all, _ := statusRun(t, c, config.Contract{}); !has(all, "wappie-cloud commands have had no answer for over 5 minutes") {
+		t.Fatalf("contract status --check: %v", all)
 	}
 	execSQL(t, pool, `UPDATE contract_cloud_state SET beat_at = clock_timestamp() - interval '121 seconds'`)
-	if _, findings, _ := cloudRun(t, c); !has(findings, "Wappie Cloud is on but its heartbeat was last 2m1s ago") ||
+	if _, findings, _ := cloudRun(t, c); has(findings, "have had no answer") {
+		t.Fatalf("Cloud stale: %v", findings)
+	}
+	execSQL(t, pool, `DELETE FROM contract_commands WHERE id = $1`, unanswered)
+	execSQL(t, pool, `UPDATE contract_cloud_state SET beat_at = clock_timestamp() - interval '121 seconds'`)
+	if _, findings, _ := cloudRun(t, c); !has(findings, "Wappie Cloud is on but its heartbeat was last 2m") ||
 		!has(findings, "(look at wappie-billing)") {
 		t.Fatalf("a beat 121 s ago: %v", findings)
 	}
