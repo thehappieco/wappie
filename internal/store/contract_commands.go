@@ -574,12 +574,15 @@ type ContractCommand struct {
 	Again    bool
 	RunTries int
 	RunError string
+	// ClaimedBy is the side that answered a wappie-cloud row (0055): ""
+	// while it is open, as every claim is written with its answer.
+	ClaimedBy string
 }
 
 const commandColumns = `c.id, c.take_seq, c.generation, c.cseq, c.producer, c.workspace_id, c.wseq, coalesce(c.kind, ''),
 	coalesce(c.section, ''), c.actor, coalesce(c.actor_role, ''), c.target, c.params, c.based_on_seq, c.based_on_docs,
 	c.issued_at, c.first_issued_at, c.expires_at, c.retry_of, c.confirm, c.body, c.signed_at, c.taken_at, c.again,
-	c.run_tries, coalesce(c.run_error, '')`
+	c.run_tries, coalesce(c.run_error, ''), coalesce(c.claimed_by, '')`
 
 func scanCommand(row pgx.Row) (ContractCommand, error) {
 	var cmd ContractCommand
@@ -589,7 +592,7 @@ func scanCommand(row pgx.Row) (ContractCommand, error) {
 	err := row.Scan(&cmd.ID, &cmd.TakeSeq, &cmd.Generation, &cmd.Cseq, &cmd.Producer, &cmd.Workspace, &cmd.WSeq, &cmd.Kind,
 		&cmd.Section, &actor, &cmd.ActorRole, &target, &cmd.Params, &cmd.BasedOnSeq, &docs,
 		&issued, &firstIssued, &cmd.ExpiresAt, &cmd.RetryOf, &cmd.Confirm, &cmd.Body, &cmd.SignedAt, &cmd.TakenAt, &cmd.Again,
-		&cmd.RunTries, &cmd.RunError)
+		&cmd.RunTries, &cmd.RunError, &cmd.ClaimedBy)
 	if actor != nil {
 		cmd.Actor = *actor
 	}
@@ -603,6 +606,24 @@ func scanCommand(row pgx.Row) (ContractCommand, error) {
 	return cmd, err
 }
 
+// BasedOnDocs reads a row's based_on.docs: the document versions, by sub,
+// the console drew the command from.
+func BasedOnDocs(raw json.RawMessage) (map[uuid.UUID]int64, error) {
+	var docs map[string]int64
+	if err := json.Unmarshal(raw, &docs); err != nil {
+		return nil, err
+	}
+	out := make(map[uuid.UUID]int64, len(docs))
+	for s, v := range docs {
+		sub, err := uuid.Parse(s)
+		if err != nil {
+			return nil, err
+		}
+		out[sub] = v
+	}
+	return out, nil
+}
+
 // openCommandSQL is a row the executor may run now: no result, within its
 // 30 days, not waiting out a retry, and with no earlier open row of its
 // workspace and producer (for a person's kind, of its actor), in take
@@ -613,11 +634,19 @@ const openCommandSQL = `c.outcome IS NULL AND c.` + commandLive + `
 	  AND e.` + commandLive + ` AND e.producer = c.producer
 	  AND (e.workspace_id = c.workspace_id OR (c.workspace_id IS NULL AND e.workspace_id IS NULL AND e.actor = c.actor)))`
 
+// leaderCommandSQL is a row the leader's executor answers (R7): every
+// Wappie row; a wappie-cloud row only while Wappie Cloud is stale or off,
+// never claimed, and never one delivered again, which waits for Cloud
+// (README 14.2: a retry to a tightening would lose it). So the leader
+// never spins on a row it must not answer, and a Cloud row it skips holds
+// no Wappie row back (openCommandSQL's order is per producer).
+const leaderCommandSQL = `(c.producer = 'wappie' OR (c.claimed_by IS NULL AND NOT c.again AND NOT ` + cloudFreshSQL + `))`
+
 // NextCommand reads the first row the executor may run now, in take order;
 // false when none is.
 func (c *Contract) NextCommand(ctx context.Context) (ContractCommand, bool, error) {
 	cmd, err := scanCommand(c.pool.QueryRow(ctx, `SELECT `+commandColumns+` FROM contract_commands c
-		WHERE `+openCommandSQL+` AND (c.run_after IS NULL OR c.run_after <= clock_timestamp())
+		WHERE `+openCommandSQL+` AND `+leaderCommandSQL+` AND (c.run_after IS NULL OR c.run_after <= clock_timestamp())
 		ORDER BY c.take_seq LIMIT 1`))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ContractCommand{}, false, nil
@@ -630,7 +659,7 @@ func (c *Contract) NextCommand(ctx context.Context) (ContractCommand, bool, erro
 func (c *Contract) NextCommandAt(ctx context.Context) (at, now time.Time, ok bool, err error) {
 	var next *time.Time
 	err = c.pool.QueryRow(ctx, `SELECT min(c.run_after), clock_timestamp() FROM contract_commands c
-		WHERE `+openCommandSQL+` AND c.run_after > clock_timestamp()`).Scan(&next, &now)
+		WHERE `+openCommandSQL+` AND `+leaderCommandSQL+` AND c.run_after > clock_timestamp()`).Scan(&next, &now)
 	if err != nil || next == nil {
 		return time.Time{}, now, false, err
 	}

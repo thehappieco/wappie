@@ -99,7 +99,7 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 	if cmd.Producer != store.ProducerWappie || !slices.Contains(accepts(sw.mode(), cmd.Section), cmd.Kind) {
 		return refuse(code(kc.CodeKindNotAccepted), "R0")
 	}
-	docs, err := basedOnDocs(cmd.BasedOnDocs)
+	docs, err := store.BasedOnDocs(cmd.BasedOnDocs)
 	if err != nil {
 		return sw.unreadable(ctx, cmd, refuse)
 	}
@@ -254,24 +254,6 @@ func (sw *settingsWork) againWaits(ctx context.Context, cmd store.ContractComman
 		}
 	}
 	return true
-}
-
-// basedOnDocs reads a row's based_on.docs: the document versions, by sub,
-// the console drew the command from.
-func basedOnDocs(raw json.RawMessage) (map[uuid.UUID]int64, error) {
-	var docs map[string]int64
-	if err := json.Unmarshal(raw, &docs); err != nil {
-		return nil, err
-	}
-	out := make(map[uuid.UUID]int64, len(docs))
-	for s, v := range docs {
-		sub, err := uuid.Parse(s)
-		if err != nil {
-			return nil, err
-		}
-		out[sub] = v
-	}
-	return out, nil
 }
 
 // ourID is a target's id as one of Wappie's: a UUID written as Wappie

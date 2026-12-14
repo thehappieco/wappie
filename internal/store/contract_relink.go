@@ -226,7 +226,7 @@ func (c *Contract) AttachRelinkCommand(ctx context.Context, run ContractRun, dev
 			if err := lockInProgressCommandTx(ctx, tx, run.ID); err != nil {
 				return err
 			}
-			if err := lockWSeqTx(ctx, tx, run.Workspace); err != nil {
+			if err := lockWSeqTx(ctx, tx, run.Workspace, ProducerWappie); err != nil {
 				return err
 			}
 			if err := scope(ctx, tx, run.Workspace, uuid.Nil); err != nil {

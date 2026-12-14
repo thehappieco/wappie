@@ -260,18 +260,22 @@ func TestNumbersCanLink(t *testing.T) {
 	}
 }
 
-// TestWorkspaceClockWriters: the workspace's one clock is written in three
+// TestWorkspaceClockWriters: the workspace's one clock is written in four
 // places, each its transaction's first statement under the record's lock
 // (the plan's 3.5, DS3): snapshot_seq by the sender's snapshot read
 // (Contract.SnapshotNumbered), sections_seq by the numbers read
-// (Contract.NumbersOf) and by every act (actSeqTx). A document numbered
+// (Contract.NumbersOf), by Wappie Cloud's installations measurement
+// (Contract.MeasureCloudSection, R7) and by every act (actSeqTx). A document numbered
 // anywhere else, after it was measured, could miss an act that committed
 // in between (the platform's check of fcffb55, finding 3), so no code
 // does: tests number one so with SnapshotSeqForTest, and test files are
 // not scanned.
 func TestWorkspaceClockWriters(t *testing.T) {
 	set := regexp.MustCompile(`(?i)(\bSET\s+|,\s*)(\w+\.)?(snapshot_seq|sections_seq)\s*=`)
-	want := map[string]string{"Contract.SnapshotNumbered": "snapshot_seq", "Contract.NumbersOf": "sections_seq", "actSeqTx": "sections_seq"}
+	want := map[string]string{"Contract.SnapshotNumbered": "snapshot_seq", "Contract.NumbersOf": "sections_seq", "actSeqTx": "sections_seq",
+		// Wappie Cloud's measurement of the installations section (R7),
+		// NumbersOf's pattern.
+		"Contract.MeasureCloudSection": "sections_seq"}
 	got := map[string]string{}
 	for _, root := range []string{"../../cmd", "../../internal"} {
 		files, err := goFiles(root)

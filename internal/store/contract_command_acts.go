@@ -172,12 +172,13 @@ func lockOpenCommandTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	return nil
 }
 
-// lockWSeqTx locks the workspace's wseq memory of Wappie's producer, when
-// it has one, before the tenants row: the result's transaction writes it
+// lockWSeqTx locks the workspace's wseq memory of producer (the act's row's:
+// ProducerWappie, or ProducerWappieCloud for Wappie Cloud's acts), when it
+// has one, before the tenants row: the result's transaction writes it
 // (finishCommandTx), and 3.4's order puts it there.
-func lockWSeqTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) error {
+func lockWSeqTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, producer string) error {
 	_, err := tx.Exec(ctx, `SELECT 1 FROM contract_command_wseq WHERE workspace_id = $1 AND producer = $2 FOR UPDATE`,
-		workspace, ProducerWappie)
+		workspace, producer)
 	return err
 }
 
@@ -202,7 +203,7 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 			if err := lockOpenCommandTx(ctx, tx, run.ID); err != nil {
 				return err
 			}
-			if err := lockWSeqTx(ctx, tx, run.Workspace); err != nil {
+			if err := lockWSeqTx(ctx, tx, run.Workspace, ProducerWappie); err != nil {
 				return err
 			}
 			// The record is this transaction's (actSeqTx): its status
@@ -596,7 +597,7 @@ func (c *Contract) FinishAct(ctx context.Context, run ContractRun, r CommandResu
 			if err := lockOpenCommandTx(ctx, tx, run.ID); err != nil {
 				return err
 			}
-			if err := lockWSeqTx(ctx, tx, run.Workspace); err != nil {
+			if err := lockWSeqTx(ctx, tx, run.Workspace, ProducerWappie); err != nil {
 				return err
 			}
 			r.StateSeq = &seq
