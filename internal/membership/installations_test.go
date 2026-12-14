@@ -371,6 +371,103 @@ func TestExecutorWakesWhenCloudGoesStale(t *testing.T) {
 	})
 }
 
+// TestExecutorWakesOnCloudOff: with the executor's idle a minute, a
+// wappie-cloud row taken while Cloud is fresh (its heartbeat now, so the
+// executor would wake only at its 120 s) is answered kind_not_accepted
+// within seconds of the switch off: the mode notice "cloud" kicks the
+// executor.
+func TestExecutorWakesOnCloudOff(t *testing.T) {
+	w := newSnapshotWorld(t)
+	ctx := context.Background()
+	w.settingsOn(t, store.SettingsOn)
+	cfg := cloudTimes()
+	cfg.Idle = time.Minute
+	if _, err := w.contract.SetCloudMode(ctx, store.CloudOn, true); err != nil {
+		t.Fatal(err)
+	}
+	w.cloudAt(t, store.CloudOn, 0)
+	id := w.take(t, row{kind: kc.OpLicenceRelease, ws: &w.team, actor: w.sub, target: `{"row":"bind_1"}`,
+		docs: map[uuid.UUID]int64{w.sub: w.version(t, w.sub)}})
+	run(t, w.settingsLeader(w.members, &membershiptest.Logs{}, cfg))
+	eventually(t, soon, "the first numbers section", func() bool { return len(w.sectionsAccepted(w.team)) > 0 })
+	// The executor has looked and waits: the row is Cloud's while it is
+	// fresh.
+	time.Sleep(300 * time.Millisecond)
+	if r, ok := w.ledgerRow(t, id.String()); !ok || r.outcome != "" {
+		t.Fatalf("the row answered while Cloud is fresh: %+v %v", r, ok)
+	}
+	if _, err := w.contract.SetCloudMode(ctx, store.CloudOff, true); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 10*time.Second, "the row answered once Cloud is off", func() bool {
+		r, ok := w.ledgerRow(t, id.String())
+		return ok && r.code == kc.CodeKindNotAccepted
+	})
+}
+
+// TestInstallationsCloudBackMeasures: Cloud stale, the stand-in goes with
+// accepts []; Cloud fresh again with no restart and nothing else due, the
+// sender's look makes the section due, the leader tells Cloud to measure
+// ("i:" and the workspace), and Cloud's measurement on that notice brings
+// its kinds back, within seconds rather than at the section cadence.
+func TestInstallationsCloudBackMeasures(t *testing.T) {
+	w := newSnapshotWorld(t)
+	ctx := context.Background()
+	w.settingsOn(t, store.SettingsOn)
+	w.cloudAt(t, store.CloudOn, 0)
+	logs := &membershiptest.Logs{}
+	run(t, w.settingsLeader(w.members, logs, cloudTimes()))
+	eventually(t, soon, "the first numbers section", func() bool { return len(w.sectionsAccepted(w.team)) > 0 })
+	m := w.measure(t, w.team, cloudDoc(t))
+	w.keptWith(t, w.team, m.Seq-1, "Cloud's document", cloudKinds)
+
+	// Cloud's measurer: it measures the workspace on the leader's notice.
+	conn, err := pgx.ConnectConfig(ctx, w.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, `LISTEN `+store.ContractSettingsChannel); err != nil {
+		t.Fatal(err)
+	}
+	doc := cloudDoc(t)
+	lctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var measured atomic.Int64
+	go func() {
+		defer close(done)
+		for {
+			n, err := conn.WaitForNotification(lctx)
+			if err != nil {
+				return
+			}
+			if n.Payload != store.CloudMeasurePrefix+w.team.String() {
+				continue
+			}
+			if _, ok, err := w.contract.MeasureCloudSection(lctx, w.team, func(context.Context, pgx.Tx, uuid.UUID) (store.CloudSection, error) {
+				return doc, nil
+			}); err == nil && ok {
+				measured.Add(1)
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		_ = conn.Close(ctx) //nolint:errcheck // a test's listener
+	})
+
+	w.cloudAt(t, store.CloudOn, 121*time.Second)
+	stand := w.keptWith(t, w.team, m.Seq, "the stand-in, Cloud stale", []string{})
+	w.cloudAt(t, store.CloudOn, 0)
+	back := w.keptWith(t, w.team, stand.StateSeq, "Cloud's kinds back, Cloud fresh again", cloudKinds)
+	if measured.Load() == 0 {
+		t.Fatalf("Cloud's document at %d above the stand-in at %d, but Cloud never measured on a notice", back.StateSeq, stand.StateSeq)
+	}
+	if len(logs.Lines("contract: Wappie Cloud is fresh again; its installations sections are measured again")) == 0 {
+		t.Fatalf("no line of Cloud fresh again:\n%s", logs.String())
+	}
+}
+
 // testCloud is Wappie Cloud as the end to end runs it: its heartbeat, its
 // runner of the ledger's wappie-cloud rows (R1 to R3, then the act, its
 // document rendered in the act's transaction), and its installations in
@@ -378,9 +475,21 @@ func TestExecutorWakesWhenCloudGoesStale(t *testing.T) {
 type testCloud struct {
 	w     *snapshotWorld
 	alive atomic.Bool
+	// idles counts the runner's turns that found it not alive.
+	idles atomic.Int64
 	mu    sync.Mutex
 	inst  []kc.Installation
 	ran   []string
+}
+
+// stop makes Cloud not alive and waits for a turn of its runner that saw
+// it: no turn that found it alive runs any more, so it neither beats nor
+// takes a row after.
+func (tc *testCloud) stop(t *testing.T) {
+	t.Helper()
+	tc.alive.Store(false)
+	base := tc.idles.Load()
+	eventually(t, soon, "Cloud's runner idle", func() bool { return tc.idles.Load() > base })
 }
 
 func (tc *testCloud) render(context.Context, pgx.Tx, uuid.UUID) (store.CloudSection, error) {
@@ -398,6 +507,7 @@ func (tc *testCloud) run(ctx context.Context, t *testing.T) {
 	for ctx.Err() == nil {
 		time.Sleep(20 * time.Millisecond)
 		if !tc.alive.Load() {
+			tc.idles.Add(1)
 			continue
 		}
 		if err := c.CloudBeat(ctx, "test"); err != nil {
@@ -503,13 +613,12 @@ func TestInstallationsEndToEnd(t *testing.T) {
 	}
 
 	// Cloud stops: its heartbeat goes past 120 s by the database's clock.
+	tc.stop(t)
 	release, err := w.fake.IssueCommand("wappie", contracttest.CommandSpec{Kind: kc.OpLicenceRelease, Workspace: w.team.String(),
 		Actor: w.sub.String(), Target: kc.CommandTarget{Row: "bind_1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tc.alive.Store(false)
-	time.Sleep(100 * time.Millisecond)
 	w.cloudAt(t, store.CloudOn, 121*time.Second)
 	eventually(t, soon, "the release's result posted", func() bool {
 		var ok bool

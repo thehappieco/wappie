@@ -446,13 +446,15 @@ func TestFlagsActsLockOrder(t *testing.T) {
 }
 
 // TestCloudActsLockOrder (R7's lock order): on one workspace, a Cloud act
-// (the record, its row, its wseq memory, tenants, then billing's lock of
-// tenants and the membership, and Cloud's own table), a numbers act, the
-// leader's stand-in (the record, then the section), Cloud's measurement,
-// the leader's refusal of a Cloud row, and a billing REST add (tenants and
-// the membership FOR UPDATE OF t, m, then Cloud's table; it never takes
-// the record), 200 rounds: nothing deadlocks (no 40P01, not even one
-// retried), and every act writes a result.
+// (the record, its row, its wseq memory, the switch FOR KEY SHARE,
+// tenants, then billing's lock of tenants and the membership, and Cloud's
+// own table), a numbers act, the leader's stand-in (the record, then the
+// section), Cloud's measurement, the leader's refusal of a Cloud row, the
+// switch off and on again (the switch, then the sections), and a billing
+// REST add (tenants and the membership FOR UPDATE OF t, m, then Cloud's
+// table; it never takes the record), 200 rounds, Cloud on but stale:
+// nothing deadlocks (no 40P01, not even one retried), and every act writes
+// a result.
 func TestCloudActsLockOrder(t *testing.T) {
 	ctx := context.Background()
 	w := newActWorld(t)
@@ -473,6 +475,7 @@ func TestCloudActsLockOrder(t *testing.T) {
 	if _, _, err := w.c.MeasureCloudSection(ctx, w.tenant, markRender(nil)); err != nil {
 		t.Fatal(err)
 	}
+	w.cloud(t, store.CloudOn, ago(121*time.Second))
 	label := "Vendas"
 	for round := range 200 {
 		act := w.cloudCommand(t, admin, adminSub, false)
@@ -499,6 +502,13 @@ func TestCloudActsLockOrder(t *testing.T) {
 			},
 			"a measurement": func() error {
 				_, _, err := w.c.MeasureCloudSection(lctx, w.tenant, markRender(nil))
+				return err
+			},
+			"the switch": func() error {
+				if _, err := w.c.SetCloudMode(lctx, store.CloudOff, true); err != nil {
+					return err
+				}
+				_, err := w.c.SetCloudMode(lctx, store.CloudOn, true)
 				return err
 			},
 			"the leader's refusal": func() error {

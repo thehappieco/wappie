@@ -33,9 +33,10 @@ import (
 //
 // Lock order (one order; the billing REST never takes the record):
 //   - Cloud's act: contract_workspaces (actSeqTx), the ledger row, its
-//     wseq memory (wappie-cloud), tenants, then what the act's body locks
-//     (memberships, Cloud's tables), contract_cloud_sections,
-//     contract_sections.
+//     wseq memory (wappie-cloud), contract_cloud_state (FOR KEY SHARE: the
+//     switch waits for it, the heartbeat does not), tenants, then what the
+//     act's body locks (memberships, Cloud's tables),
+//     contract_cloud_sections, contract_sections.
 //   - Cloud's measurement: REPEATABLE READ, its first statement taking the
 //     seq on the record as NumbersOf does, then contract_sections,
 //     contract_cloud_sections.
@@ -43,7 +44,8 @@ import (
 //   - A refusal: RefuseCommand's order (the record FOR UPDATE, the row,
 //     the wseq memory, contract_sections).
 //   - The switch: contract_cloud_state, then contract_sections; nothing
-//     else locks contract_cloud_state (the heartbeat updates it alone).
+//     but Cloud's act (above) locks contract_cloud_state besides (the
+//     heartbeat updates it alone).
 
 // SectionInstallations is Wappie Cloud's section (S 14.2), which 0052
 // already allows.
@@ -102,8 +104,9 @@ var (
 	ErrCloudCommandWaits = fmt.Errorf("%w: it is Wappie Cloud's to answer", ErrCommandFinished)
 	// ErrCloudNoDocument is what a render returns for a document it would
 	// not store (it fails the kit's check): an act then writes its result
-	// and leaves the stored document as it was; a measurement stores
-	// nothing.
+	// and drops the stored document, which no longer shows what is (a
+	// stand-in of it at a seq above the act's would break DS3), so nothing
+	// goes until Cloud's next measurement; a measurement stores nothing.
 	ErrCloudNoDocument = errors.New("store: no installations document to store")
 )
 
@@ -360,17 +363,21 @@ func storeCloudDocumentTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, s
 
 // CloudAct runs one of Wappie Cloud's acts in one transaction in
 // numbersAct's order: the record (the act's seq), the ledger row claimed
-// for wappie-cloud, the wseq memory of wappie-cloud, the workspace's
-// tenants row (not_found when Wappie has no workspace of that id; a team
-// the record holds closed is team_closed before body), then body, then the
-// result at the act's seq, then the document rendered in the same
-// transaction and stored at that seq, and the installations section at
-// that seq due now (a parked one for one try), so any document at or above
-// the result's seq shows the act (DS3); last a notice "r" on the settings
-// channel, so the leader posts the result at once. ErrCommandFinished when
-// the row has its result, or the leader claimed it; ErrNotFound for a
-// workspace not recorded. A render's ErrCloudNoDocument leaves the stored
-// document as it was, and the result is written.
+// for wappie-cloud, the wseq memory of wappie-cloud, the switch FOR KEY
+// SHARE (the mode is read again under the lock SetCloudMode waits for:
+// off, the row is kind_not_accepted before body, as the leader answers it,
+// but one delivered again, which waits for Cloud whatever the switch,
+// runs), the workspace's tenants row (not_found when Wappie has no
+// workspace of that id; a team the record holds closed is team_closed
+// before body), then body, then the result at the act's seq, then the
+// document rendered in the same transaction and stored at that seq, and
+// the installations section at that seq due now (a parked one for one
+// try), so any document at or above the result's seq shows the act (DS3);
+// last a notice "r" on the settings channel, so the leader posts the
+// result at once. ErrCommandFinished when the row has its result, or the
+// leader claimed it; ErrNotFound for a workspace not recorded. A render's
+// ErrCloudNoDocument drops the stored document (no stand-in of a document
+// that does not show the act), and the result is written.
 func (c *Contract) CloudAct(ctx context.Context, run ContractRun, body CloudBody, render CloudRender) (ContractAct, error) {
 	var out ContractAct
 	err := retryDeadlock(ctx, func() error {
@@ -380,10 +387,15 @@ func (c *Contract) CloudAct(ctx context.Context, run ContractRun, body CloudBody
 			if err != nil {
 				return err
 			}
-			if _, _, err := claimCloudCommandTx(ctx, tx, run.ID, ProducerWappieCloud); err != nil {
+			again, _, err := claimCloudCommandTx(ctx, tx, run.ID, ProducerWappieCloud)
+			if err != nil {
 				return err
 			}
 			if err := lockWSeqTx(ctx, tx, run.Workspace, ProducerWappieCloud); err != nil {
+				return err
+			}
+			var mode string
+			if err := tx.QueryRow(ctx, `SELECT mode FROM contract_cloud_state FOR KEY SHARE`).Scan(&mode); err != nil {
 				return err
 			}
 			var status string
@@ -400,6 +412,8 @@ func (c *Contract) CloudAct(ctx context.Context, run ContractRun, body CloudBody
 			}
 			r := CommandResult{Outcome: CommandRefused, Code: kc.CodeNotFound}
 			switch {
+			case mode != CloudOn && !again:
+				r.Code = kc.CodeKindNotAccepted
 			case tag.RowsAffected() == 0:
 			case status == "closed":
 				r.Code = kc.CodeTeamClosed
@@ -419,6 +433,10 @@ func (c *Contract) CloudAct(ctx context.Context, run ContractRun, body CloudBody
 			doc, err := render(ctx, tx, run.Workspace)
 			switch {
 			case errors.Is(err, ErrCloudNoDocument):
+				if _, err := tx.Exec(ctx, `DELETE FROM contract_cloud_sections WHERE workspace_id = $1 AND section = 'installations'`,
+					run.Workspace); err != nil {
+					return err
+				}
 			case err != nil:
 				return err
 			default:
@@ -543,9 +561,6 @@ func (c *Contract) MeasureCloudSection(ctx context.Context, workspace uuid.UUID,
 				workspace, out.Seq); err != nil {
 				return err
 			}
-			if cloudSeqTaken != nil {
-				cloudSeqTaken()
-			}
 			if err := scope(ctx, tx, workspace, uuid.Nil); err != nil {
 				return err
 			}
@@ -565,10 +580,6 @@ func (c *Contract) MeasureCloudSection(ctx context.Context, workspace uuid.UUID,
 	}
 	return out, ok, err
 }
-
-// cloudSeqTaken, nil but in a test, runs while MeasureCloudSection holds
-// the record with its seq taken.
-var cloudSeqTaken func()
 
 // CloudSectionState is what the leader does with a workspace's
 // installations section (CloudSectionOf).

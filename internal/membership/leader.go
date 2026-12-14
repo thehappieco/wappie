@@ -279,7 +279,7 @@ func (l *Leader) lead(held *pg.Held, wake <-chan string) (lost bool) {
 // own, each read at its start, every ModeCheck and at each mode notice
 // ("entitlements" among them), and passes the other notices on (a key
 // installed or the codes switched to the trial key, a link's GET due to
-// the entitlements part's GETs),
+// the entitlements part's GETs, Wappie Cloud switched to the executor),
 // never waiting on their loops: a round to run now, a generation to look
 // for at once (both long-polls in flight are cut), to the snapshot sender
 // and the section sender the workspaces a change touched and the due times
@@ -330,6 +330,12 @@ func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *foll
 		case "ent_get":
 			// A link's check made a GET due now (EntGetNow).
 			kick(ent.gets)
+		case "cloud":
+			// Wappie Cloud switched (store.SetCloudMode): the executor looks
+			// at once, so with Cloud off its open rows are answered now, not
+			// within its idle.
+			check()
+			kick(settings.executor)
 		default:
 			// "settings" among them: a switch of the settings mode.
 			check()

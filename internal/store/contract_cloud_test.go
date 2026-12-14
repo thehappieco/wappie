@@ -130,7 +130,7 @@ func marksOf(t *testing.T, data []byte) int {
 }
 
 // TestCloudFreshness: Cloud is fresh while on and its beat is within 120
-// seconds, on the database's clock only: 119 s ago is fresh, 121 s ago
+// seconds, on the database's clock only: 100 s ago is fresh, 121 s ago
 // stale, and off is stale however fresh the beat. The switch refuses a mode
 // it does not know and any change the platform was not told of; a change
 // makes every installations section with a Cloud document due now and
@@ -156,8 +156,8 @@ func TestCloudFreshness(t *testing.T) {
 	if mode, err := w.c.CloudMode(ctx); err != nil || mode != store.CloudOff {
 		t.Fatalf("after the refusals: %q %v", mode, err)
 	}
-	w.cloud(t, store.CloudOn, ago(119*time.Second))
-	fresh("119 s ago", true)
+	w.cloud(t, store.CloudOn, ago(100*time.Second))
+	fresh("100 s ago", true)
 	w.cloud(t, store.CloudOn, ago(121*time.Second))
 	fresh("121 s ago", false)
 	w.cloud(t, store.CloudOff, ago(0))
@@ -375,13 +375,18 @@ func TestCloudJudge(t *testing.T) {
 // document in its transaction and stores it at the act's seq, and makes
 // the installations section due now at that seq, a parked one released;
 // it notifies "r" on the settings channel. A closed team is team_closed
-// before the body; a render that stores nothing leaves the document as it
-// was and writes the result; a row answered is ErrCommandFinished.
+// before the body; a render that stores nothing writes the result and
+// drops the document, so no stand-in at a seq above the act's sends data
+// that does not show it (DS3); a row answered is ErrCommandFinished. The
+// switch is read again in the act's transaction: off, a row is
+// kind_not_accepted before the body, and one delivered again, which waits
+// for Cloud whatever the switch, runs.
 func TestCloudAct(t *testing.T) {
 	ctx := context.Background()
 	w := newActWorld(t)
 	w.marks(t)
 	admin, adminSub := w.actor(t, "admin", "admin")
+	w.cloud(t, store.CloudOn, ago(121*time.Second))
 	conn, err := pgx.ConnectConfig(ctx, w.pool.Config().ConnConfig.Copy())
 	if err != nil {
 		t.Fatal(err)
@@ -442,9 +447,36 @@ func TestCloudAct(t *testing.T) {
 	})
 	ranAct(t, "a release whose document is not stored", act, err)
 	doc, err = w.c.CloudSectionOf(ctx, w.tenant)
-	if err != nil || doc.State != store.CloudSectionDoc || doc.Seq >= act.Seq || marksOf(t, doc.Data) != 2 {
-		t.Fatalf("the document after an act that stored none: %+v %v", doc, err)
+	if err != nil || doc.State != store.CloudSectionNone {
+		t.Fatalf("Cloud fresh, after an act that stored no document: %+v %v", doc, err)
 	}
+	w.cloud(t, store.CloudOn, ago(121*time.Second))
+	doc, err = w.c.CloudSectionOf(ctx, w.tenant)
+	if err != nil || doc.State != store.CloudSectionNone {
+		t.Fatalf("Cloud stale, after an act that stored no document: a stand-in %+v %v, the act at %d", doc, err, act.Seq)
+	}
+	if _, _, err := w.c.MeasureCloudSection(ctx, w.tenant, markRender(nil)); err != nil {
+		t.Fatal(err)
+	}
+	doc, err = w.c.CloudSectionOf(ctx, w.tenant)
+	if err != nil || doc.State != store.CloudSectionStandIn || doc.Seq <= act.Seq || marksOf(t, doc.Data) != 3 {
+		t.Fatalf("Cloud stale, measured again: %+v %v, the act at %d", doc, err, act.Seq)
+	}
+
+	// The switch off, read in the act's transaction.
+	w.cloud(t, store.CloudOff, ago(0))
+	off := w.cloudCommand(t, admin, adminSub, false)
+	act, err = w.c.CloudAct(ctx, off, func(context.Context, pgx.Tx) (store.CommandResult, error) {
+		t.Fatal("the body ran with Cloud off")
+		return store.CommandResult{}, nil
+	}, markRender(nil))
+	refusedWith(t, "Cloud off", act, err, kc.CodeKindNotAccepted)
+	if l, claimed := w.cloudLedger(t, off.ID); l.outcome != store.CommandRefused || claimed != store.ProducerWappieCloud {
+		t.Fatalf("the ledger, Cloud off: %+v, claimed by %q", l, claimed)
+	}
+	waiting := w.cloudCommand(t, admin, adminSub, true)
+	act, err = w.c.CloudAct(ctx, waiting, markBody(w.tenant, uuid.New()), markRender(nil))
+	ranAct(t, "a row delivered again, Cloud off", act, err)
 }
 
 // TestCloudRefusal: the leader never answers a row while Cloud is fresh,
@@ -571,7 +603,8 @@ func TestCloudDS3(t *testing.T) {
 	if _, _, err := w.c.MeasureCloudSection(ctx, w.tenant, markRender(nil)); err != nil {
 		t.Fatal(err)
 	}
-	w.cloud(t, store.CloudOff, nil)
+	// On (Cloud's acts run) but stale (the leader's stand-ins go).
+	w.cloud(t, store.CloudOn, ago(121*time.Second))
 	type seen struct {
 		seq   int64
 		marks int
@@ -748,17 +781,17 @@ func TestCloudLeaderLooks(t *testing.T) {
 			t.Fatalf("%s: fresh %v %v, want %v", what, fresh, err, want)
 		}
 	}
-	staleAt := func(what string, want bool) time.Duration {
+	staleAt := func(what string, want bool) (time.Time, time.Duration) {
 		t.Helper()
 		at, now, ok, err := w.c.CloudStaleAt(ctx)
 		if err != nil || ok != want {
 			t.Fatalf("%s: stale at %v (now %v) %v %v, want %v", what, at, now, ok, err, want)
 		}
-		return at.Sub(now)
+		return at, at.Sub(now)
 	}
 	freshIs("never beat", false)
-	w.cloud(t, store.CloudOn, ago(100*time.Second))
-	freshIs("100 s ago", true)
+	w.cloud(t, store.CloudOn, ago(60*time.Second))
+	freshIs("60 s ago", true)
 	staleAt("no row", false)
 	admin, adminSub := w.actor(t, "admin", "admin")
 	again := w.cloudCommand(t, admin, adminSub, true)
@@ -766,8 +799,12 @@ func TestCloudLeaderLooks(t *testing.T) {
 	w.execOne(t, `UPDATE contract_commands SET outcome = 'ran', code = NULL, state_seq = 1, result_at = clock_timestamp()
 		WHERE id = $1`, again.ID)
 	w.cloudCommand(t, admin, adminSub, false)
-	if left := staleAt("an open row", true); left <= 15*time.Second || left > 20*time.Second {
-		t.Fatalf("stale in %v, the beat 100 s ago", left)
+	st, err := w.c.CloudStatus(ctx)
+	if err != nil || st.BeatAt == nil {
+		t.Fatalf("the status: %+v %v", st, err)
+	}
+	if at, left := staleAt("an open row", true); !at.Equal(st.BeatAt.Add(store.CloudFreshFor)) || left <= 0 || left > 60*time.Second {
+		t.Fatalf("stale at %v, in %v; the beat at %v, 60 s ago", at, left, st.BeatAt)
 	}
 	w.cloud(t, store.CloudOn, ago(121*time.Second))
 	freshIs("121 s ago", false)

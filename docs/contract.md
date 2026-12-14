@@ -821,11 +821,17 @@ whatserverd contract cloud status [--check]
   workspace and producer), and answers it `kind_not_accepted` at the seq
   it was judged on, checked again under the record. While such a row
   waits on a fresh Cloud, the executor wakes when the heartbeat turns 120
-  seconds old.
+  seconds old, and at once when the switch changes.
 - **Cloud's results** are written at its act's seq, with the document
   rendered and stored in the act's transaction (a document at or above a
   result's seq shows it, DS3), and notify `r` on the settings channel: the
-  results poster posts them at once.
+  results poster posts them at once. The act reads the switch again under
+  a lock the switch waits for: off, a row is `kind_not_accepted` before
+  anything runs, as the leader answers it, but one delivered `again`,
+  which waits for Cloud whatever the switch. A document the act's render
+  will not store (it fails the kit's check) drops Cloud's stored one, so
+  no stand-in sends data that does not show the act: nothing goes until
+  Cloud's next measurement.
 
 | Cloud | The leader's `installations` PUT |
 |---|---|
@@ -841,7 +847,11 @@ recorded `local_invalid:<why>`, never sent, with an ERROR once per run
 seconds (the Cloud look); when Cloud goes from fresh to stale it makes
 every installations section with a document due at once (INFO
 "contract: Wappie Cloud went stale; its installations sections go with
-accepts []"). Outcomes, backoff and parks are the numbers section's.
+accepts []"), and when it is fresh again likewise (INFO "contract: Wappie
+Cloud is fresh again; its installations sections are measured again"):
+a section a stand-in took asks Cloud to measure, so Cloud's kinds come
+back within seconds. Outcomes, backoff and parks are the numbers
+section's.
 
 `contract cloud status` prints the switch and since when, the
 heartbeat's age and until when it is fresh, Cloud's version, how many
