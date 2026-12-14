@@ -788,7 +788,7 @@ func TestCloudLeaderLooks(t *testing.T) {
 	defer1 := func(what string, seq int64, at time.Time, want bool) {
 		t.Helper()
 		_, before, _, _ := w.installations(t)
-		if err := w.c.SectionDeferred(ctx, w.tenant, store.SectionInstallations, seq, at, time.Hour); err != nil {
+		if err := w.c.SectionDeferred(context.Background(), w.tenant, store.SectionInstallations, seq, at, time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		_, after, _, _ := w.installations(t)
