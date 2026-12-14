@@ -67,6 +67,11 @@ type sectionSender struct {
 	cloudFresh  bool
 	cloudLooked bool
 	cloudWarned time.Time
+	// cloudStoodIn is whether a stand-in went since the last look: a stale
+	// spell shorter than cloudLook that the looks never saw still took a
+	// section above Cloud's document, and the next fresh look brings Cloud's
+	// kinds back as a change from stale would.
+	cloudStoodIn bool
 }
 
 // relinkLook is one live logged-out number as its section was sent:
@@ -288,13 +293,16 @@ func (s *sectionSender) lookPairings(ctx context.Context) {
 // transaction). Stale to fresh: a section a stand-in took above Cloud's
 // document waits, and Cloud is told to measure it ("i:"), so Cloud's kinds
 // come back within seconds, not at the section cadence; one not taken goes
-// again as it is. The first look changes nothing: the sender's start made
+// again as it is. A stand-in sent since the last look counts as a change
+// when Cloud is fresh: a stale spell shorter than cloudLook took a section
+// above Cloud's document though no look saw it. The first look changes
+// nothing: the sender's start made
 // every section due. A look that fails keeps the last freshness, so the
 // next one sees the change.
 func (s *sectionSender) lookCloud(ctx context.Context) {
 	l, c := s.sw.l, s.sw.l.Members.Contract
 	fresh, err := c.CloudFresh(ctx)
-	if err == nil && s.cloudLooked && s.cloudFresh != fresh {
+	if err == nil && s.cloudLooked && (s.cloudFresh != fresh || fresh && s.cloudStoodIn) {
 		if err = c.CloudSectionsDue(ctx); err == nil {
 			if fresh {
 				l.log().Info("contract: Wappie Cloud is fresh again; its installations sections are measured again")
@@ -311,6 +319,9 @@ func (s *sectionSender) lookCloud(ctx context.Context) {
 		return
 	}
 	s.cloudFresh, s.cloudLooked = fresh, true
+	if fresh {
+		s.cloudStoodIn = false
+	}
 }
 
 // send measures one workspace's numbers section, renders it, checks it,
@@ -447,6 +458,9 @@ func (s *sectionSender) sendInstallations(ctx context.Context, next store.Contra
 	if ctx.Err() != nil {
 		// The leader is stopping: the next sends again at its start.
 		return true
+	}
+	if read.State == store.CloudSectionStandIn {
+		s.cloudStoodIn = true
 	}
 	outcome, class := snapshotResult(err)
 	rec, stored := s.record(ctx, ws, store.SectionInstallations, read.Seq, read.ReadAt, outcome, class)
