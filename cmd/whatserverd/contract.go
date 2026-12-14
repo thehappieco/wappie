@@ -160,6 +160,8 @@ func contractCommand(args []string, stdout io.Writer) error {
 		return contractEntitlementsCommand(args[1:], stdout)
 	case "trial-key":
 		return contractTrialKeyCommand(args[1:], stdout)
+	case "cloud":
+		return contractCloudCommand(args[1:], stdout)
 	}
 	return usageError{arg: "contract " + strings.Join(args, " ")}
 }

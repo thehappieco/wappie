@@ -356,9 +356,12 @@ func TestMigration0050DownStep(t *testing.T) {
 			t.Fatalf("a refused down-step changed something: %d ledger rows (was %d), version 50 %v, devices forced %v", rows, before, has50, forced)
 		}
 	}
-	// 0054, 0053, 0052 and 0051 come down first, before any other guard is
-	// asked.
+	// 0055, 0054, 0053, 0052 and 0051 come down first, before any other
+	// guard is asked.
 	refused("a migration after 0050 is applied")
+	if _, err := pool.Exec(ctx, downStepSQL(t, 55)); err != nil {
+		t.Fatalf("0055's down-step: %v", err)
+	}
 	if _, err := pool.Exec(ctx, downStepSQL(t, 54)); err != nil {
 		t.Fatalf("0054's down-step: %v", err)
 	}

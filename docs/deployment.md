@@ -383,7 +383,7 @@ policy and is not charged Wappie storage. See [storage](storage.md).
 Retain a matching previous private artifact and database/object backups before
 rollout. Database migrations are forward-only, except for the documented
 down-steps, such as the [remote MCP one](#remote-mcp-connector),
-[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053) and [0054's](#rolling-back-below-0054); verify old binary compatibility
+[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054) and [0055's](#rolling-back-below-0055); verify old binary compatibility
 before reverting an executable. Do not restore an older archive over newer
 messages. Restore backups into separate storage when testing rollback. Never
 run two runtimes against the same WhatsApp session. No archive migration or
@@ -1085,11 +1085,54 @@ rotation happened after the platform's backup, Wappie holds a secret the
 platform no longer has: `contract check` exits `3`, and the owner
 reinstalls it (`contract-secret reset`, then the install).
 
+### Rolling back below 0055
+
+A binary older than 0055 (Wappie Cloud's share of the settings part, R7:
+the `installations` section and Cloud's three kinds) refuses a database at
+version 55, so its down-step comes first. After a kit's step 12 it is
+never run on live data alone: it is a class b window of its own. In this
+order:
+
+1. Tell the platform. Then `whatserverd contract cloud off
+   --platform-told`, as the server's user from its working directory: the
+   leader answers Wappie Cloud's kinds `kind_not_accepted` and sends each
+   installations section's stand-in with `accepts: []` at once. Let Wappie
+   Cloud answer any row delivered again (`whatserverd contract cloud
+   status`: none waiting).
+2. Stop `wappie-billing`, then the server.
+3. The down-step in the header of `0055_contract_cloud.sql`, after checking
+   the file's sha256 against the release's (`migration55_sha256` in a
+   hosted `RELEASE.json`), as the owner of the tables, in its one
+   transaction. Its guards run first: it refuses while a migration after
+   0055 is applied (`a migration after 0055 is applied; run its down-step
+   first`), while Cloud is not off (`Wappie Cloud is on: run whatserverd
+   contract cloud off first`), while Cloud beat within the last 120
+   seconds on the database's clock (`Wappie Cloud beat within the last 120
+   seconds: stop wappie-billing first`) and while a `wappie-cloud` row
+   delivered again is still open (`a wappie-cloud command delivered again
+   is still open: let Wappie Cloud answer it first`: an older leader would
+   answer it with a retry, and the tightening would be lost), and a
+   refusal changes nothing. It says what it drops (`dropping N
+   installations sections, N Wappie Cloud documents, N claims`). It comes
+   before 0054's down-step, whose guard refuses while 55 is applied.
+4. Switch back to the older binaries (the server, and Wappie Cloud's) and
+   start them.
+
+What it loses: every installations section's row, Cloud's documents, its
+heartbeat and switch, and which side answered each `wappie-cloud` row
+(the results stay in the ledger). An older leader answers every
+`wappie-cloud` row `kind_not_accepted` and sends no installations section.
+A release with 0055 deployed again starts with Cloud `off`, and Cloud
+measures every workspace again once it is turned on (it measures nothing
+while off).
+
 ### Rolling back below 0054
 
 A binary older than 0054 (trial codes, the events `item.linked` and
 `item.identity_updated`, `placed_at` and the link check, E0 slice 19)
-refuses a database at version 54, so its down-step comes first. After a
+refuses a database at version 54, so its down-step comes first, after
+0055's ([Rolling back below 0055](#rolling-back-below-0055)) where 55 is
+applied. After a
 kit's step 12 it is never run on live data alone: it is a class b window of
 its own. In this order:
 

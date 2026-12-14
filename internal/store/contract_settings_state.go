@@ -41,7 +41,9 @@ const (
 // "c:" and the id for a connection that only flipped between online and
 // offline, "u:" and a user's id for that person's notices, and "due" when
 // a section or a person was made due sooner, is new, or its park was
-// released.
+// released; and, since R7 (contract_cloud.go), "r" for a result Wappie
+// Cloud wrote (the leader posts it at once) and CloudMeasurePrefix and a
+// workspace's id for Cloud to measure it again (Cloud's alone).
 const ContractSettingsChannel = "wappie_contract_settings"
 
 // The classes of the settings part's ERRORs, kept by RecordError in

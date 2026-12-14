@@ -25,11 +25,21 @@ import (
 // last accepted one; in the order they are due, at the round's pace. Each
 // takes its state_seq first, in its own measuring transaction, so a
 // section at or above an act's seq shows it (DS3).
+//
+// It also sends Wappie Cloud's installations section (R7): the leader
+// stays the only contract client, and Cloud (wappie-billing) measures the
+// document into contract_cloud_sections. With Cloud fresh, Cloud's
+// document goes as it is, at its seq; stale or off, a stand-in of its
+// last data with accepts [] at a seq of the leader's; with no document of
+// Cloud's, nothing (sendInstallations). It looks at Cloud's freshness
+// every cloudLook, and when Cloud goes stale makes every installations
+// section with a document due at once, so the console stops offering
+// Cloud's kinds within seconds.
 
 // rendered are the sections this binary sends. The sender picks only
 // their rows, so a row a later binary added (mcp, integrations) never
 // holds it in a loop after a rollback (DS25).
-var rendered = []string{kc.SectionNumbers}
+var rendered = []string{kc.SectionNumbers, kc.SectionInstallations}
 
 // sectionSender is one leader's sender of the settings sections, and of
 // the persons' documents (person.go), as one sender.
@@ -51,6 +61,17 @@ type sectionSender struct {
 	// pairing's start and end, and a half of its identity whatsmeow's map
 	// learns, change it as the pending rows' change.
 	relinkable map[uuid.UUID]map[uuid.UUID]relinkLook
+	// cloudFresh is Wappie Cloud's freshness at the last look (lookCloud),
+	// cloudLooked whether a look succeeded yet, cloudWarned spaces the
+	// WARNs of a look that failed.
+	cloudFresh  bool
+	cloudLooked bool
+	cloudWarned time.Time
+	// cloudStoodIn is whether a stand-in went since the last look: a stale
+	// spell shorter than cloudLook that the looks never saw still took a
+	// section above Cloud's document, and the next fresh look brings Cloud's
+	// kinds back as a change from stale would.
+	cloudStoodIn bool
 }
 
 // relinkLook is one live logged-out number as its section was sent:
@@ -86,10 +107,15 @@ func (s *sectionSender) run(ctx context.Context) {
 		}
 	}
 	lookAt := time.Now().Add(or(cfg.PairingLook, pairingLook))
+	var cloudAt time.Time
 	for ctx.Err() == nil {
 		if !time.Now().Before(lookAt) {
 			s.lookPairings(ctx)
 			lookAt = time.Now().Add(or(cfg.PairingLook, pairingLook))
+		}
+		if !time.Now().Before(cloudAt) {
+			s.lookCloud(ctx)
+			cloudAt = time.Now().Add(or(cfg.CloudLook, cloudLook))
 		}
 		if !s.applyNotices(ctx) {
 			if ctx.Err() != nil || !pause(ctx, minBack, wake) {
@@ -130,7 +156,7 @@ func (s *sectionSender) run(ctx context.Context) {
 				return
 			}
 		default:
-			wait := min(snapshotIdle, max(time.Until(lookAt), 0))
+			wait := min(snapshotIdle, max(time.Until(lookAt), 0), max(time.Until(cloudAt), 0))
 			if ok {
 				wait = min(wait, next.Wait)
 			}
@@ -260,10 +286,52 @@ func (s *sectionSender) lookPairings(ctx context.Context) {
 	}
 }
 
+// lookCloud reads Wappie Cloud's freshness, on the database's clock, and
+// when Cloud changed since the last look makes every installations section
+// with a Cloud document due now. Fresh to stale: its stand-in, with
+// accepts [], goes at once (the switch's off does the same in its own
+// transaction). Stale to fresh: a section a stand-in took above Cloud's
+// document waits, and Cloud is told to measure it ("i:"), so Cloud's kinds
+// come back within seconds, not at the section cadence; one not taken goes
+// again as it is. A stand-in sent since the last look counts as a change
+// when Cloud is fresh: a stale spell shorter than cloudLook took a section
+// above Cloud's document though no look saw it. The first look changes
+// nothing: the sender's start made
+// every section due. A look that fails keeps the last freshness, so the
+// next one sees the change.
+func (s *sectionSender) lookCloud(ctx context.Context) {
+	l, c := s.sw.l, s.sw.l.Members.Contract
+	fresh, err := c.CloudFresh(ctx)
+	if err == nil && s.cloudLooked && (s.cloudFresh != fresh || fresh && s.cloudStoodIn) {
+		if err = c.CloudSectionsDue(ctx); err == nil {
+			if fresh {
+				l.log().Info("contract: Wappie Cloud is fresh again; its installations sections are measured again")
+			} else {
+				l.log().Info("contract: Wappie Cloud went stale; its installations sections go with accepts []")
+			}
+		}
+	}
+	if err != nil {
+		if ctx.Err() == nil && time.Since(s.cloudWarned) >= warnEvery {
+			s.cloudWarned = time.Now()
+			l.log().Warn("contract: could not look at Wappie Cloud's freshness", "error", err)
+		}
+		return
+	}
+	s.cloudFresh, s.cloudLooked = fresh, true
+	if fresh {
+		s.cloudStoodIn = false
+	}
+}
+
 // send measures one workspace's numbers section, renders it, checks it,
-// sends it and records what the platform answered. It reports false when
-// no outcome could be stored, and the section is due as it was.
+// sends it and records what the platform answered (an installations
+// section: sendInstallations). It reports false when no outcome could be
+// stored, and the section is due as it was.
 func (s *sectionSender) send(ctx context.Context, next store.ContractSectionDue) bool {
+	if next.Section == kc.SectionInstallations {
+		return s.sendInstallations(ctx, next)
+	}
 	sw := s.sw
 	l, m := sw.l, sw.l.Members
 	c, ws := m.Contract, next.Workspace
@@ -274,7 +342,7 @@ func (s *sectionSender) send(ctx context.Context, next store.ContractSectionDue)
 			return true
 		}
 		l.log().Warn("contract: could not read a workspace's numbers section", "workspace", ws, "error", err)
-		_, stored := s.record(ctx, ws, next.Seq, next.DueAt, store.SnapshotFailed, "database")
+		_, stored := s.record(ctx, ws, store.SectionNumbers, next.Seq, next.DueAt, store.SnapshotFailed, "database")
 		return stored
 	case !ok:
 		// Parked meanwhile, or no snapshot numbered yet (NextSection skips
@@ -285,7 +353,7 @@ func (s *sectionSender) send(ctx context.Context, next store.ContractSectionDue)
 	doc, dropped, why, rule := numbersSection(read, sw.mode(), sw.cfg.Numbers)
 	if why != "" {
 		class := "local_invalid:" + why
-		rec, stored := s.record(ctx, ws, read.Seq, read.MeasuredAt, store.SnapshotFailed, class)
+		rec, stored := s.record(ctx, ws, store.SectionNumbers, read.Seq, read.MeasuredAt, store.SnapshotFailed, class)
 		// Once per run, whichever leader, however many tries a change or a
 		// restart asks for in between (which count none), as the snapshot's.
 		if stored && rec.Recorded && rec.Before != class {
@@ -308,7 +376,7 @@ func (s *sectionSender) send(ctx context.Context, next store.ContractSectionDue)
 	}
 	s.remember(ws, read, doc)
 	outcome, class := snapshotResult(err)
-	rec, stored := s.record(ctx, ws, read.Seq, read.MeasuredAt, outcome, class)
+	rec, stored := s.record(ctx, ws, store.SectionNumbers, read.Seq, read.MeasuredAt, outcome, class)
 	switch {
 	case !rec.Recorded:
 	case outcome == store.SnapshotAccepted:
@@ -329,6 +397,109 @@ func (s *sectionSender) send(ctx context.Context, next store.ContractSectionDue)
 		}
 	}
 	return stored
+}
+
+// sendInstallations sends one workspace's installations section, Wappie
+// Cloud's (R7; store.CloudSectionOf decides which): Cloud fresh, its
+// stored document at its seq, its accepts kept only in the mode on (the
+// leader's mode: [] in read); Cloud stale or off, a stand-in of its last
+// data, truncated and measured_at, with accepts [], at a seq the leader
+// took on the workspace's one clock. Either is the kit's SettingsDoc of
+// producer wappie-cloud with no snapshot_seq, checked as the platform
+// reads it (sectionRule): one that fails is recorded local_invalid, never
+// sent, with one ERROR per run. With no document of Cloud's nothing goes
+// (counts nobody measured would be drawn as facts) and the section waits
+// the section cadence; with Cloud's document below the section's seq
+// (Cloud back after a stand-in), Cloud was told to measure, and the
+// section is looked at again after cloudWait. It reports false when
+// nothing could be stored, and the section is due as it was.
+func (s *sectionSender) sendInstallations(ctx context.Context, next store.ContractSectionDue) bool {
+	sw := s.sw
+	l, m := sw.l, sw.l.Members
+	c, ws := m.Contract, next.Workspace
+	read, err := c.CloudSectionOf(ctx, ws)
+	if err != nil {
+		if ctx.Err() != nil {
+			return true
+		}
+		l.log().Warn("contract: could not read a workspace's installations section", "workspace", ws, "error", err)
+		_, stored := s.record(ctx, ws, store.SectionInstallations, next.Seq, next.DueAt, store.SnapshotFailed, "database")
+		return stored
+	}
+	switch read.State {
+	case store.CloudSectionNone, store.CloudSectionWait:
+		wait := or(sw.cfg.SectionEvery, sectionEvery)
+		if read.State == store.CloudSectionWait {
+			wait = or(sw.cfg.CloudWait, cloudWait)
+		}
+		if err := c.SectionDeferred(ctx, ws, store.SectionInstallations, next.Seq, read.ReadAt, wait); err != nil {
+			if ctx.Err() != nil {
+				return true
+			}
+			l.log().Warn("contract: could not put off a workspace's installations section", "workspace", ws, "error", err)
+			return false
+		}
+		return true
+	}
+	doc := installationsDoc(read, sw.mode())
+	if why, rule := sectionRule(doc); why != "" {
+		class := "local_invalid:" + why
+		rec, stored := s.record(ctx, ws, store.SectionInstallations, read.Seq, read.ReadAt, store.SnapshotFailed, class)
+		if stored && rec.Recorded && rec.Before != class {
+			l.log().Error("contract: a workspace's installations section is not sent: Wappie would not send it",
+				"workspace", ws, "reason", why, "rule", rule.Error(), "stand_in", read.State == store.CloudSectionStandIn)
+			if err := c.RecordError(ctx, store.ContractErrorSectionInvalid); err != nil && ctx.Err() == nil {
+				l.log().Warn("contract: could not record an ERROR", "error", err)
+			}
+		}
+		return stored
+	}
+	err = m.Client.PutSettings(ctx, doc)
+	if ctx.Err() != nil {
+		// The leader is stopping: the next sends again at its start.
+		return true
+	}
+	if read.State == store.CloudSectionStandIn {
+		s.cloudStoodIn = true
+	}
+	outcome, class := snapshotResult(err)
+	rec, stored := s.record(ctx, ws, store.SectionInstallations, read.Seq, read.ReadAt, outcome, class)
+	switch {
+	case !rec.Recorded:
+	case outcome == store.SnapshotAccepted:
+		l.log().Debug("contract: installations section accepted", "workspace", ws, "seq", read.Seq,
+			"stand_in", read.State == store.CloudSectionStandIn, "accepts", len(doc.Accepts))
+	case rec.Parked:
+		attrs := []any{"workspace", ws, "class", class}
+		if rec.NotFoundSince != nil {
+			attrs = append(attrs, "not_found_since", rec.NotFoundSince.UTC().Format(time.RFC3339))
+		}
+		l.log().Error("contract: a workspace's installations section is parked", attrs...)
+		if err := c.RecordError(ctx, store.ContractErrorSectionParked); err != nil && ctx.Err() == nil {
+			l.log().Warn("contract: could not record an ERROR", "error", err)
+		}
+	default:
+		if time.Since(s.warned) >= warnEvery {
+			s.warned = time.Now()
+			l.log().Warn("contract: an installations section was not accepted",
+				append([]any{"workspace", ws, "tries", rec.Tries}, callAttrs(err)...)...)
+		}
+	}
+	return stored
+}
+
+// installationsDoc is read's installations section as the leader sends
+// it: Wappie Cloud's producer, no snapshot_seq, the data as Cloud
+// rendered it, and accepts Cloud's only for its document in the mode on
+// (a stand-in's are [], never null).
+func installationsDoc(read store.ContractCloudSection, mode string) kc.SettingsDoc {
+	accepts := []string{}
+	if read.State == store.CloudSectionDoc && mode == store.SettingsOn {
+		accepts = append(accepts, read.Accepts...)
+	}
+	return kc.SettingsDoc{V: kc.SettingsV, Type: kc.SettingsType, App: App, Section: kc.SectionInstallations,
+		Producer: kc.ProducerWappieCloud, WorkspaceID: read.Workspace.String(), StateSeq: read.Seq, SnapshotSeq: nil,
+		MeasuredAt: kc.T(read.MeasuredAt), Truncated: read.Truncated, Accepts: accepts, Data: read.Data}
 }
 
 // droppedRows logs at ERROR, once per run for the same rows, and records
@@ -429,15 +600,15 @@ func sectionRule(doc kc.SettingsDoc) (string, error) {
 	return "", nil
 }
 
-// record stores an outcome, and logs a failure to store it (false): the
-// section is then due as it was, and sent again.
-func (s *sectionSender) record(ctx context.Context, ws uuid.UUID, seq int64, measured time.Time,
+// record stores an outcome of ws's section, and logs a failure to store
+// it (false): the section is then due as it was, and sent again.
+func (s *sectionSender) record(ctx context.Context, ws uuid.UUID, section string, seq int64, measured time.Time,
 	outcome store.ContractSnapshotOutcome, class string) (store.ContractSnapshotRecord, bool) {
 	sw := s.sw
-	rec, err := sw.l.Members.Contract.SectionSent(ctx, ws, store.SectionNumbers, seq, measured, outcome, class, sw.cfg.sectionTimes())
+	rec, err := sw.l.Members.Contract.SectionSent(ctx, ws, section, seq, measured, outcome, class, sw.cfg.sectionTimes())
 	if err != nil {
 		if ctx.Err() == nil {
-			sw.l.log().Warn("contract: could not record a numbers section's outcome", "workspace", ws, "error", err)
+			sw.l.log().Warn("contract: could not record a section's outcome", "workspace", ws, "section", section, "error", err)
 		}
 		return rec, false
 	}

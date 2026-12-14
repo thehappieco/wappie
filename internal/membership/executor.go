@@ -19,8 +19,15 @@ import (
 // below the ones taken), one open row at a time per workspace and producer
 // (store.NextCommand). A kind the settings mode does not let this binary
 // run is answered at R0, kind_not_accepted, with the seq it was judged on:
-// in read every one, and a wappie-cloud kind always; the others are judged
-// and run by commands_run.go.
+// in read every one; the others are judged and run by commands_run.go. A
+// wappie-cloud row (installation.add, installation.rename,
+// licence.release) is Wappie Cloud's to run from the same ledger (R7):
+// NextCommand gives the leader one only while Cloud is stale or off
+// (store.CloudFreshFor on the database's clock), never one Cloud claimed
+// and never one delivered again, which waits for Cloud; the leader then
+// answers it kind_not_accepted at R0 (refuseCloud). While such a row
+// waits on a fresh Cloud, the executor wakes when Cloud would go stale
+// with no further beat (store.CloudStaleAt).
 // A store error that is not a verdict backs the row off
 // (store.CommandRunFailed), holding back only the later rows of its own
 // workspace and producer; after store.CommandRunTries it is answered
@@ -67,6 +74,9 @@ func (sw *settingsWork) execute(ctx context.Context) {
 		default:
 			wait := min(idle, max(time.Until(trimAt), 0))
 			if at, now, waiting, err := c.NextCommandAt(ctx); err == nil && waiting {
+				wait = min(wait, max(at.Sub(now), 0))
+			}
+			if at, now, waiting, err := c.CloudStaleAt(ctx); err == nil && waiting {
 				wait = min(wait, max(at.Sub(now), 0))
 			}
 			if !pause(ctx, wait, sw.executor) {
@@ -191,7 +201,13 @@ func (sw *settingsWork) runFailed(ctx context.Context, cmd store.ContractCommand
 		return true
 	}
 	stuck := store.CommandResult{Outcome: store.CommandRefused, Code: store.CommandRateLimited, RetryAfter: store.CommandStuckRetryAfter}
-	if err := c.RefuseCommand(ctx, cmd.ID, stuck); err != nil {
+	refuse := func() error { return c.RefuseCommand(ctx, cmd.ID, stuck) }
+	if cmd.Producer == store.ProducerWappieCloud {
+		// Wappie Cloud's row, claimed for the leader only while Cloud is
+		// still stale or off.
+		refuse = func() error { return c.RefuseCloudCommand(ctx, cmd.ID, stuck, store.ProducerWappie) }
+	}
+	if err := refuse(); err != nil {
 		if ctx.Err() == nil && !errors.Is(err, store.ErrCommandFinished) {
 			// It waits out its backoff, and is answered at its next run.
 			l.log().Warn("contract: could not answer a stuck command rate_limited", "id", cmd.ID, "error", err)
