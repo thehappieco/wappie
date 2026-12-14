@@ -69,6 +69,10 @@ const ContractCloudChannel = "wappie_contract_cloud"
 // database's clock (cloudFreshSQL's interval).
 const CloudFreshFor = 120 * time.Second
 
+// CloudAgainCheck is how long an open wappie-cloud row delivered again
+// may wait for Wappie Cloud before CloudStatus counts it (--check warns).
+const CloudAgainCheck = 5 * time.Minute
+
 // CloudBehindRetry is memberships_behind's retry_after, in seconds, as the
 // leader's (R2).
 const CloudBehindRetry = 5
@@ -202,7 +206,8 @@ type ContractCloudStatus struct {
 	// Documents counts the workspaces with a Cloud document.
 	Documents int
 	// AgainWaiting counts the open wappie-cloud rows delivered again and
-	// taken more than 5 minutes ago (--check warns: they wait for Cloud).
+	// taken more than CloudAgainCheck ago (--check warns: they wait for
+	// Cloud).
 	AgainWaiting int
 	// Parked counts the installations sections parked.
 	Parked int
@@ -215,9 +220,9 @@ func (c *Contract) CloudStatus(ctx context.Context) (ContractCloudStatus, error)
 		beat_at + interval '120 seconds',
 		(SELECT count(*) FROM contract_cloud_sections),
 		(SELECT count(*) FROM contract_commands c WHERE c.producer = 'wappie-cloud' AND c.again AND c.outcome IS NULL
-		   AND c.`+commandLive+` AND c.taken_at < clock_timestamp() - interval '5 minutes'),
+		   AND c.`+commandLive+` AND c.taken_at < clock_timestamp() - $1::interval),
 		(SELECT count(*) FROM contract_sections WHERE section = 'installations' AND parked_at IS NOT NULL)
-		FROM contract_cloud_state`).Scan(&s.Mode, &s.BeatAt, &s.Version, &s.UpdatedAt, &s.Now, &s.Fresh, &s.StaleAt,
+		FROM contract_cloud_state`, CloudAgainCheck).Scan(&s.Mode, &s.BeatAt, &s.Version, &s.UpdatedAt, &s.Now, &s.Fresh, &s.StaleAt,
 		&s.Documents, &s.AgainWaiting, &s.Parked)
 	return s, err
 }
@@ -599,6 +604,11 @@ type ContractCloudSection struct {
 	// Accepts are the stored document's, [] for a stand-in.
 	Accepts []string
 	Data    []byte
+	// ReadAt is the database's clock when the leader read it, in every
+	// state: what the sender records the outcome as measured at
+	// (SectionSent's due time set since), and what it puts off a section
+	// with nothing to send by (SectionDeferred).
+	ReadAt time.Time
 }
 
 // errCloudNone rolls back a stand-in's seq when there is no document.
@@ -607,7 +617,8 @@ var errCloudNone = errors.New("store: no Cloud document")
 // CloudSectionOf decides the leader's installations document of
 // workspace (R7's table): with no Cloud document, none; with Cloud fresh,
 // its document when it is at the section's seq, else wait (and a notice
-// of workspace on the settings channel, which Cloud's measurer reads);
+// CloudMeasurePrefix and workspace on the settings channel, which Cloud's
+// measurer reads);
 // with Cloud stale or off, a stand-in: the record's next seq taken first
 // (actSeqTx, so an act holding the record is waited for and its document
 // read, and an act after it takes a higher seq: DS3), Cloud's last data,
@@ -618,9 +629,10 @@ func (c *Contract) CloudSectionOf(ctx context.Context, workspace uuid.UUID) (Con
 	var out ContractCloudSection
 	err := retryDeadlock(ctx, func() error {
 		out = ContractCloudSection{Workspace: workspace}
+		var readAt time.Time
 		err := pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
 			var fresh bool
-			if err := tx.QueryRow(ctx, `SELECT `+cloudFreshSQL).Scan(&fresh); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT `+cloudFreshSQL+`, clock_timestamp()`).Scan(&fresh, &readAt); err != nil {
 				return err
 			}
 			if fresh {
@@ -639,7 +651,7 @@ func (c *Contract) CloudSectionOf(ctx context.Context, workspace uuid.UUID) (Con
 					return nil
 				}
 				out = ContractCloudSection{Workspace: workspace, State: CloudSectionWait}
-				_, err = tx.Exec(ctx, `SELECT pg_notify($1, $2)`, ContractSettingsChannel, workspace.String())
+				_, err = tx.Exec(ctx, `SELECT pg_notify($1, $2)`, ContractSettingsChannel, CloudMeasurePrefix+workspace.String())
 				return err
 			}
 			seq, err := actSeqTx(ctx, tx, workspace)
@@ -665,10 +677,55 @@ func (c *Contract) CloudSectionOf(ctx context.Context, workspace uuid.UUID) (Con
 			return nil
 		})
 		if errors.Is(err, errCloudNone) {
-			out = ContractCloudSection{Workspace: workspace, State: CloudSectionNone}
-			return nil
+			out, err = ContractCloudSection{Workspace: workspace, State: CloudSectionNone}, nil
 		}
+		out.ReadAt = readAt
 		return err
 	})
 	return out, err
+}
+
+// CloudMeasurePrefix starts the settings channel's notice that asks Wappie
+// Cloud to measure a workspace again ("i:" and its id): CloudSectionOf's,
+// when Cloud's document is below the section's seq. The leader's sender
+// takes no section of it, so the wait never makes a numbers section due.
+const CloudMeasurePrefix = "i:"
+
+// CloudFresh reports whether Wappie Cloud is fresh (on, and beat within
+// CloudFreshFor), on the database's clock: the leader's sender looks every
+// few seconds, and makes the installations sections due when Cloud goes
+// stale.
+func (c *Contract) CloudFresh(ctx context.Context) (bool, error) {
+	var fresh bool
+	err := c.pool.QueryRow(ctx, `SELECT `+cloudFreshSQL).Scan(&fresh)
+	return fresh, err
+}
+
+// CloudStaleAt is when Wappie Cloud goes stale with no further beat
+// (beat_at plus CloudFreshFor), with the database's clock, while an open
+// wappie-cloud row waits for that (Cloud fresh; the row neither claimed
+// nor delivered again): the leader's executor wakes then to answer it.
+// False when no row waits so.
+func (c *Contract) CloudStaleAt(ctx context.Context) (at, now time.Time, ok bool, err error) {
+	var next *time.Time
+	err = c.pool.QueryRow(ctx, `SELECT CASE WHEN `+cloudFreshSQL+` AND EXISTS (SELECT 1 FROM contract_commands c
+			WHERE c.producer = 'wappie-cloud' AND c.outcome IS NULL AND c.claimed_by IS NULL AND NOT c.again AND c.`+commandLive+`)
+		THEN (SELECT beat_at + interval '120 seconds' FROM contract_cloud_state) END, clock_timestamp()`).Scan(&next, &now)
+	if err != nil || next == nil {
+		return time.Time{}, now, false, err
+	}
+	return *next, now, true, nil
+}
+
+// SectionDeferred puts workspace's section, read due at state_seq seq,
+// off by wait from now, counting no try and recording no outcome: what
+// the leader's sender does with an installations section it has nothing
+// to send of yet (no Cloud document, or Cloud's below the section's seq).
+// A section made due again, or given another seq, after read (the
+// database's clock when the sender read it) keeps that.
+func (c *Contract) SectionDeferred(ctx context.Context, workspace uuid.UUID, section string, seq int64, read time.Time,
+	wait time.Duration) error {
+	_, err := c.pool.Exec(ctx, `UPDATE contract_sections SET due_at = clock_timestamp() + $5::interval
+		WHERE workspace_id = $1 AND section = $2 AND state_seq = $3 AND due_at <= $4`, workspace, section, seq, read, wait)
+	return err
 }

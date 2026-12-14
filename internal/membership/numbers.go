@@ -46,6 +46,11 @@ type NumberLooks interface {
 // platform's release that knows item_busy on item.move_out is live (the
 // spec's compatibility rule), and workspace_busy before that. Wappie's own
 // socket transfer is not on the contract wire and keeps item_busy.
+// Wappie Cloud's kinds (installation.add, installation.rename,
+// licence.release; R7) never enter runs: Cloud runs them from the shared
+// ledger, the leader answers them only kind_not_accepted while Cloud is
+// stale or off, and their section's accepts are Cloud's own
+// (sendInstallations).
 var runs = map[string][]string{
 	kc.SectionNumbers: {kc.OpItemRename, kc.OpItemSyncStop, kc.OpItemSyncResume, kc.OpItemSyncNow, kc.OpItemRegistrationDelete,
 		kc.OpItemFlagsRaise, kc.OpItemFlagsDrop, kc.OpItemAccessRemove, kc.OpItemRelink},

@@ -781,10 +781,82 @@ forgotten (`contract: failing sections due again`). A section is sent for
 every recorded workspace whose snapshot is numbered, a parked snapshot's
 included: its own `not_found` run and park stand for it, and a snapshot
 Wappie's check refused does not hold back a section the platform takes.
-A binary sends only the sections it renders (`numbers` today): a row of
-another section, which a later binary added (`mcp`, `integrations`), is
-never picked, so after a rollback the older binary never loops on it
-(DS25).
+A binary sends only the sections it renders (`numbers`, and since R7
+`installations` of Wappie Cloud's documents): a row of another section,
+which a later binary added (`mcp`, `integrations`), is never picked, so
+after a rollback the older binary never loops on it (DS25).
+
+### Wappie Cloud's installations section
+
+R7 (migration 0055; the spec's 14.2 `installations` section and 14.7's
+`installation.add`, `installation.rename` and `licence.release`). The
+leader stays the only contract client: it takes every command into the
+one ledger, posts every result and PUTs every section. Wappie Cloud
+(`wappie-billing`, on the same database) runs its three kinds from that
+ledger, measures the `installations` section into
+`contract_cloud_sections`, and beats every 30 seconds in
+`contract_cloud_state`. Cloud is **fresh** while its switch is `on` and its
+heartbeat is under 120 seconds old, judged in SQL on the database's clock
+only, never on a process's.
+
+```
+whatserverd contract cloud on|off --platform-told
+whatserverd contract cloud status [--check]
+```
+
+- **The switch** is a row of the database that the leader and Cloud read
+  at once; it starts `off`. Both ways need `--platform-told` (exit `4`
+  without it, nothing changed): the platform reads the section's
+  `accepts` as what Wappie runs. Either way makes every installations
+  section with a Cloud document due now.
+- **The shared ledger.** Every command of the section is taken into
+  `contract_commands` with the producer `wappie-cloud`. Every answer to
+  such a row, from either side, is written in one transaction that takes
+  the workspace's record first, claims the row (`claimed_by`) by
+  compare-and-set and finishes it: exactly one side answers each row, and
+  no claim exists without its answer. The leader's executor takes such a
+  row only while Cloud is stale or off, never one Cloud claimed and never
+  one delivered `again`, which waits for Cloud (a retry would lose a
+  tightening; like any open row it holds back the later rows of its
+  workspace and producer), and answers it `kind_not_accepted` at the seq
+  it was judged on, checked again under the record. While such a row
+  waits on a fresh Cloud, the executor wakes when the heartbeat turns 120
+  seconds old.
+- **Cloud's results** are written at its act's seq, with the document
+  rendered and stored in the act's transaction (a document at or above a
+  result's seq shows it, DS3), and notify `r` on the settings channel: the
+  results poster posts them at once.
+
+| Cloud | The leader's `installations` PUT |
+|---|---|
+| never stored a document | nothing: counts nobody measured would be drawn as facts |
+| fresh | Cloud's document as it is, at its seq; its `accepts` only in the mode `on` (`[]` in `read`) |
+| fresh, its document below the section's seq (back after a stand-in) | nothing yet: Cloud is asked to measure again (`i:` and the workspace on the settings channel, which the sender ignores), and the section is looked at again after the Cloud wait |
+| stale or `off` | a stand-in: Cloud's last data, `truncated` and `measured_at`, with `accepts: []`, at a seq the leader takes on the workspace's one clock, above Cloud's document; Cloud's next measurement takes a higher seq again and outranks it |
+
+Each goes as the kit's `SettingsDoc` of producer `wappie-cloud` with
+`snapshot_seq: null`, checked as the platform reads it: one that fails is
+recorded `local_invalid:<why>`, never sent, with an ERROR once per run
+(`section_invalid`). The sender looks at Cloud's freshness every 5
+seconds (the Cloud look); when Cloud goes from fresh to stale it makes
+every installations section with a document due at once (INFO
+"contract: Wappie Cloud went stale; its installations sections go with
+accepts []"). Outcomes, backoff and parks are the numbers section's.
+
+`contract cloud status` prints the switch and since when, the
+heartbeat's age and until when it is fresh, Cloud's version, how many
+workspaces have a Cloud document, the rows delivered again that have
+waited over 5 minutes, and the installations sections parked. `--check`,
+and `contract status --check`, find `Wappie Cloud is on but its heartbeat
+was last … (look at wappie-billing)` and `N wappie-cloud commands
+delivered again have waited over 5 minutes for Wappie Cloud: the leader
+never answers them`. A parked installations section is the settings
+part's finding, as any section's; one with no Cloud document is owed
+nothing.
+
+The way back: `whatserverd contract cloud off --platform-told`, which the
+stand-in and the refusals follow at once, and below 0055 its down-step
+([Rolling back below 0055](deployment.md#rolling-back-below-0055)).
 
 ### The command feed and the ledger
 
@@ -830,7 +902,8 @@ only reaches the security log.
 **The executor** runs one row at a time, in take order, one open row per
 workspace and producer. In `read` it answers every row `kind_not_accepted`
 (R0) with the seq it was judged on; in `on` it judges and runs the kinds
-below ([the kinds](#the-kinds)). A run that fails with a store error waits
+below ([the kinds](#the-kinds)). A `wappie-cloud` row is Wappie Cloud's
+([Wappie Cloud's installations section](#wappie-clouds-installations-section)). A run that fails with a store error waits
 from 5 seconds doubling to a minute, holding back only its own workspace
 and producer, and after 5 tries is answered `rate_limited` (`retry_after`
 60) with an ERROR.
@@ -880,7 +953,8 @@ In the mode `on` the executor judges each row in this order, the first
 check that fails answering it with the seq it was judged on (DS5, DS15):
 
 1. its kind is one this binary runs for its section in this mode, and
-   Wappie's producer's (`kind_not_accepted`);
+   Wappie's producer's (`kind_not_accepted`; a `wappie-cloud` row only
+   while Wappie Cloud is stale or off, never one delivered again);
 2. its actor is followed with a document, and linked to a local account,
    and so is the person a flags kind's target names, whether or not
    `based_on.docs` names them (`not_held`; a person's kind with no seq);
@@ -1530,6 +1604,7 @@ sealed files; never calls the platform. It prints:
 - the entitlements part's lines ([entitlements and usage](#entitlements-and-usage)),
   and the trial key's, the codes switch's and the link checks' ([trial
   codes](#trial-codes-itemlinked-itemidentity_updated-and-the-link-check));
+- Wappie Cloud's lines ([Wappie Cloud's installations section](#wappie-clouds-installations-section));
 - the pending person invitations of each team here.
 
 No name, no email, no label, no secret, no figure of a report.
@@ -1594,6 +1669,11 @@ clean until its bounds pass:
     documents parked, the last at …: they are not sent`;
   - `the settings part's state could not be read: …`: the rest of the
     report goes on;
+- Wappie Cloud's ([Wappie Cloud's installations section](#wappie-clouds-installations-section)):
+  `Wappie Cloud is on but its heartbeat was last …`, past 120 seconds on
+  the database's clock; `N wappie-cloud commands delivered again have
+  waited over 5 minutes for Wappie Cloud`; and `Wappie Cloud's state could
+  not be read: …`;
 - `contract never observed but a secret is installed`: `events_from` is
   unset while the current secret file exists. A restore of Wappie's
   database from a backup taken before the first observe brings back `off`
@@ -1638,6 +1718,8 @@ Wappie would not post them", "contract: results are parked: the platform
 refused them", "contract: a workspace's numbers section is not sent: Wappie
 would not send it", "contract: a workspace's numbers section leaves out
 rows the wire refuses: it goes truncated", "contract: a workspace's numbers
+section is parked", "contract: a workspace's installations section is not
+sent: Wappie would not send it", "contract: a workspace's installations
 section is parked", "contract: a second reset from the command feed
 within a minute waits", "contract: a command taken could not be read;
 refused invalid_command", "contract: a command delivered again keeps
@@ -1760,6 +1842,10 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | start bound | 15 seconds | a console resume's or sync now's start, before it is cut |
 | failed start wait | 1 minute | after a console sync now's start of a number failed, before this process starts that number for a sync now again |
 | check person | 1 hour | `--check`: a person's last accepted document |
+| cloud fresh | 2 minutes | Wappie Cloud's heartbeat keeps it fresh, on the database's clock |
+| cloud look | 5 seconds | how often the section sender looks at Wappie Cloud's freshness |
+| cloud wait | 5 seconds | an installations section whose Cloud document is below its seq, before the sender looks again |
+| check cloud again | 5 minutes | `--check`: a `wappie-cloud` row delivered again, open |
 | relink window | 160 seconds | WhatsApp's window for a relink's scan, and the most `item_busy`'s `retry_after` says while it pairs |
 | relink session | 175 seconds | a relink's pairing session, past the window, so the last QR's end is told from a failure |
 | QR ahead | 85 seconds | the furthest a QR's `expires_at` is sent ahead of Wappie's clock (the kit's 90 seconds less 5 for the platform's clock) |

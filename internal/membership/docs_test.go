@@ -31,6 +31,7 @@ var timingsElsewhere = []string{
 	"section not found", "run backoff", "ledger", "check commands", "check results", "check taken", "check section",
 	"person not found", "resume repair", "check person", "start bound", "failed start wait",
 	"check entitlements feed", "check acknowledgement", "check GET", "check freshness", "check usage", "usage kept",
+	"cloud fresh", "check cloud again",
 }
 
 // docs/contract.md's timings and limits that this package sets (the rest
@@ -77,6 +78,8 @@ func TestContractTimingsMatchTheDocs(t *testing.T) {
 		"results backoff":     span(resultsBackoffMin, resultsBackoffMax),
 		"settings idle":       spoken(settingsIdle),
 		"ledger trim":         spoken(trimEvery),
+		"cloud look":          spoken(cloudLook),
+		"cloud wait":          spoken(cloudWait),
 		// The entitlements part's (entitlements.go).
 		"entitlements long-poll": spoken(time.Duration(EntitlementsConfig{}.wait()) * time.Second),
 		"entitlements backoff":   span(entBackoffMin, entBackoffMax),

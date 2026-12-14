@@ -952,6 +952,10 @@ type ContractSectionStatus struct {
 	Error         string
 	NotFoundSince *time.Time
 	ParkedAt      *time.Time
+	// CloudDocument: an installations section's workspace has a document
+	// of Wappie Cloud's (R7); with none, nothing is sent and nothing is
+	// owed (CloudSectionNone).
+	CloudDocument bool
 }
 
 // ContractPersonStatus is one person's document as contract settings
@@ -1037,7 +1041,8 @@ func (c *Contract) SettingsStatus(ctx context.Context) (ContractSettingsStatus, 
 			return err
 		}
 		rows, err = tx.Query(ctx, `SELECT s.workspace_id, s.section, coalesce(w.status, ''), s.state_seq, s.ok_at, s.due_at, s.tries,
-				coalesce(s.error, ''), s.not_found_since, s.parked_at
+				coalesce(s.error, ''), s.not_found_since, s.parked_at,
+				EXISTS (SELECT 1 FROM contract_cloud_sections d WHERE d.workspace_id = s.workspace_id AND d.section = s.section)
 			FROM contract_sections s JOIN contract_workspaces w ON w.workspace_id = s.workspace_id
 			ORDER BY w.named_at, s.workspace_id, s.section`)
 		if err != nil {
@@ -1045,7 +1050,8 @@ func (c *Contract) SettingsStatus(ctx context.Context) (ContractSettingsStatus, 
 		}
 		if out.Sections, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (ContractSectionStatus, error) {
 			var s ContractSectionStatus
-			err := row.Scan(&s.Workspace, &s.Section, &s.Status, &s.StateSeq, &s.OKAt, &s.DueAt, &s.Tries, &s.Error, &s.NotFoundSince, &s.ParkedAt)
+			err := row.Scan(&s.Workspace, &s.Section, &s.Status, &s.StateSeq, &s.OKAt, &s.DueAt, &s.Tries, &s.Error, &s.NotFoundSince, &s.ParkedAt,
+				&s.CloudDocument)
 			return s, err
 		}); err != nil {
 			return err

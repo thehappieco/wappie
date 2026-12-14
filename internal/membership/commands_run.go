@@ -19,7 +19,10 @@ import (
 // check that fails answers it, with the seq it was judged on:
 //
 //	R0 its kind is in this mode's accepts for its section, Wappie's
-//	   producer's (kind_not_accepted);
+//	   producer's (kind_not_accepted); a wappie-cloud row is Wappie
+//	   Cloud's (R7): the leader answers it kind_not_accepted only while
+//	   Cloud is stale or off, never one delivered again, and claims it in
+//	   the answer's transaction (refuseCloud);
 //	R1 its actor is followed with a document, and linked to a local
 //	   account (not_held; a person's with no seq); so is the person its
 //	   target names, for the flags kinds (step 12b);
@@ -96,6 +99,9 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 	code := func(c string) store.CommandResult { return store.CommandResult{Code: c} }
 
 	// R0.
+	if cmd.Producer == store.ProducerWappieCloud {
+		return sw.refuseCloud(ctx, cmd)
+	}
 	if cmd.Producer != store.ProducerWappie || !slices.Contains(accepts(sw.mode(), cmd.Section), cmd.Kind) {
 		return refuse(code(kc.CodeKindNotAccepted), "R0")
 	}
@@ -197,6 +203,26 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 	l.log().Info("contract: a command was run", attrs...)
 	kick(sw.sections.wake)
 	return true
+}
+
+// refuseCloud is R0 for a wappie-cloud row (R7): kind_not_accepted at the
+// seq it was judged on, claimed for the leader, in one transaction that
+// takes the workspace's record and checks again that Wappie Cloud is stale
+// or off and that the row was not delivered again (store.RefuseCloudCommand).
+// Cloud's answer first, or Cloud fresh again, or the row delivered again
+// (ErrCommandFinished, ErrCloudCommandWaits) is no failure: the row is
+// Cloud's, and NextCommand no longer picks it.
+func (sw *settingsWork) refuseCloud(ctx context.Context, cmd store.ContractCommand) bool {
+	l, c := sw.l, sw.l.Members.Contract
+	err := c.RefuseCloudCommand(ctx, cmd.ID, store.CommandResult{Code: kc.CodeKindNotAccepted}, store.ProducerWappie)
+	switch {
+	case err == nil:
+		l.log().Info("contract: a command was refused", "id", cmd.ID, "kind", cmd.Kind, "code", kc.CodeKindNotAccepted, "at", "R0")
+		return true
+	case errors.Is(err, store.ErrCommandFinished), ctx.Err() != nil:
+		return true
+	}
+	return sw.runFailed(ctx, cmd, err)
 }
 
 // unreadable answers a row the executor cannot read invalid_command, with

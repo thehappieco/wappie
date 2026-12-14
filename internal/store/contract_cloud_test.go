@@ -711,7 +711,7 @@ func TestCloudStandIn(t *testing.T) {
 	}
 	w.cloud(t, store.CloudOn, ago(0))
 	state("Cloud back, its document below the stand-in", store.CloudSectionWait)
-	waitNotice(ctx, t, conn, w.tenant.String())
+	waitNotice(ctx, t, conn, store.CloudMeasurePrefix+w.tenant.String())
 	m2, ok, err := w.c.MeasureCloudSection(ctx, w.tenant, render)
 	if err != nil || !ok || m2.Seq <= stand.Seq {
 		t.Fatalf("Cloud's next measurement: %+v %v %v, the stand-in at %d", m2, ok, err, stand.Seq)
@@ -730,4 +730,74 @@ func TestCloudStandIn(t *testing.T) {
 	if _, ok, err := w.c.MeasureCloudSection(ctx, uuid.New(), render); err != nil || ok {
 		t.Fatalf("a workspace not recorded: %v %v", ok, err)
 	}
+}
+
+// TestCloudLeaderLooks: what the leader reads of Cloud beside the
+// document. CloudFresh is CloudStatus's verdict on the database's clock.
+// CloudStaleAt is the heartbeat's 120 s only while an open wappie-cloud
+// row waits on a fresh Cloud, neither claimed nor delivered again.
+// CloudSectionOf reads the database's clock in every state. SectionDeferred
+// puts a section off by compare-and-set on its seq, and never past a due
+// time set after the read.
+func TestCloudLeaderLooks(t *testing.T) {
+	ctx := context.Background()
+	w := newActWorld(t)
+	freshIs := func(what string, want bool) {
+		t.Helper()
+		if fresh, err := w.c.CloudFresh(ctx); err != nil || fresh != want {
+			t.Fatalf("%s: fresh %v %v, want %v", what, fresh, err, want)
+		}
+	}
+	staleAt := func(what string, want bool) time.Duration {
+		t.Helper()
+		at, now, ok, err := w.c.CloudStaleAt(ctx)
+		if err != nil || ok != want {
+			t.Fatalf("%s: stale at %v (now %v) %v %v, want %v", what, at, now, ok, err, want)
+		}
+		return at.Sub(now)
+	}
+	freshIs("never beat", false)
+	w.cloud(t, store.CloudOn, ago(100*time.Second))
+	freshIs("100 s ago", true)
+	staleAt("no row", false)
+	admin, adminSub := w.actor(t, "admin", "admin")
+	again := w.cloudCommand(t, admin, adminSub, true)
+	staleAt("a row delivered again", false)
+	w.execOne(t, `UPDATE contract_commands SET outcome = 'ran', code = NULL, state_seq = 1, result_at = clock_timestamp()
+		WHERE id = $1`, again.ID)
+	w.cloudCommand(t, admin, adminSub, false)
+	if left := staleAt("an open row", true); left <= 15*time.Second || left > 20*time.Second {
+		t.Fatalf("stale in %v, the beat 100 s ago", left)
+	}
+	w.cloud(t, store.CloudOn, ago(121*time.Second))
+	freshIs("121 s ago", false)
+	staleAt("Cloud stale", false)
+
+	none, err := w.c.CloudSectionOf(ctx, w.tenant)
+	if err != nil || none.State != store.CloudSectionNone || none.ReadAt.IsZero() {
+		t.Fatalf("no document: %+v %v", none, err)
+	}
+	if _, _, err := w.c.MeasureCloudSection(ctx, w.tenant, staticRender(`{"marks":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	seq, _, _, _ := w.installations(t)
+	read, err := w.c.CloudSectionOf(ctx, w.tenant)
+	if err != nil || read.State != store.CloudSectionStandIn || read.ReadAt.IsZero() || read.Seq <= seq {
+		t.Fatalf("the stand-in: %+v %v, Cloud's at %d", read, err, seq)
+	}
+	defer1 := func(what string, seq int64, at time.Time, want bool) {
+		t.Helper()
+		_, before, _, _ := w.installations(t)
+		if err := w.c.SectionDeferred(ctx, w.tenant, store.SectionInstallations, seq, at, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		_, after, _, _ := w.installations(t)
+		if moved := after > 50*time.Minute; moved != want || !want && after > before+time.Second {
+			t.Fatalf("%s: due in %v, was %v; want put off %v", what, after, before, want)
+		}
+	}
+	w.execOne(t, `UPDATE contract_sections SET due_at = clock_timestamp() WHERE workspace_id = $1 AND section = 'installations'`, w.tenant)
+	defer1("another seq", read.Seq-1, read.ReadAt, false)
+	defer1("due again after the read", read.Seq, read.ReadAt.Add(-time.Second), false)
+	defer1("as read", read.Seq, read.ReadAt.Add(time.Second), true)
 }

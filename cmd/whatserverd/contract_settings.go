@@ -273,6 +273,10 @@ func settingsFindings(st store.ContractSettingsStatus) []string {
 		return out
 	}
 	for _, sec := range st.Sections {
+		if sec.Section == store.SectionInstallations && !sec.CloudDocument {
+			// Wappie Cloud never measured it: nothing is sent, nothing owed.
+			continue
+		}
 		why := ""
 		if sec.Error != "" {
 			why = "; the last one sent: " + sec.Error

@@ -101,6 +101,7 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	sst, serr := c.SettingsStatus(ctx)
 	est, eerr := c.EntStatus(ctx)
 	tst, terr := c.TrialKeyState(ctx)
+	cst, clerr := c.CloudStatus(ctx)
 	checks, cerr := c.LinkChecks(ctx)
 	terr = errors.Join(terr, cerr)
 	w := &lines{w: out}
@@ -190,6 +191,11 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	} else {
 		trialKeyLines(w, tst, cfg, checks)
 	}
+	if clerr != nil {
+		w.f("cloud: unreadable: %v", clerr)
+	} else {
+		cloudLines(w, cst)
+	}
 	// Person invitations into a recorded team are paused (the plan's DB6):
 	// before the switch, B2b reads here how many of a team's will stop
 	// being redeemable once a document names it.
@@ -223,6 +229,11 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 		found = append(found, fmt.Sprintf("the trial key's state could not be read: %v", terr))
 	} else {
 		found = append(found, trialKeyFindings(tst)...)
+	}
+	if clerr != nil {
+		found = append(found, fmt.Sprintf("Wappie Cloud's state could not be read: %v", clerr))
+	} else {
+		found = append(found, cloudFindings(cst)...)
 	}
 	for _, f := range found {
 		w.f("finding: %s", f)

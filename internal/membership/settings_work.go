@@ -2,6 +2,7 @@ package membership
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,6 +73,14 @@ const (
 	// trimEvery is how often the leader trims the ledger of rows past
 	// their 30 days, beside the hourly maintenance's trim.
 	trimEvery = 5 * time.Minute
+	// cloudLook is how often the section sender looks at Wappie Cloud's
+	// freshness (R7): when Cloud goes stale its installations sections
+	// go at once with accepts [].
+	cloudLook = 5 * time.Second
+	// cloudWait is how long an installations section whose Cloud document
+	// is below its seq (Cloud back after a stand-in) waits for Cloud's
+	// next measurement before the sender looks again.
+	cloudWait = 5 * time.Second
 )
 
 // SettingsConfig is the settings part's configuration in the leader: its
@@ -87,6 +96,7 @@ type SettingsConfig struct {
 	SectionEvery                         time.Duration
 	SectionBackoffMin, SectionBackoffMax time.Duration
 	PairingLook                          time.Duration
+	CloudLook, CloudWait                 time.Duration
 	ResultsBackoffMin, ResultsBackoffMax time.Duration
 	Idle, TrimEvery                      time.Duration
 	// Numbers is the leader's process's registry: the pending rows'
@@ -271,8 +281,23 @@ func (sw *settingsWork) interrupt() {
 // notice takes a settings channel notice: a workspace whose numbers
 // section changed, "c:" and one whose connection only flipped between
 // online and offline, "u:" and a user whose notices changed (their person
-// document), or "due".
-func (sw *settingsWork) notice(payload string) { sw.sections.notice(payload) }
+// document), or "due"; and Wappie Cloud's (R7): "r", a result it wrote,
+// which the results poster posts at once rather than within its idle, and
+// "i:" and a workspace, Cloud asked to measure again, which is Cloud's
+// alone. An older binary drops both (neither is a workspace's id).
+func (sw *settingsWork) notice(payload string) {
+	switch {
+	case payload == cloudResult:
+		kick(sw.results)
+	case strings.HasPrefix(payload, store.CloudMeasurePrefix):
+	default:
+		sw.sections.notice(payload)
+	}
+}
+
+// cloudResult is the settings channel's notice of a result Wappie Cloud
+// wrote (store.CloudAct's).
+const cloudResult = "r"
 
 // dirty takes a dirty channel notice (0051's: what a snapshot shows, the
 // members included): the workspace's numbers section is due within the

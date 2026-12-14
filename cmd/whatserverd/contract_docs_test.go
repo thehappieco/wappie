@@ -308,9 +308,12 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			{"whatserverd contract trial-key init", "trial-key init|check --probe|suspend|resume"},
 			{"whatserverd contract trial-key check --probe", "trial-key init|check --probe|suspend|resume"},
 			{"whatserverd contract trial-key suspend|resume [--platform-told]", "trial-key init|check --probe|suspend|resume"},
+			{"whatserverd contract cloud on|off --platform-told", "cloud on|off|status"},
+			{"whatserverd contract cloud status [--check]", "cloud on|off|status"},
 		} {
 			says("contract.md", c.doc)
-			if !strings.Contains(c.doc, "settings") && !strings.Contains(c.doc, "entitlements") && !strings.Contains(c.doc, "trial-key") {
+			if !strings.Contains(c.doc, "settings") && !strings.Contains(c.doc, "entitlements") && !strings.Contains(c.doc, "trial-key") &&
+				!strings.Contains(c.doc, " cloud ") {
 				says("deployment.md", c.doc)
 			}
 			if !strings.Contains(usage, c.usage) {
@@ -852,6 +855,40 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		says("deployment.md", "It comes before 0053's down-step, whose guard refuses while 54 is applied")
 	})
 
+	t.Run("the 0055 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0055_contract_cloud.sql")
+		for _, msg := range []string{
+			"Wappie Cloud is on: run whatserverd contract cloud off first",
+			"Wappie Cloud beat within the last 120 seconds: stop wappie-billing first",
+			"a wappie-cloud command delivered again is still open: let Wappie Cloud answer it first",
+			"a migration after 0055 is applied; run its down-step first",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0055's down-step no longer says %q", msg)
+			}
+			says("deployment.md", msg)
+		}
+		notice := "dropping % installations sections, % Wappie Cloud documents, % claims"
+		if !strings.Contains(sql, notice) {
+			t.Errorf("0055's down-step no longer says %q", notice)
+		}
+		says("deployment.md", strings.ReplaceAll(notice, "%", "N"))
+		says("deployment.md", "`migration55_sha256`")
+		says("deployment.md", "`0055_contract_cloud.sql`")
+		says("deployment.md", "whatserverd contract cloud off --platform-told")
+		if !strings.Contains(sql, "It runs first: 0055 down, then 0054 down") {
+			t.Error("0055's header no longer says it comes down before 0054")
+		}
+		says("deployment.md", "It comes before 0054's down-step, whose guard refuses while 55 is applied")
+		says("contract.md", "[Rolling back below 0055](deployment.md#rolling-back-below-0055)")
+		// The switch's refusal, as contract.md quotes its exit.
+		codeSays("contract cloud: the platform reads the installations section's accepts as what Wappie runs")
+		says("contract.md", fmt.Sprintf("Both ways need `--platform-told` (exit `%d` without it, nothing changed)", exitTellPlatform))
+		if store.CloudOff != "off" || store.CloudOn != "on" {
+			t.Errorf("the Cloud modes are %q and %q", store.CloudOff, store.CloudOn)
+		}
+	})
+
 	t.Run("the event example", func(t *testing.T) {
 		golden, err := os.ReadFile("../../internal/membership/testdata/events/deleted.json")
 		if err != nil {
@@ -910,6 +947,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			"check freshness":         spoken(checkEntFresh),
 			"check usage":             spoken(checkUsage),
 			"usage kept":              spoken(store.UsageKeep),
+			"cloud fresh":             spoken(store.CloudFreshFor),
+			"check cloud again":       spoken(store.CloudAgainCheck),
 		}
 		// The rows the membership package checks (TestContractTimingsMatchTheDocs,
 		// which lists these as checked here), and wsapi's and mcpauth's.
@@ -922,7 +961,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			"entitlements long-poll", "entitlements backoff", "entitlements silent", "ack every", "ack at least", "ack failing",
 			"GET backoff", "GET pace", "timeline look", "cap look", "entitlements idle",
 			"usage look", "usage floor", "usage coalesce", "usage backoff", "usage invalid", "usage crossing", "usage after",
-			"trial retry", "trial poll", "trial error", "catch-up daily", "catch-up pace", "link GET wait", "move check", "link fresh"}
+			"trial retry", "trial poll", "trial error", "catch-up daily", "catch-up pace", "link GET wait", "move check", "link fresh",
+			"cloud look", "cloud wait"}
 		for name, want := range ours {
 			if got := rows[name]; len(got) == 0 || got[0] != want {
 				t.Errorf("docs/contract.md's timing %q is %q, the code's is %q", name, got, want)
