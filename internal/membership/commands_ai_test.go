@@ -67,4 +67,14 @@ func TestAIKindsRun(t *testing.T) {
 	// A numbers kind there stays not_found.
 	judge("a rename with no local workspace", row{kind: kc.OpItemRename, ws: &far, actor: w.sub, target: item(w.device), params: renameParams,
 		docs: map[uuid.UUID]int64{w.sub: w.version(t, w.sub)}}, store.CommandRefused, kc.CodeNotFound)
+
+	// The record holds it closed: team_closed before the no-tenants ran,
+	// as in a closed team Wappie has the tenants row of.
+	shut := uuid.New()
+	w.exec(ctx, t, `INSERT INTO contract_workspaces (workspace_id, kind, status, named_at) VALUES ($1, 'team', 'closed',
+		clock_timestamp() - interval '1 minute')`, shut)
+	judge("a pause in a closed team with no local workspace", ai(kc.OpAIIntegrationNarrow, shut, gone, pause), store.CommandRefused, kc.CodeTeamClosed)
+	judge("a key delete in a closed team with no local workspace", ai(kc.OpAIProviderKeyDelete, shut, gone, `{}`), store.CommandRefused, kc.CodeTeamClosed)
+	judge("a rename in a closed team with no local workspace", row{kind: kc.OpItemRename, ws: &shut, actor: w.sub, target: item(w.device),
+		params: renameParams, docs: map[uuid.UUID]int64{w.sub: w.version(t, w.sub)}}, store.CommandRefused, kc.CodeNotFound)
 }

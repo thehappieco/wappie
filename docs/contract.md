@@ -709,10 +709,15 @@ whatserverd contract settings status [--check]
   `item.sync_stop`, `item.sync_resume`, `item.sync_now`,
   `item.registration_delete`, `item.flags_raise`, `item.flags_drop`,
   `item.access_remove` and `item.relink` in `numbers`, nine kinds;
-  `person.notices_dismiss` and
-  `person.sign_out_everywhere` in the person's document) and runs them.
-  There is no switch per kind: a binary lists the kinds it runs from its
-  start, so the platform is told before a release that adds kinds (DS46). A switch makes every section and
+  `ai.provider_key_delete`, `ai.integration_narrow` and
+  `ai.integration_revoke` in `integrations`, listed and run only while
+  [the assistants switch](#the-assistants-switch) is on too;
+  `person.notices_dismiss` and `person.sign_out_everywhere` in the
+  person's document) and runs them. There is no switch per kind: a binary
+  lists the kinds it runs from its start, so the platform is told before
+  a release that adds kinds (DS46); the assistants switch holds the
+  integrations and mcp sections' kinds as one group, never one kind
+  alone. A switch makes every section and
   person document due at once, with the new `accepts`: in its own
   transaction, and again once the leader's watcher holds the new mode, so
   a document measured in between, and sent with the old `accepts`, goes
@@ -947,10 +952,15 @@ workspace's AI area (`PUT /contract/v1/workspaces/{id}/settings/integrations`),
 measured in its own transaction after it takes its `state_seq` on the
 workspace's one clock, as the numbers section is (`Contract.IntegrationsOf`):
 an act that holds the record makes the measure wait and run again at a
-higher seq. Every row goes unfiltered, whoever views it, as Wappie's own
-AI tab lists them to the workspace's members. A person is a sub or `null`;
-no row carries an e-mail, a key, its suffix or envelope, the sealed
-configuration's own key labels or hashes, or a client's id.
+higher seq. The section carries every live key and every integration,
+unfiltered; the platform narrows them to Wappie's own rule before a
+person sees them (a key to its owner only, an integration to the
+workspace's owners and admins and to its creator), so it is wider than
+Wappie's own AI tab, which lists a person only their own keys, and only
+the integrations they created unless they are an owner or an admin. A
+person is a sub or `null`; no row carries an e-mail, a key, its suffix
+or envelope, the sealed configuration's own key labels or hashes, or a
+client's id.
 
 | Member | From |
 |---|---|
@@ -1088,7 +1098,9 @@ check that fails answering it with the seq it was judged on (DS5, DS15):
    (`not_found`, `team_closed`; a tightening of the integrations section
    in a recorded workspace Wappie has no tenants row of goes on to its
    act, which answers it `ran` with nothing written, the platform's
-   conformance fix 1: there is nothing to take away there; judged again
+   conformance fix 1: there is nothing to take away there, unless the
+   record holds the team closed, which is `team_closed` first, as with a
+   tenants row; judged again
    in the act's transaction,
    which holds the record, so a closing stored in between, by the
    freshness below for one, is `team_closed` too); then, for

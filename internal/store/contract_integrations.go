@@ -18,9 +18,11 @@ import (
 // The integrations section's read model (R4; the spec's 14.2 integrations
 // section; the plan's 3.1): a platform workspace's AI area, measured in its
 // own transaction after it takes its state_seq on the workspace's one
-// clock, as the numbers section is (NumbersOf, DS3). Every row goes
-// unfiltered, whoever views it: the console shows what Wappie's own AI tab
-// shows to the workspace's members, and never an e-mail, a key's suffix or
+// clock, as the numbers section is (NumbersOf, DS3). It reads every live
+// key and every integration, unfiltered: the platform narrows them to
+// Wappie's own rule (a key to its owner only, an integration to the
+// workspace's owners and admins and to its creator), so the section is
+// wider than Wappie's own AI tab. Never an e-mail, a key's suffix or
 // envelope, or a client's id.
 
 // IntegrationsEndedFor is how long an ended integration stays in its

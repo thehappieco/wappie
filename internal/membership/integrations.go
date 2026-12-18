@@ -16,10 +16,12 @@ import (
 // kit's IntegrationsSettings; the plan's 3.1 and 3.3): each recorded
 // workspace's AI area, measured by store.IntegrationsOf on the workspace's
 // one clock and sent by the leader as the numbers section is (sections.go).
-// Every row goes unfiltered, whoever views it, as Wappie's own AI tab lists
-// them to the workspace's members; a person is a sub or null, a key's
-// label what label.Name lets leave, never the key, its suffix, an e-mail
-// or a client's id. A workspace Wappie has no tenants row of sends true
+// It carries every live key and every integration, unfiltered: the
+// platform narrows them to Wappie's own rule (a key to its owner only, an
+// integration to the workspace's owners and admins and to its creator),
+// so the section is wider than Wappie's own AI tab. A person is a sub or
+// null, a key's label what label.Name lets leave, never the key, its
+// suffix, an e-mail or a client's id. A workspace Wappie has no tenants row of sends true
 // zeros: ai_enabled false, empty lists, the server's own off lists.
 
 // operatorOf is the operator's configuration of workspace ws.

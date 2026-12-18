@@ -202,10 +202,12 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 // blocked, and in a workspace Wappie holds nothing of there is nothing to
 // take away); its sections still go due, so a document at or above the
 // result's seq shows it. A team the record holds closed is team_closed
-// before body: the executor's R3 read it open outside this transaction,
-// and a document stored since (R4's freshness keeps the actor's) may have
-// closed it. A body that leaves the act open rolls back: a judgement
-// writes nothing.
+// before body, and before that tightening's ran, as R3 judges it (so a
+// kind answers the same whether Wappie ever had a tenants row of the
+// workspace or not): the executor's R3 read it open outside this
+// transaction, and a document stored since (R4's freshness keeps the
+// actor's) may have closed it. A body that leaves the act open rolls back:
+// a judgement writes nothing.
 func (c *Contract) workspaceAct(ctx context.Context, run ContractRun, sections []string, tightening bool,
 	body func(tx pgx.Tx) (actWrite, error)) (ContractAct, error) {
 	var out ContractAct
@@ -238,11 +240,11 @@ func (c *Contract) workspaceAct(ctx context.Context, run ContractRun, sections [
 			}
 			w := refusedWith(kc.CodeNotFound)
 			switch {
-			case tag.RowsAffected() == 0 && tightening:
-				w = ran()
-			case tag.RowsAffected() == 0:
+			case tag.RowsAffected() == 0 && !tightening:
 			case status == "closed":
 				w = refusedWith(kc.CodeTeamClosed)
+			case tag.RowsAffected() == 0:
+				w = ran()
 			default:
 				if w, err = body(tx); err != nil {
 					return err

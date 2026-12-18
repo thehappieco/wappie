@@ -161,12 +161,13 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 		// R3. A tightening of the assistants' sections in a recorded
 		// workspace Wappie has no tenants row of goes to its act, which
 		// answers it ran with nothing written (the platform's conformance
-		// fix 1: there is nothing to take away there).
+		// fix 1: there is nothing to take away there). A team the record
+		// holds closed is team_closed first, tenants row or none, as for
+		// every kind Wappie has the workspace of.
 		switch {
 		case !facts.Recorded:
 			return refuse(code(kc.CodeNotFound), "R3")
-		case !facts.Local && assistantTightening(cmd):
-		case !facts.Local:
+		case !facts.Local && !assistantTightening(cmd):
 			return refuse(code(kc.CodeNotFound), "R3")
 		case facts.Status == "closed":
 			return refuse(code(kc.CodeTeamClosed), "R3")

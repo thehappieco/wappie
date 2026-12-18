@@ -332,6 +332,148 @@ func TestIntegrationsCutAndDrop(t *testing.T) {
 	}
 }
 
+// TestIntegrationsFit: a section over the call's limit empties its larger
+// list first, with truncated, and goes once it fits; the other list
+// stays. Integrations are the only list that can pass the limit: 200 keys
+// at their longest stay far under it, so the keys' turn (the loop's
+// second list) is reached only with both over, which the kit's bounds
+// rule out.
+func TestIntegrationsFit(t *testing.T) {
+	now := time.Now()
+	ahead := now.Add(24 * time.Hour)
+	devices := make([]uuid.UUID, store.AIDevicesMax)
+	for i := range devices {
+		devices[i] = uuid.New()
+	}
+	shared := aiConfigOn(t, ahead, devices...)
+	var alerts []store.AIAlert
+	for _, code := range kc.AIAlerts() {
+		for _, fn := range append([]string{""}, kc.AIFunctions()...) {
+			for _, p := range append([]string{""}, kc.AIProviders()...) {
+				alerts = append(alerts, store.AIAlert{Code: code, Feature: fn, Provider: p, At: now})
+			}
+		}
+	}
+	read := integrationsRead(t, now)
+	for range 300 {
+		in := integrationOf(t, now, "active", ahead)
+		in.Config, in.Alerts = shared, alerts
+		read.Integrations = append(read.Integrations, in)
+	}
+	accepts := acceptsUnder(store.SettingsOn, store.AssistantsOn, kc.SectionIntegrations)
+	// Over the limit as read, every row valid: the fit's own case, not a
+	// bound's or a drop's.
+	whole := kc.IntegrationsSettings{ServerOff: kc.ServerOff{Functions: []string{}, Providers: []string{}},
+		ProviderKeys: []kc.ProviderKey{providerKey(read.Keys[0])}, Integrations: []kc.AIIntegration{}}
+	for _, in := range read.Integrations {
+		row, ok := integrationRow(in, now)
+		if !ok {
+			t.Fatal("a fixture's row does not read")
+		}
+		whole.Integrations = append(whole.Integrations, row)
+	}
+	fat, err := integrationsDoc(read, whole, false, accepts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why, rule := sectionRule(fat); why != "too_large" {
+		t.Fatalf("the fixture as read: %q %v, want too_large", why, rule)
+	}
+	doc, dropped, why, rule := integrationsSection(read, store.SettingsOn, store.AssistantsOn, AssistantsConfig{})
+	if why != "" || rule != nil || len(dropped) != 0 || !doc.Truncated || doc.Validate() != nil {
+		t.Fatalf("the fit: %q %v %v truncated %v %v", why, rule, dropped, doc.Truncated, doc.Validate())
+	}
+	data := dataOf(t, doc)
+	if data.Integrations == nil || len(data.Integrations) != 0 || len(data.ProviderKeys) != 1 ||
+		data.ProviderKeys[0].ID != read.Keys[0].ID.String() {
+		t.Fatalf("kept: %d keys, %d integrations", len(data.ProviderKeys), len(data.Integrations))
+	}
+	if body, err := encodeData(doc); err != nil || len(body) > kc.SettingsBodyLimit {
+		t.Fatalf("the fitted section: %d bytes %v", len(body), err)
+	}
+}
+
+// TestIntegrationsDocMatchesTheKit: every Wappie integrations case of the
+// kit's wire-settings.json through the renderer's type and sectionRule: a
+// valid one decodes strictly into kc.IntegrationsSettings, is rebuilt by
+// integrationsDoc byte for byte under JCS and passes sectionRule; an
+// invalid one is refused, by the strict decode or by sectionRule.
+func TestIntegrationsDocMatchesTheKit(t *testing.T) {
+	var v struct {
+		Sections []struct {
+			Name  string          `json:"name"`
+			Value json.RawMessage `json:"value"`
+			Valid bool            `json:"valid"`
+		} `json:"sections"`
+	}
+	readVectors(t, "wire-settings.json", &v)
+	valid, invalid := 0, 0
+	for _, c := range v.Sections {
+		var head struct {
+			App         string          `json:"app"`
+			Section     string          `json:"section"`
+			WorkspaceID string          `json:"workspace_id"`
+			StateSeq    int64           `json:"state_seq"`
+			SnapshotSeq int64           `json:"snapshot_seq"`
+			MeasuredAt  string          `json:"measured_at"`
+			Truncated   bool            `json:"truncated"`
+			Accepts     []string        `json:"accepts"`
+			Data        json.RawMessage `json:"data"`
+		}
+		if json.Unmarshal(c.Value, &head) != nil || head.App != App || head.Section != kc.SectionIntegrations {
+			continue
+		}
+		if c.Valid {
+			valid++
+		} else {
+			invalid++
+		}
+		var data kc.IntegrationsSettings
+		if err := kc.DecodeStrict(head.Data, &data); err != nil {
+			if c.Valid {
+				t.Errorf("%s: %v", c.Name, err)
+			}
+			continue
+		}
+		back, err := encodeData(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Valid && canonical(t, back) != canonical(t, head.Data) {
+			t.Errorf("%s: the renderer's type does not keep it:\n%s\n%s", c.Name, back, head.Data)
+			continue
+		}
+		ws, err := uuid.Parse(head.WorkspaceID)
+		measured, terr := time.Parse(time.RFC3339Nano, head.MeasuredAt)
+		if err != nil || terr != nil {
+			if c.Valid {
+				t.Errorf("%s: the envelope: %v %v", c.Name, err, terr)
+			}
+			continue
+		}
+		doc, err := integrationsDoc(store.ContractIntegrations{Workspace: ws, Seq: head.StateSeq, SnapshotSeq: head.SnapshotSeq,
+			MeasuredAt: measured}, data, head.Truncated, head.Accepts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		same := canonical(t, body) == canonical(t, c.Value)
+		why, rule := sectionRule(doc)
+		switch {
+		case c.Valid && (!same || why != ""):
+			t.Errorf("%s: rebuilt %q %v, same as the vector: %v", c.Name, why, rule, same)
+		case !c.Valid && why == "":
+			t.Errorf("%s: an invalid vector passes sectionRule (rebuilt the same: %v)", c.Name, same)
+		}
+	}
+	if valid == 0 || invalid == 0 {
+		t.Fatalf("%d valid and %d invalid integrations cases in wire-settings.json", valid, invalid)
+	}
+}
+
 // TestIntegrationsCarryNothingForbidden: a key's label that holds a key's
 // shape, an e-mail-like or an id leaves as null; a clean label goes as it
 // is; no key suffix, e-mail or configuration's secret ever leaves, since

@@ -116,14 +116,24 @@ func TestWorkspaceActTighteningWithoutTenant(t *testing.T) {
 		t.Fatalf("due after the widening: %v", got)
 	}
 
-	// A closed team: the tightening is still ran with no tenants row.
+	// A closed team: team_closed before the tightening's ran, as with a
+	// tenants row; a widening there stays not_found.
 	ws = actWorkspace(ctx, t, c)
 	if _, err := pool.Exec(ctx, `UPDATE contract_workspaces SET status = 'closed' WHERE workspace_id = $1`, ws); err != nil {
 		t.Fatal(err)
 	}
 	run = actCommand(ctx, t, c, ws, 3, kc.OpItemRename, SectionMCP)
-	if act, err := c.workspaceAct(ctx, run, []string{SectionMCP}, true, body); err != nil || act.Result.Outcome != CommandRan {
+	if act, err := c.workspaceAct(ctx, run, []string{SectionMCP}, true, body); err != nil ||
+		act.Result.Outcome != CommandRefused || act.Result.Code != kc.CodeTeamClosed {
 		t.Fatalf("the tightening in a closed team: %+v %v", act, err)
+	}
+	if called {
+		t.Fatal("the tightening in a closed team ran its body")
+	}
+	wide := actCommand(ctx, t, c, ws, 4, kc.OpItemRename, SectionNumbers)
+	if act, err := c.workspaceAct(ctx, wide, []string{SectionNumbers}, false, body); err != nil ||
+		act.Result.Outcome != CommandRefused || act.Result.Code != kc.CodeNotFound {
+		t.Fatalf("the widening in a closed team: %+v %v", act, err)
 	}
 
 	// The same row again: finished, nothing written.
