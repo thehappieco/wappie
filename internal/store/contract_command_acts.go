@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -141,11 +142,13 @@ func actorRolesTx(ctx context.Context, tx pgx.Tx, run ContractRun, device *uuid.
 }
 
 // actWrite is what an act's own part decided: the result (its seq filled
-// in after), whether it shows in the snapshot, or open, a judgement that
-// writes nothing.
+// in after), whether it shows in the snapshot, the sections it changed
+// beside its act's own (a flags drop that ended connections changes
+// integrations and mcp too), or open, a judgement that writes nothing.
 type actWrite struct {
 	result   CommandResult
 	snapshot bool
+	sections []string
 	open     bool
 }
 
@@ -182,16 +185,29 @@ func lockWSeqTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, producer st
 	return err
 }
 
-// numbersAct runs one act of a numbers kind in one transaction in 3.4's
-// order: the record (the act's seq), the ledger row, the wseq memory, the
-// workspace's tenants row (not_found when Wappie has no workspace of that
-// id), then body, then the result at the act's seq, and the numbers
-// section, and for a write the snapshot shows the snapshot, due now. A team
-// the record holds closed is team_closed before body: the executor's R3
-// read it open outside this transaction, and a document stored since (R4's
-// freshness keeps the actor's) may have closed it. A body that leaves the
-// act open rolls back: a judgement writes nothing.
+// numbersAct runs one act of a numbers kind: workspaceAct with the numbers
+// section, and not_found in a workspace Wappie has no tenants row of.
 func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx pgx.Tx) (actWrite, error)) (ContractAct, error) {
+	return c.workspaceAct(ctx, run, []string{SectionNumbers}, false, body)
+}
+
+// workspaceAct runs one act of a workspace's kind in one transaction in
+// 3.4's order: the record (the act's seq), the ledger row, the wseq memory,
+// the workspace's tenants row, then body, then the result at the act's
+// seq, and last the sections (the act's own, sections, and those body
+// names) due now in one sorted statement (actSectionsDueTx), and for a
+// write the snapshot shows the snapshot. With no tenants row of that id
+// the answer is not_found, but for a tightening, which is ran with nothing
+// written (the platform's conformance fix 1: a tightening is never
+// blocked, and in a workspace Wappie holds nothing of there is nothing to
+// take away); its sections still go due, so a document at or above the
+// result's seq shows it. A team the record holds closed is team_closed
+// before body: the executor's R3 read it open outside this transaction,
+// and a document stored since (R4's freshness keeps the actor's) may have
+// closed it. A body that leaves the act open rolls back: a judgement
+// writes nothing.
+func (c *Contract) workspaceAct(ctx context.Context, run ContractRun, sections []string, tightening bool,
+	body func(tx pgx.Tx) (actWrite, error)) (ContractAct, error) {
 	var out ContractAct
 	err := retryDeadlock(ctx, func() error {
 		out = ContractAct{}
@@ -222,6 +238,8 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 			}
 			w := refusedWith(kc.CodeNotFound)
 			switch {
+			case tag.RowsAffected() == 0 && tightening:
+				w = ran()
 			case tag.RowsAffected() == 0:
 			case status == "closed":
 				w = refusedWith(kc.CodeTeamClosed)
@@ -240,7 +258,7 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 			if err := finishCommandTx(ctx, tx, run.ID, w.result); err != nil {
 				return err
 			}
-			if err := actSectionDueTx(ctx, tx, run.Workspace); err != nil {
+			if err := actSectionsDueTx(ctx, tx, run.Workspace, append(slices.Clone(sections), w.sections...)...); err != nil {
 				return err
 			}
 			if w.snapshot {
@@ -256,15 +274,24 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 	return out, err
 }
 
-// actSectionDueTx makes the workspace's numbers section due now after an
-// act, a parked one's included, for one try (its not_found run stays), as
-// a leader's start does (SectionsDue): the console shows an act's result
+// actSectionsDueTx makes the workspace's sections due now after an act,
+// parked ones included, for one try (their not_found runs stay), as a
+// leader's start does (SectionsDue): the console shows an act's result
 // once a section at or above its seq is accepted, and a parked one is
-// never sent (the spec's 14.2: at once for a change a command made). The
-// trigger wakes the leader's sender, whichever process acted.
-func actSectionDueTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) error {
-	_, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section) VALUES ($1, $2)
-		ON CONFLICT (workspace_id, section) DO UPDATE SET due_at = clock_timestamp(), parked_at = NULL`, workspace, SectionNumbers)
+// never sent (the spec's 14.2: at once for a change a command made). One
+// statement, its rows in key order (each named once), so an act locks
+// contract_sections as SectionsDirty does and in no other shape. 0052's
+// trigger wakes the leader's sender, whichever process acted. A row
+// missing is written.
+func actSectionsDueTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, sections ...string) error {
+	names := slices.Clone(sections)
+	slices.Sort(names)
+	names = slices.Compact(names)
+	if len(names) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section) SELECT $1, s FROM unnest($2::text[]) AS s ORDER BY s
+		ON CONFLICT (workspace_id, section) DO UPDATE SET due_at = clock_timestamp(), parked_at = NULL`, workspace, names)
 	return err
 }
 
@@ -605,7 +632,7 @@ func (c *Contract) FinishAct(ctx context.Context, run ContractRun, r CommandResu
 			if err := finishCommandTx(ctx, tx, run.ID, r); err != nil {
 				return err
 			}
-			return actSectionDueTx(ctx, tx, run.Workspace)
+			return actSectionsDueTx(ctx, tx, run.Workspace, SectionNumbers)
 		})
 	})
 	return out, err

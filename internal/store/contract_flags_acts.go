@@ -318,7 +318,13 @@ func (c *Contract) tightenFlags(ctx context.Context, run ContractRun, item, user
 			return actWrite{}, err
 		}
 		wrote = true
-		return shownRan(), nil
+		w := shownRan()
+		if len(ended) > 0 {
+			// The connections and integrations it ended show in the
+			// integrations and mcp sections (the spec's 14.7).
+			w.sections = AssistantsSections
+		}
+		return w, nil
 	})
 	if !wroteRan(act, wrote, err) {
 		return act, false, nil, err

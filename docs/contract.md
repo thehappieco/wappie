@@ -876,6 +876,69 @@ The way back: `whatserverd contract cloud off --platform-told`, which the
 stand-in and the refusals follow at once, and below 0055 its down-step
 ([Rolling back below 0055](deployment.md#rolling-back-below-0055)).
 
+### The assistants switch
+
+R4/R5 (migration 0056; the spec's 14.2 `integrations` and `mcp` sections
+and 14.7's `ai.*` and `mcp.*` kinds). Both sections are Wappie's own
+producer's, sent by the leader as the numbers section is, and their
+kinds are taken into the same ledger. Their switch is
+`contract_settings_state.assistants`, which starts `off`:
+
+```
+whatserverd contract assistants on|off --platform-told
+whatserverd contract assistants status [--check]
+```
+
+- **Off**, the integrations and mcp sections go with `accepts: []`
+  whatever the settings mode, and the leader answers their kinds
+  `kind_not_accepted`, but a row delivered `again`, which runs as the
+  settings mode alone allows: such a row comes only after Wappie's own
+  restore and is never issued again, so the switch never holds a
+  restore's tightening back (and 0056's down-step can go on once it ran).
+  **On**, the kinds this binary runs, while the settings mode is `on`.
+- Both ways need `--platform-told` (`contract assistants: the platform
+  reads the integrations and mcp sections' accepts as what Wappie runs`,
+  exit `4` without it, nothing changed). Either way makes every
+  integrations and mcp section due now, parks released for one try, in
+  the switch's transaction, and wakes every process's contract loop
+  (`assistants` on `wappie_contract_mode`; Wappie Cloud ignores it). The
+  leader reads the switch at each mode check and at that notice, before
+  the settings mode, and when it changed makes both sections due again
+  (INFO "contract: assistants switched"): a send measured before it saw
+  the switch may have gone with the old `accepts`.
+- **What makes them due.** 0056's notify-only triggers tell the leader
+  `ai:` and the workspace for a change the integrations section shows,
+  `mcp:` for one the mcp section shows (a workspace's own switch changes
+  both), and `ai+:` and `mcp+:` for their counters alone (charged tokens;
+  notices, sends and drafts), which wait the connection debounce (30
+  seconds) where the others wait the section debounce. A status check
+  (`last_seen_at`, `last_used_at`, `reader_notified_at`,
+  `access_version`) tells nothing. A number's change, a connection's
+  flip and 0051's dirty notices make the numbers and installations
+  sections due, never these two (neither shows a number, a permission or
+  a membership); 0051's `all` makes every section due. A flags drop or
+  access removal that ends connections makes both due in its act, beside
+  the numbers section. A workspace recorded gets its integrations, mcp
+  and numbers rows at once (`contract_sections_named`), and the leader's
+  start gives every recorded workspace any it lacks.
+
+`contract assistants status`, and `contract settings status` and
+`contract status`, print the switch, each section's rows (accepted,
+parked, `local_invalid`, and whether this binary sends it) and the
+`ai.*` and `mcp.*` rows delivered again that are still open. `--check`,
+and both other `--check`s, find `N ai.* and mcp.* commands delivered
+again are open, the oldest taken over 5 minutes ago, at …: the leader
+runs them whatever the assistants switch, and 0056's down-step refuses
+while one is open`, and while settings are followed and the switch is
+on, `workspace W's S section is not sent: Wappie would not send it (…);
+a switch's result shows only once it is accepted`. A parked one is the
+settings part's finding, as any section's. A section this binary does
+not send is owed nothing.
+
+The way back: `whatserverd contract assistants off --platform-told`, and
+below 0056 its down-step
+([Rolling back below 0056](deployment.md#rolling-back-below-0056)).
+
 ### The command feed and the ledger
 
 The leader long-polls `GET /contract/v1/commands` with one request at a
@@ -1190,8 +1253,11 @@ delivered: only an answered post clears it), the last `invalid_command`,
 the label cutover, the ledger's results over 30 days by outcome and code,
 its open, retrying, undelivered and parked rows, each section: its
 workspace's status, seq, last accepted, due time, failing run, `not_found`
-run and park, and how many person documents are accepted and parked. `--check` adds the settings findings below, which
-`contract status --check` reports too.
+run and park (`numbers sections: N` counts the numbers rows), how many
+person documents are accepted and parked, and the assistants switch's
+lines ([The assistants switch](#the-assistants-switch)). `--check` adds the
+settings findings below, which `contract status --check` reports too; a
+section this binary does not send is owed nothing.
 
 ## Person invitations into platform teams
 
@@ -1864,6 +1930,7 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | cloud look | 5 seconds | how often the section sender looks at Wappie Cloud's freshness |
 | cloud wait | 5 seconds | an installations section whose Cloud document is below its seq, before the sender looks again |
 | check cloud again | 5 minutes | `--check`: a `wappie-cloud` row delivered again, open |
+| check assistants again | 5 minutes | `--check`: an `ai.*` or `mcp.*` row delivered again, open |
 | relink window | 160 seconds | WhatsApp's window for a relink's scan, and the most `item_busy`'s `retry_after` says while it pairs |
 | relink session | 175 seconds | a relink's pairing session, past the window, so the last QR's end is told from a failure |
 | QR ahead | 85 seconds | the furthest a QR's `expires_at` is sent ahead of Wappie's clock (the kit's 90 seconds less 5 for the platform's clock) |

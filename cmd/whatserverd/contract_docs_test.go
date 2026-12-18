@@ -310,10 +310,12 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			{"whatserverd contract trial-key suspend|resume [--platform-told]", "trial-key init|check --probe|suspend|resume"},
 			{"whatserverd contract cloud on|off --platform-told", "cloud on|off|status"},
 			{"whatserverd contract cloud status [--check]", "cloud on|off|status"},
+			{"whatserverd contract assistants on|off --platform-told", "assistants on|off|status"},
+			{"whatserverd contract assistants status [--check]", "assistants on|off|status"},
 		} {
 			says("contract.md", c.doc)
 			if !strings.Contains(c.doc, "settings") && !strings.Contains(c.doc, "entitlements") && !strings.Contains(c.doc, "trial-key") &&
-				!strings.Contains(c.doc, " cloud ") {
+				!strings.Contains(c.doc, " cloud ") && !strings.Contains(c.doc, " assistants ") {
 				says("deployment.md", c.doc)
 			}
 			if !strings.Contains(usage, c.usage) {
@@ -556,6 +558,10 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			"trial key does not open (",
 			"a key row exists but wappie-api has recorded no open of it",
 			"the trial key's state could not be read: ",
+			"ai.* and mcp.* commands delivered again are open, the oldest taken over ",
+			": the leader runs them whatever the assistants switch, and 0056's down-step refuses while one is open",
+			"section is not sent: Wappie would not send it (",
+			"; a switch's result shows only once it is accepted",
 		} {
 			codeSays(f)
 			if strings.Contains(f, "%d") {
@@ -889,6 +895,47 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 	})
 
+	t.Run("the 0056 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0056_contract_assistants.sql")
+		for _, msg := range []string{
+			"the assistants switch is on: run whatserverd contract assistants off first",
+			"an ai.* or mcp.* command delivered again is still open: let the leader answer it first",
+			"a migration after 0056 is applied; run its down-step first",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0056's down-step no longer says %q", msg)
+			}
+			says("deployment.md", msg)
+		}
+		notice := "dropping % integrations sections, % mcp sections"
+		if !strings.Contains(sql, notice) {
+			t.Errorf("0056's down-step no longer says %q", notice)
+		}
+		says("deployment.md", strings.ReplaceAll(notice, "%", "N"))
+		says("deployment.md", "`migration56_sha256`")
+		says("deployment.md", "`0056_contract_assistants.sql`")
+		says("deployment.md", "whatserverd contract assistants off --platform-told")
+		if !strings.Contains(sql, "It runs first: 0056 down, then 0055 down") {
+			t.Error("0056's header no longer says it comes down before 0055")
+		}
+		says("deployment.md", "It comes before 0055's down-step, whose guard refuses while 56 is applied")
+		says("deployment.md", "[Rolling back below 0056](#rolling-back-below-0056)")
+		says("contract.md", "[Rolling back below 0056](deployment.md#rolling-back-below-0056)")
+		// The switch's refusal, as contract.md quotes it with its exit.
+		codeSays("contract assistants: the platform reads the integrations and mcp sections' accepts as what Wappie runs")
+		says("contract.md", "`contract assistants: the platform reads the integrations and mcp sections' accepts as what Wappie runs`, "+
+			fmt.Sprintf("exit `%d` without it, nothing changed", exitTellPlatform))
+		if store.AssistantsOff != "off" || store.AssistantsOn != "on" {
+			t.Errorf("the assistants switch's values are %q and %q", store.AssistantsOff, store.AssistantsOn)
+		}
+		// The tags 0056's triggers send are the ones the leader takes.
+		for _, tag := range []string{"'ai:'", "'mcp:'", "'ai+:'", "'mcp+:'"} {
+			if !strings.Contains(sql, tag) {
+				t.Errorf("0056 no longer sends the tag %s", tag)
+			}
+		}
+	})
+
 	t.Run("the event example", func(t *testing.T) {
 		golden, err := os.ReadFile("../../internal/membership/testdata/events/deleted.json")
 		if err != nil {
@@ -949,6 +996,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			"usage kept":              spoken(store.UsageKeep),
 			"cloud fresh":             spoken(store.CloudFreshFor),
 			"check cloud again":       spoken(store.CloudAgainCheck),
+			"check assistants again":  spoken(store.AssistantsAgainCheck),
 		}
 		// The rows the membership package checks (TestContractTimingsMatchTheDocs,
 		// which lists these as checked here), and wsapi's and mcpauth's.

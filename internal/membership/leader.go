@@ -306,6 +306,9 @@ func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *foll
 			}
 			return
 		}
+		// The assistants switch first, so loops the mode starts see it from
+		// their first send.
+		settings.setAssistants(ctx, sst.Assistants)
 		settings.set(ctx, sst.Effective())
 		est, err := l.Members.Contract.EntState(ctx)
 		if err != nil {
@@ -337,7 +340,8 @@ func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *foll
 			check()
 			kick(settings.executor)
 		default:
-			// "settings" among them: a switch of the settings mode.
+			// "settings" among them: a switch of the settings mode; and
+			// "assistants", a switch of the assistants switch (0056).
 			check()
 		}
 	}

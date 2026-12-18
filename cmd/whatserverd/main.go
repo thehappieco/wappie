@@ -84,7 +84,8 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
        whatserverd contract check [--other|--only-current|--only-other] | status [--check] |
                    diff [--tenant T] | mode off|observe | settings off|read|on|status |
                    entitlements off|observe|usage|hold|release|status |
-                   trial-key init|check --probe|suspend|resume | cloud on|off|status
+                   trial-key init|check --probe|suspend|resume | cloud on|off|status |
+                   assistants on|off|status
        whatserverd contract-secret seal | promote | unpromote | drop | reset | capabilities ...
 `
 

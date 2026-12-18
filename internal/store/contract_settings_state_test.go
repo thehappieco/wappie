@@ -53,7 +53,7 @@ func TestSettingsModes(t *testing.T) {
 	dueNow := func() bool {
 		t.Helper()
 		var n int
-		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM contract_sections WHERE workspace_id = $1 AND due_at <= clock_timestamp())
+		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM contract_sections WHERE workspace_id = $1 AND section = 'numbers' AND due_at <= clock_timestamp())
 			+ (SELECT count(*) FROM contract_persons WHERE sub = $2 AND due_at <= clock_timestamp())`, ws, sub).Scan(&n); err != nil {
 			t.Fatal(err)
 		}

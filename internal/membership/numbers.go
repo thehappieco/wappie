@@ -67,6 +67,34 @@ func accepts(mode, section string) []string {
 	return append([]string{}, runs[section]...)
 }
 
+// assistantSection reports whether section is one the assistants switch
+// holds: integrations or mcp (0056).
+func assistantSection(section string) bool {
+	return section == kc.SectionIntegrations || section == kc.SectionMCP
+}
+
+// acceptsUnder are accepts under the assistants switch as well: none for
+// integrations or mcp while it is off, never null.
+func acceptsUnder(mode, assistants, section string) []string {
+	if assistantSection(section) && assistants != store.AssistantsOn {
+		return []string{}
+	}
+	return accepts(mode, section)
+}
+
+// runsNow are the kinds R0 lets a row of section run: acceptsUnder, but
+// for a row delivered again, which the settings mode alone judges. Such a
+// row comes only after Wappie's own restore and is never issued again, so
+// with the switch off it would wait forever (againWaits), and 0056's
+// down-step would refuse for it: the switch never holds a restore's
+// tightening back (the plan's 4.1).
+func runsNow(mode, assistants, section string, again bool) []string {
+	if again {
+		return accepts(mode, section)
+	}
+	return acceptsUnder(mode, assistants, section)
+}
+
 // pendingOf is a registration's row as the leader's process sees it: a
 // pairing under way, and whether the retry act may start one, by the
 // retry's own rules (the socket's device.pair with resume): no pairing

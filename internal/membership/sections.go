@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,6 +41,10 @@ import (
 // their rows, so a row a later binary added (mcp, integrations) never
 // holds it in a loop after a rollback (DS25).
 var rendered = []string{kc.SectionNumbers, kc.SectionInstallations}
+
+// Renders reports whether this binary sends section: contract settings
+// status --check owes nothing of a row it never sends.
+func Renders(section string) bool { return slices.Contains(rendered, section) }
 
 // sectionSender is one leader's sender of the settings sections, and of
 // the persons' documents (person.go), as one sender.
@@ -220,25 +225,30 @@ func (s *sectionSender) applyPersonNotices(ctx context.Context) bool {
 	return true
 }
 
-// applySectionNotices makes the workspaces the notices named due within
-// their debounce.
+// applySectionNotices makes the sections the notices named due within
+// their debounce, one statement per group and debounce (sectionDirt).
 func (s *sectionSender) applySectionNotices(ctx context.Context) bool {
 	sw := s.sw
 	c := sw.l.Members.Contract
-	ids, flips, all := sw.sections.take()
-	if !all && len(ids) == 0 && len(flips) == 0 {
-		return true
-	}
-	err := c.SectionsDirty(ctx, ids, all, or(sw.cfg.SectionDebounce, sectionDebounce))
-	if err == nil {
-		err = c.SectionsDirty(ctx, flips, false, or(sw.cfg.ConnectionDebounce, connectionDebounce))
-	}
-	if err != nil {
-		sw.sections.give(ids, flips, all)
-		if ctx.Err() == nil {
-			sw.l.log().Warn("contract: could not make the changed workspaces' sections due", "error", err)
+	dirts := sw.sections.take()
+	for i, d := range dirts {
+		debounce := or(sw.cfg.SectionDebounce, sectionDebounce)
+		if d.slow {
+			debounce = or(sw.cfg.ConnectionDebounce, connectionDebounce)
 		}
-		return false
+		var err error
+		if sections := d.sections(); sections == nil {
+			err = c.SectionsDirty(ctx, d.ids, d.all, debounce)
+		} else {
+			err = c.SectionsDirtyIn(ctx, d.ids, d.all, sections, debounce)
+		}
+		if err != nil {
+			sw.sections.give(dirts[i:])
+			if ctx.Err() == nil {
+				sw.l.log().Warn("contract: could not make the changed workspaces' sections due", "error", err)
+			}
+			return false
+		}
 	}
 	return true
 }

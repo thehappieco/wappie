@@ -28,10 +28,20 @@ import (
 // never moves the seq a snapshot in flight compares its outcome with
 // (DS3).
 
-// The sections of 12a and the names 0052 already allows.
+// The sections of 12a, and R4/R5's (0056), Wappie's own producer's: the
+// names 0052 already allows. Wappie Cloud's installations section is
+// contract_cloud.go's.
 const (
-	SectionNumbers = "numbers"
+	SectionNumbers      = "numbers"
+	SectionIntegrations = "integrations"
+	SectionMCP          = "mcp"
 )
+
+// coreSections are the sections Wappie's own producer sends of every
+// recorded workspace, in key order: the rows 0056's
+// contract_sections_named gives a workspace recorded, and SectionsDue's
+// backstop.
+var coreSections = []string{SectionIntegrations, SectionMCP, SectionNumbers}
 
 // The bounds of a numbers section (S 14.3): a list that does not fit is
 // sent empty with truncated, never cut.
@@ -260,19 +270,6 @@ func actSeqTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) (int64, error
 	return seq, err
 }
 
-// sectionsDueNowTx makes the workspace's sections due now, in an act's
-// transaction after its writes (3.4: the sections come last but the
-// persons): 0052's trigger wakes the leader's sender at once, whichever
-// process acted. With none named, the numbers section.
-func sectionsDueNowTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, sections ...string) error {
-	if len(sections) == 0 {
-		sections = []string{SectionNumbers}
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section) SELECT $1, s FROM unnest($2::text[]) AS s ORDER BY s
-		ON CONFLICT (workspace_id, section) DO UPDATE SET due_at = clock_timestamp()`, workspace, sections)
-	return err
-}
-
 // snapshotDueNowTx makes the workspace's snapshot due now, in an act's
 // transaction that holds its record: 0051's contract_due_sooner wakes the
 // snapshot sender at once.
@@ -323,37 +320,88 @@ func lockSectionsSQL(where string) string {
 	return `SELECT workspace_id, section FROM contract_sections WHERE ` + where + ` ORDER BY workspace_id, section FOR UPDATE`
 }
 
-// SectionsDue makes every recorded workspace's numbers section due now, a
-// parked one's included, for one try (its not_found_since stays): what a
-// leader's start does, as SnapshotsDue. A recorded workspace with no
-// numbers row gets one first (the trigger's backstop).
+// SectionsDue makes every recorded workspace's sections due now, a parked
+// one's included, for one try (its not_found_since stays): what a leader's
+// start does, as SnapshotsDue. A recorded workspace with no row of a core
+// section (integrations, mcp, numbers) gets one first (the trigger's
+// backstop).
 func (c *Contract) SectionsDue(ctx context.Context) error {
 	return retryDeadlock(ctx, func() error {
-		return pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section)
-				SELECT workspace_id, 'numbers' FROM contract_workspaces ORDER BY workspace_id ON CONFLICT DO NOTHING`); err != nil {
-				return err
-			}
-			_, err := tx.Exec(ctx, `UPDATE contract_sections s SET due_at = clock_timestamp(), parked_at = NULL
-				FROM (`+lockSectionsSQL(`true`)+`) l WHERE s.workspace_id = l.workspace_id AND s.section = l.section`)
-			return err
-		})
+		return pg.InTx(ctx, c.pool, func(tx pgx.Tx) error { return sectionsDueTx(ctx, tx, coreSections, nil) })
 	})
 }
 
-// SectionsDirty makes the sections of the workspaces ids (or of every
+// SectionsDueIn makes the named sections of every recorded workspace due
+// now, as SectionsDue does for all of them (a recorded workspace with no
+// row of one gets it): the leader's watcher after it adopted a new value
+// of the assistants switch (a send measured before it saw the switch may
+// have gone with the old accepts). Nothing for no section named.
+func (c *Contract) SectionsDueIn(ctx context.Context, sections []string) error {
+	if len(sections) == 0 {
+		return nil
+	}
+	return retryDeadlock(ctx, func() error {
+		return pg.InTx(ctx, c.pool, func(tx pgx.Tx) error { return sectionsDueTx(ctx, tx, sections, sections) })
+	})
+}
+
+// sectionsDueTx gives every recorded workspace a row of each section of
+// missing it has none of, then makes the rows of sections (every section
+// for nil) due now with their parks released, locked in key order
+// (lockSectionsSQL): after contract_settings_state, in 3.4's order, when
+// the transaction holds it.
+func sectionsDueTx(ctx context.Context, tx pgx.Tx, missing, sections []string) error {
+	if len(missing) > 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section)
+			SELECT w.workspace_id, s FROM contract_workspaces w, unnest($1::text[]) AS s ORDER BY 1, 2 ON CONFLICT DO NOTHING`,
+			missing); err != nil {
+			return err
+		}
+	}
+	where, args := `true`, []any{}
+	if sections != nil {
+		where, args = `section = ANY ($1)`, []any{sections}
+	}
+	_, err := tx.Exec(ctx, `UPDATE contract_sections s SET due_at = clock_timestamp(), parked_at = NULL
+		FROM (`+lockSectionsSQL(where)+`) l WHERE s.workspace_id = l.workspace_id AND s.section = l.section`, args...)
+	return err
+}
+
+// SectionsDirty makes every section of the workspaces ids (or of every
 // recorded workspace, with all) due within debounce: a change they show
 // was committed. A section due sooner stays due then; one backing off
 // keeps its backoff, and a parked one its park.
 func (c *Contract) SectionsDirty(ctx context.Context, ids []uuid.UUID, all bool, debounce time.Duration) error {
+	return c.sectionsDirty(ctx, ids, all, nil, debounce)
+}
+
+// SectionsDirtyIn is SectionsDirty for the named sections only (0056's
+// per-section notices, plan 5.1): a number's change re-measures numbers and
+// installations, never integrations or mcp, and an mcp_outbound row mcp
+// alone. Nothing for no section named.
+func (c *Contract) SectionsDirtyIn(ctx context.Context, ids []uuid.UUID, all bool, sections []string, debounce time.Duration) error {
+	if len(sections) == 0 {
+		return nil
+	}
+	return c.sectionsDirty(ctx, ids, all, sections, debounce)
+}
+
+// sectionsDirty is SectionsDirty's statement, over sections (every one for
+// nil).
+func (c *Contract) sectionsDirty(ctx context.Context, ids []uuid.UUID, all bool, sections []string, debounce time.Duration) error {
 	if len(ids) == 0 && !all {
 		return nil
 	}
+	where := `($1 OR workspace_id = ANY ($2)) AND parked_at IS NULL AND tries = 0 AND due_at > clock_timestamp() + $3::interval`
+	args := []any{all, ids, debounce}
+	if sections != nil {
+		where += ` AND section = ANY ($4)`
+		args = append(args, sections)
+	}
 	return retryDeadlock(ctx, func() error {
 		_, err := c.pool.Exec(ctx, `UPDATE contract_sections s SET due_at = clock_timestamp() + $3::interval
-			FROM (`+lockSectionsSQL(`($1 OR workspace_id = ANY ($2)) AND parked_at IS NULL AND tries = 0
-				AND due_at > clock_timestamp() + $3::interval`)+`) l
-			WHERE s.workspace_id = l.workspace_id AND s.section = l.section`, all, ids, debounce)
+			FROM (`+lockSectionsSQL(where)+`) l
+			WHERE s.workspace_id = l.workspace_id AND s.section = l.section`, args...)
 		return err
 	})
 }

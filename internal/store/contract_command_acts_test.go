@@ -132,7 +132,7 @@ func (w *actWorld) clock(t *testing.T) (sections, snapshot int64, numbersDue, sn
 // later makes the team's numbers section and snapshot due in an hour.
 func (w *actWorld) later(t *testing.T) {
 	t.Helper()
-	w.execOne(t, `UPDATE contract_sections SET due_at = clock_timestamp() + interval '1 hour' WHERE workspace_id = $1`, w.tenant)
+	w.execOne(t, `UPDATE contract_sections SET due_at = clock_timestamp() + interval '1 hour' WHERE workspace_id = $1 AND section = 'numbers'`, w.tenant)
 	w.execOne(t, `UPDATE contract_workspaces SET snapshot_due_at = clock_timestamp() + interval '1 hour' WHERE workspace_id = $1`, w.tenant)
 }
 

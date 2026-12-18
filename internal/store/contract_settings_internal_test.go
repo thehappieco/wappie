@@ -463,7 +463,7 @@ func TestSettingsLockOrder(t *testing.T) {
 					if err := finishCommandTx(lctx, tx, id, CommandResult{Outcome: CommandRan, StateSeq: &seq}); err != nil {
 						return err
 					}
-					if err := sectionsDueNowTx(lctx, tx, w.ws); err != nil {
+					if err := actSectionsDueTx(lctx, tx, w.ws, SectionNumbers); err != nil {
 						return err
 					}
 					return snapshotDueNowTx(lctx, tx, w.ws)

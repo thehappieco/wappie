@@ -102,7 +102,7 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 	if cmd.Producer == store.ProducerWappieCloud {
 		return sw.refuseCloud(ctx, cmd)
 	}
-	if cmd.Producer != store.ProducerWappie || !slices.Contains(accepts(sw.mode(), cmd.Section), cmd.Kind) {
+	if cmd.Producer != store.ProducerWappie || !slices.Contains(runsNow(sw.mode(), sw.assistants(), cmd.Section, cmd.Again), cmd.Kind) {
 		return refuse(code(kc.CodeKindNotAccepted), "R0")
 	}
 	docs, err := store.BasedOnDocs(cmd.BasedOnDocs)
