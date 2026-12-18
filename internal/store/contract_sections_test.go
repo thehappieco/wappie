@@ -275,7 +275,9 @@ func TestWorkspaceClockWriters(t *testing.T) {
 	want := map[string]string{"Contract.SnapshotNumbered": "snapshot_seq", "Contract.NumbersOf": "sections_seq", "actSeqTx": "sections_seq",
 		// Wappie Cloud's measurement of the installations section (R7),
 		// NumbersOf's pattern.
-		"Contract.MeasureCloudSection": "sections_seq"}
+		"Contract.MeasureCloudSection": "sections_seq",
+		// The integrations section's measure (R4), NumbersOf's pattern.
+		"Contract.IntegrationsOf": "sections_seq"}
 	got := map[string]string{}
 	for _, root := range []string{"../../cmd", "../../internal"} {
 		files, err := goFiles(root)

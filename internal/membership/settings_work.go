@@ -123,6 +123,10 @@ type SettingsConfig struct {
 	// stateRead, set by tests only, runs each time the command follower has
 	// read the state, before it asks for a page, with its interrupt.
 	stateRead func(interrupt func())
+	// sections, set by tests only, are the sections the sender picks in
+	// place of every one this binary renders: the tests of one section are
+	// not disturbed by another's PUTs.
+	sections []string
 }
 
 // AssistantsConfig is the operator's half of the assistants, as the
@@ -159,6 +163,15 @@ func (s SettingsConfig) commandWait() int {
 		return min(s.CommandWait, kc.MaxWait)
 	}
 	return kc.MaxWait
+}
+
+// picks are the sections the sender picks: every one this binary
+// renders, but in a test that names its own.
+func (s SettingsConfig) picks() []string {
+	if s.sections != nil {
+		return s.sections
+	}
+	return rendered
 }
 
 func (s SettingsConfig) sectionTimes() store.ContractSnapshotTimes {

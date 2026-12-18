@@ -50,8 +50,20 @@ func TestAcceptsUnderTheSwitch(t *testing.T) {
 	if kc.SectionIntegrations != store.SectionIntegrations || kc.SectionMCP != store.SectionMCP {
 		t.Error("the store's section names are not the kit's")
 	}
-	if !Renders(kc.SectionNumbers) || !Renders(kc.SectionInstallations) || Renders(kc.SectionMCP) || Renders(kc.SectionIntegrations) {
+	if !Renders(kc.SectionNumbers) || !Renders(kc.SectionInstallations) || Renders(kc.SectionMCP) || !Renders(kc.SectionIntegrations) {
 		t.Error("the sections this binary sends")
+	}
+	// The integrations section's kinds: the three AI kinds, in on with the
+	// switch on, and nothing else.
+	want := []string{kc.OpAIProviderKeyDelete, kc.OpAIIntegrationNarrow, kc.OpAIIntegrationRevoke}
+	if got := acceptsUnder(store.SettingsOn, store.AssistantsOn, kc.SectionIntegrations); !slices.Equal(got, want) {
+		t.Errorf("integrations in on, the switch on: %v, want %v", got, want)
+	}
+	for _, kind := range want {
+		k, ok := kc.CommandKindOf(App, kind)
+		if !ok || k.Section != kc.SectionIntegrations || !k.Tightening {
+			t.Errorf("the kit's %s: %+v %v", kind, k, ok)
+		}
 	}
 }
 

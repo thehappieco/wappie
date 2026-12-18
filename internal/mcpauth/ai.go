@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/mcpview"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 )
@@ -301,10 +302,7 @@ type AIAuthorizationInfo struct {
 // deadline is listed expired, as the reader is told; it is renewable by its
 // creator while it is live and AI is allowed.
 func ListedAIAuthorization(a store.AIAuthorization, viewer uuid.UUID, allowed bool, now time.Time) AIAuthorizationInfo {
-	status := a.Status
-	if (status == "active" || status == "reseal") && !a.ExpiresAt.After(now) {
-		status = "expired"
-	}
+	status := mcpview.ListedStatus(a.Status, a.ExpiresAt, now)
 	info := AIAuthorizationInfo{
 		ID: a.ID, CreatedBy: a.CreatedBy.String(), Status: status, ExpiresAt: a.ExpiresAt.UTC(), DeviceCount: a.DeviceCount,
 		AIConfig: a.Config, Paused: a.PausedAt != nil, Off: a.Off, CapTokens: a.CapTokens, Alerts: a.Alerts,

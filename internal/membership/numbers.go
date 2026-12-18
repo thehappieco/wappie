@@ -55,6 +55,8 @@ var runs = map[string][]string{
 	kc.SectionNumbers: {kc.OpItemRename, kc.OpItemSyncStop, kc.OpItemSyncResume, kc.OpItemSyncNow, kc.OpItemRegistrationDelete,
 		kc.OpItemFlagsRaise, kc.OpItemFlagsDrop, kc.OpItemAccessRemove, kc.OpItemRelink},
 	kc.SectionPerson: {kc.OpPersonNoticesDismiss, kc.OpPersonSignOutEverywhere},
+	// R4's (integrations.go): the AI kinds, all three tightenings.
+	kc.SectionIntegrations: {kc.OpAIProviderKeyDelete, kc.OpAIIntegrationNarrow, kc.OpAIIntegrationRevoke},
 }
 
 // accepts are the kinds the settings mode lets this binary run for

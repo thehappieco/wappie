@@ -86,13 +86,14 @@ func TestContractAssistantsCommand(t *testing.T) {
 
 	ws := uuid.New()
 	execSQL(t, pool, `INSERT INTO contract_workspaces (workspace_id, kind, named_at, status) VALUES ($1, 'team', clock_timestamp(), 'open')`, ws)
-	// Old and failing: owed nothing, as this binary never sends them.
+	// Old and failing: the mcp one is owed nothing, as this binary never
+	// sends it; the integrations one (R4) is sent. Each was accepted once.
 	execSQL(t, pool, `UPDATE contract_sections SET ok_at = clock_timestamp() - interval '3 hours', error = 'refused:unavailable', tries = 3
 		WHERE workspace_id = $1 AND section IN ('integrations', 'mcp')`, ws)
 	out, findings, _ := assistantsRun(t, c)
 	if len(findings) != 0 || !strings.Contains(out, "assistants: off") ||
-		!strings.Contains(out, "assistants: integrations sections 1 (not sent by this binary; 0 accepted, 0 parked, 0 local_invalid)") ||
-		!strings.Contains(out, "assistants: mcp sections 1 (not sent by this binary; 0 accepted, 0 parked, 0 local_invalid)") ||
+		!strings.Contains(out, "assistants: integrations sections 1 (sent; 1 accepted, 0 parked, 0 local_invalid)") ||
+		!strings.Contains(out, "assistants: mcp sections 1 (not sent by this binary; 1 accepted, 0 parked, 0 local_invalid)") ||
 		!strings.Contains(out, "assistants: ai.* and mcp.* commands delivered again and open 0") {
 		t.Fatalf("status, nothing open:\n%s", out)
 	}

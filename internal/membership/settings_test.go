@@ -38,7 +38,10 @@ func settingsTimes() SettingsConfig {
 		ResetFloor: 200 * time.Millisecond, SectionDebounce: 100 * time.Millisecond, ConnectionDebounce: 100 * time.Millisecond,
 		SectionBackoffMin: 20 * time.Millisecond, SectionBackoffMax: 200 * time.Millisecond, PairingLook: 100 * time.Millisecond,
 		ResultsBackoffMin: 20 * time.Millisecond, ResultsBackoffMax: 200 * time.Millisecond, Idle: 200 * time.Millisecond,
-		TrimEvery: time.Hour}
+		TrimEvery: time.Hour,
+		// The integrations section has its own tests (integrations_test.go),
+		// which pick it too.
+		sections: []string{kc.SectionNumbers, kc.SectionInstallations}}
 }
 
 // settingsLeader is w's leader with the settings part's cfg.
