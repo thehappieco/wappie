@@ -25,8 +25,9 @@ import (
 // are judged past R0 now (step 12b): their actor is no one Wappie holds
 // here, so not_held (TestFlagsVectorsRun runs them on the world's ids).
 // So are wire-pairing.json's item.relink commands Wappie takes (kit
-// v0.11.0), judged past R0 too, and the AI kinds with the assistants
-// switch on (TestAIVectorsRun runs them on the world's ids).
+// v0.11.0), judged past R0 too, and the AI and MCP kinds with the
+// assistants switch on (TestAIVectorsRun and TestMCPVectorsRun run them on
+// the world's ids).
 func TestVectorsThroughTheExecutor(t *testing.T) {
 	var v commandVectors
 	readVectors(t, "wire-commands.json", &v)
@@ -105,7 +106,7 @@ func TestVectorsThroughTheExecutor(t *testing.T) {
 	if err != nil || len(rows) != taken {
 		t.Fatalf("%d results for %d rows: %v", len(rows), taken, err)
 	}
-	flags, ai := map[string]int{}, map[string]int{}
+	flags, ai, mcp := map[string]int{}, map[string]int{}, map[string]int{}
 	relinks := 0
 	for _, r := range rows {
 		if _, why := resultOf(r); why != "" {
@@ -127,6 +128,12 @@ func TestVectorsThroughTheExecutor(t *testing.T) {
 			if r.Code == kc.CodeKindNotAccepted {
 				t.Errorf("a %s vector was not accepted with the assistants switch on", r.Kind)
 			}
+		case kc.OpMCPConnectionRevoke, kc.OpMCPConnectionSeen, kc.OpMCPSendPause, kc.OpMCPSendResume, kc.OpMCPSwitchOn,
+			kc.OpMCPSwitchOff, kc.OpMCPLegacyTokenRevoke:
+			mcp[r.Kind]++
+			if r.Code == kc.CodeKindNotAccepted {
+				t.Errorf("a %s vector was not accepted with the assistants switch on", r.Kind)
+			}
 		}
 	}
 	if len(flags) != 3 {
@@ -134,6 +141,9 @@ func TestVectorsThroughTheExecutor(t *testing.T) {
 	}
 	if len(ai) != 3 {
 		t.Errorf("the AI vectors judged: %v", ai)
+	}
+	if len(mcp) != 7 {
+		t.Errorf("the MCP vectors judged: %v", mcp)
 	}
 	if relinks == 0 {
 		t.Error("no item.relink vector judged")
@@ -283,6 +293,15 @@ func TestRunResultsPost(t *testing.T) {
 		kc.OpAIProviderKeyDelete: {ran("")},
 		kc.OpAIIntegrationNarrow: {ran(""), refused(kc.CodeInvalidValue, 0, true)},
 		kc.OpAIIntegrationRevoke: {ran("")},
+		kc.OpMCPConnectionRevoke: {ran("")},
+		kc.OpMCPConnectionSeen:   {ran("")},
+		kc.OpMCPSendPause:        {ran("")},
+		kc.OpMCPSendResume:       {ran(""), refused(kc.CodeStateChanged, 0, true)},
+		kc.OpMCPSwitchOn: {ran(""), refused(kc.CodeOwnerOnly, 0, true), refused(kc.CodeStateChanged, 0, true),
+			refused(kc.CodeOperatorOff, 0, true), refused(kc.CodeSwitchOff, 0, true)},
+		kc.OpMCPSwitchOff: {ran(`{"also_off": ["attachments", "drafts", "ai"]}`), ran(`{"also_off": ["ai"]}`), ran(`{"also_off": []}`),
+			refused(kc.CodeOwnerOnly, 0, true)},
+		kc.OpMCPLegacyTokenRevoke: {ran("")},
 	} {
 		person := kind == kc.OpPersonSignOutEverywhere || kind == kc.OpPersonNoticesDismiss
 		for _, r := range append(own, every(person)...) {

@@ -57,6 +57,10 @@ var runs = map[string][]string{
 	kc.SectionPerson: {kc.OpPersonNoticesDismiss, kc.OpPersonSignOutEverywhere},
 	// R4's (integrations.go): the AI kinds, all three tightenings.
 	kc.SectionIntegrations: {kc.OpAIProviderKeyDelete, kc.OpAIIntegrationNarrow, kc.OpAIIntegrationRevoke},
+	// R5's (mcp.go): the MCP kinds, connection_seen, send_resume and
+	// switch_on of them no tightenings.
+	kc.SectionMCP: {kc.OpMCPConnectionRevoke, kc.OpMCPConnectionSeen, kc.OpMCPSendPause, kc.OpMCPSendResume, kc.OpMCPSwitchOn,
+		kc.OpMCPSwitchOff, kc.OpMCPLegacyTokenRevoke},
 }
 
 // accepts are the kinds the settings mode lets this binary run for

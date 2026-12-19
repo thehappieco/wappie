@@ -210,6 +210,19 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 // a judgement writes nothing.
 func (c *Contract) workspaceAct(ctx context.Context, run ContractRun, sections []string, tightening bool,
 	body func(tx pgx.Tx) (actWrite, error)) (ContractAct, error) {
+	var gone *actWrite
+	if tightening {
+		w := ran()
+		gone = &w
+	}
+	return c.workspaceActOr(ctx, run, sections, gone, body)
+}
+
+// workspaceActOr is workspaceAct with gone the write of a workspace Wappie
+// has no tenants row of: nil for not_found, else a tightening's ran, which
+// carries what its kind's ran must (an mcp.switch_off's also_off).
+func (c *Contract) workspaceActOr(ctx context.Context, run ContractRun, sections []string, gone *actWrite,
+	body func(tx pgx.Tx) (actWrite, error)) (ContractAct, error) {
 	var out ContractAct
 	err := retryDeadlock(ctx, func() error {
 		out = ContractAct{}
@@ -240,11 +253,11 @@ func (c *Contract) workspaceAct(ctx context.Context, run ContractRun, sections [
 			}
 			w := refusedWith(kc.CodeNotFound)
 			switch {
-			case tag.RowsAffected() == 0 && !tightening:
+			case tag.RowsAffected() == 0 && gone == nil:
 			case status == "closed":
 				w = refusedWith(kc.CodeTeamClosed)
 			case tag.RowsAffected() == 0:
-				w = ran()
+				w = *gone
 			default:
 				if w, err = body(tx); err != nil {
 					return err

@@ -537,6 +537,8 @@ transaction):
 | `grant.revoke`, `permission.withhold_read` | `RequireBackups` | the number's other key holders |
 | the console's `item.sync_stop`, `item.sync_resume`, `item.relink` | `RequireFresh` | the actor, `IfStale` (the relink as the socket's relink asks `freshPairing`) |
 | the console's `item.flags_raise` | `RequireWidening` | the actor and the target, `IfStale` (a target not active locally is `not_found` before it) |
+| the console's `mcp.send_resume` | `RequireFresh` | the actor, `IfStale` |
+| the console's `mcp.switch_on` | `RequireWidening` | the actor, `IfStale` (it widens what assistants read) |
 | the console's `item.flags_drop` of read, `item.access_remove` | `RequireBackups` | the number's other key holders, when the target reads the number or holds its key |
 
 - **Parties.** Only a member of the workspace who is a person counts: a
@@ -710,7 +712,10 @@ whatserverd contract settings status [--check]
   `item.registration_delete`, `item.flags_raise`, `item.flags_drop`,
   `item.access_remove` and `item.relink` in `numbers`, nine kinds;
   `ai.provider_key_delete`, `ai.integration_narrow` and
-  `ai.integration_revoke` in `integrations`, listed and run only while
+  `ai.integration_revoke` in `integrations`, and `mcp.connection_revoke`,
+  `mcp.connection_seen`, `mcp.send_pause`, `mcp.send_resume`,
+  `mcp.switch_on`, `mcp.switch_off` and `mcp.legacy_token_revoke` in
+  `mcp`, listed and run only while
   [the assistants switch](#the-assistants-switch) is on too;
   `person.notices_dismiss` and `person.sign_out_everywhere` in the
   person's document) and runs them. There is no switch per kind: a binary
@@ -1202,6 +1207,13 @@ check that fails answering it with the seq it was judged on (DS5, DS15):
 | `ai.provider_key_delete` | the key's own person (Wappie's AI tab: only its owner deletes a key) | any role, and the actor is the key's person | `not_authorized` (another person's key, a deleted one included: the owner is judged before `deleted_at`, the platform's P7; or no role in the document) | `DeleteKeychainItem`'s write: the envelope emptied, the key marked deleted, every live AI integration that names it ended `ai_key_deleted` and its reader told after the commit; a deleted key of the actor's is `ran` with nothing written |
 | `ai.integration_narrow` | its creator, an owner or an admin | its creator with any role, else owner or admin | `invalid_value` (a cap of 0, judged before anything of the target, the platform's P3), `not_found` (a connection of another kind) | `SetAIControls`'s narrowing: `paused` false to true sets the pause, `function:<id>` true to false switches the function off, `cap` sets a cap below the one the row shows (the least of its own and the sealed budget); one already paused, off or at or below that cap, and an ended integration, is `ran` with nothing written |
 | `ai.integration_revoke` | its creator, an owner or an admin | its creator with any role, else owner or admin | `not_found` (a connection of another kind) | `RevokeAI`'s write: a live integration ended `revoked`, reason `console`, its reader told after the commit; with `delete_results` its stored results deleted, an ended one's too, as Wappie's AI tab deletes them |
+| `mcp.connection_revoke` | an owner or an admin (Wappie's MCP tab) | owner or admin | `not_found` (an AI integration) | `Revoke`'s write (`endMCPConnectionTx`): a live connection ended `revoked`, reason `console`, its drafts waiting revoked, its key revoked, a content connection's service account removed, and its reader told after the commit; an ended one is `ran` with nothing more ended |
+| `mcp.connection_seen` | any member (Wappie's banner) | any role | `not_found` (no connection of the id, or an AI integration: it is no tightening) | `MarkSeen`'s write (`markSeenTx`); an ended connection is marked too, and one seen already is `ran` with nothing written |
+| `mcp.send_pause` | its consenter, an owner or an admin | its consenter with any role, else owner or admin | `not_found` (an AI integration) | `SetSendPaused`'s pause (`writeSendPausedTx`), its first time kept; one ended, past its deadline, with no sending or paused already is `ran` with nothing written |
+| `mcp.send_resume` | only its consenter | its consenter with any role | `not_found` (no connection of the id, or an AI integration), `state_changed` (ended, past its deadline, with no sending, or not paused) | `SetSendPaused`'s resume: the pause lifted |
+| `mcp.switch_on` | an owner (Wappie's switches route) | owner | in this order, after the retry gates: `owner_only`, `state_changed` (`before.set` is not the stored set, `null` for none), `operator_off` (the operator denies the switch or one it rides on: the connector off, the workspace denied, or that switch's own kill switch off), `switch_off` (a switch it rides on is off, set or by the default); a workspace Wappie has no tenants row of is `not_found` | the switch set `true` in the tenants row, with `mcp_switched_at` and `mcp_switched_by`; the others untouched, so a switch turned off with text stays off; this process's switches hold it at once (`WorkspaceSwitches.Put`) |
+| `mcp.switch_off` | an owner | owner | `owner_only` | the switch and its dependents set `false` in one UPDATE of the tenants row, whatever their set (`null` included), when and by whom only when a column changed; `detail.also_off` the fixed dependents in the kit's order (`text`: `attachments`, `drafts`, `ai`; `attachments`: `ai`; `drafts` and `ai`: `[]`), a switch off already, a rerun and a workspace Wappie has no tenants row of (nothing written) too; this process's switches hold it at once |
+| `mcp.legacy_token_revoke` | an owner or an admin (Wappie's key revoke) | owner or admin | `not_found` (a key that is no old local MCP token: a connection's key, any other key) | the key revoked (one revoked already is `ran`); the standing account it acts as removed too only when no other live key acts as it, no connection holds it, it is no number's last key holder (`sole_key_holders`), and on every number it holds a grant for at an epoch not retired a person holds the key at that epoch (an active account, an active deadline-free membership, Read); otherwise it stays, and a rerun on the revoked key removes it once that holds; the sockets on this process check their access again |
 
 **The AI kinds** (R4; the spec's 14.7 `ai.*`) take the integrations
 section's rows by the id the section sent (`target.row`, one of Wappie's
@@ -1214,6 +1226,28 @@ the same statements as Wappie's own AI tab (the store's
 `deleteKeychainItemTx`, `writeAIControlsTx` and `revokeAITx`, which the
 tab's calls run too); the integrations section is due at once after each,
 whatever it answered.
+
+**The MCP kinds** (R5; the spec's 14.7 `mcp.*`) take the mcp section's
+rows by the id the section sent (`target.row`, a connection's or an old
+local token's id, never a prefix; one of Wappie's ids, else `not_found`)
+or a switch (`target.switch`). The tightenings (`connection_revoke`,
+`send_pause`, `switch_off`, `legacy_token_revoke`) have one gone rule (the
+platform's P7): an id Wappie has no row of in the workspace, or a
+workspace Wappie has no tenants row of, is `ran` with nothing written,
+before the role; a row still there is judged by the role first, then
+counts as done when what the kind takes away is gone already.
+`connection_seen`, `send_resume` and `switch_on` are none: no row is
+`not_found`. A closed team is `team_closed` before either. Each act holds
+the record, then the ledger row, the workspace's seq and the tenants row,
+then the target `FOR UPDATE` (`mcp_connections` or `api_keys`), and makes
+the same writes as Wappie's own MCP tab (`endMCPConnectionTx`,
+`markSeenTx`, `writeSendPausedTx`, the switches' UPDATE of the tenants
+row, the key's revoke); the mcp section is due at once after each, and a
+switch kind's integrations section too (its `ai_enabled` follows the
+switches), whatever it answered. The switch kinds ask an owner by both
+sides (`owner_only` for anyone else, the platform's P5); `switch_off` is
+never held by `before` or the operator, `switch_on` is judged as the table
+says, against the operator's own kill switches (the platform's P4).
 
 **The relink** (`item.relink`, kit v0.11.0; the spec's 14.13) links a number
 logged out by its phone, or by its deletion and recovered since, again into

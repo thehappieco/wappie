@@ -119,8 +119,11 @@ func (w *WorkspaceSwitches) effective(tenant uuid.UUID) mcpview.Values {
 	return mcpview.Effective(mcpview.Set{Text: a.Text, Attachments: a.Media, Drafts: a.Send, AI: a.AI}, w.Default, allowed)
 }
 
-// put records one workspace's switches, after the owner's change.
-func (w *WorkspaceSwitches) put(tenant uuid.UUID, a store.AssistantSwitches) {
+// Put records one workspace's switches, after the owner's change: this
+// process's own route, or a console switch act the contract's leader ran
+// here (numberacts.Switches), with the values its write returned. Another
+// process sees them within refreshEvery.
+func (w *WorkspaceSwitches) Put(tenant uuid.UUID, a store.AssistantSwitches) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if a.Set() {
@@ -247,7 +250,7 @@ func (h *Handler) workspaceSwitches(w http.ResponseWriter, r *http.Request) {
 		}
 		a, err = h.Connections.SetWorkspaceSwitches(ctx, tenant, user.ID, *req.Text, *req.Media, *req.Send, *req.AI)
 		if err == nil {
-			h.Workspaces.put(tenant, a)
+			h.Workspaces.Put(tenant, a)
 			h.log().Info("mcp workspace switches changed", "tenant", tenant, "by", user.ID, "text", *req.Text, "media", *req.Media,
 				"send", *req.Send, "ai", *req.AI)
 		}
