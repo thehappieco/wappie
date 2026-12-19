@@ -811,7 +811,8 @@ func TestOutboundLists(t *testing.T) {
 		expect(t, r, http.StatusBadRequest, "bad_request")
 	}
 
-	// The console: the consenter, an owner, an admin; decided_by shown.
+	// The console: the consenter, an owner, an admin; decided_by shown. To
+	// any other member the connection is an unknown id, byte for byte.
 	admin := h.person(t, "admin")
 	member := h.person(t, "member")
 	console := func(token string) reply {
@@ -824,13 +825,21 @@ func TestOutboundLists(t *testing.T) {
 	if len(page.Items) != 5 || !strings.Contains(string(r.body), `"decided_by":null`) {
 		t.Fatalf("console page = %s", r.body)
 	}
-	expect(t, console(h.session(t, member)), http.StatusForbidden, "not_authorized")
+	memberToken := h.session(t, member)
+	theirs := console(memberToken)
+	expect(t, theirs, http.StatusNotFound, "not_found")
+	unknown := h.call(t, http.MethodGet, "/v1/mcp/connections/"+uuid.NewString()+"/outbound?limit=50", nil, bearer(memberToken))
+	expect(t, unknown, http.StatusNotFound, "not_found")
+	if string(theirs.body) != string(unknown.body) {
+		t.Fatalf("a member tells another's connection from an unknown id: %s, %s", theirs.body, unknown.body)
+	}
 	expect(t, h.call(t, http.MethodGet, "/v1/mcp/connections/"+uuid.NewString()+"/outbound", nil, bearer(h.ownerToken)), http.StatusNotFound, "not_found")
 	expect(t, h.call(t, http.MethodGet, "/v1/mcp/connections/"+c.id+"/outbound?status=pending", nil, bearer(h.ownerToken)), http.StatusBadRequest, "bad_request")
 }
 
 // The console's draft routes: only the person who consented opens, lists and
-// discards a connection's drafts.
+// discards a connection's drafts. An admin is refused the list; a member
+// finds another's connection as an unknown id.
 func TestConsoleDrafts(t *testing.T) {
 	h := newSendHarness(t)
 	c := h.consentSending(t, h.ownerToken, nil)
@@ -874,6 +883,14 @@ func TestConsoleDrafts(t *testing.T) {
 		t.Fatalf("pending = %s", r.body)
 	}
 	expect(t, h.call(t, http.MethodGet, "/v1/mcp/connections/"+c.id+"/drafts", nil, bearer(admin)), http.StatusForbidden, "not_authorized")
+	member := h.session(t, h.person(t, "member"))
+	theirs := h.call(t, http.MethodGet, "/v1/mcp/connections/"+c.id+"/drafts?status=pending", nil, bearer(member))
+	expect(t, theirs, http.StatusNotFound, "not_found")
+	unknown := h.call(t, http.MethodGet, "/v1/mcp/connections/"+uuid.NewString()+"/drafts?status=pending", nil, bearer(member))
+	if theirs.status != unknown.status || string(theirs.body) != string(unknown.body) {
+		t.Fatalf("a member tells another's connection from an unknown id: %s, %s", theirs.body, unknown.body)
+	}
+	expect(t, h.call(t, http.MethodGet, "/v1/mcp/drafts/"+created.ID, nil, bearer(member)), http.StatusNotFound, "not_found")
 	expect(t, h.call(t, http.MethodGet, "/v1/mcp/connections/"+c.id+"/drafts?status=sent", nil, bearer(h.ownerToken)), http.StatusBadRequest, "bad_request")
 	expect(t, h.call(t, http.MethodGet, "/v1/mcp/connections/"+uuid.NewString()+"/drafts", nil, bearer(h.ownerToken)), http.StatusNotFound, "not_found")
 
@@ -890,7 +907,7 @@ func TestConsoleDrafts(t *testing.T) {
 }
 
 // The pause, over HTTP: who may switch it which way, and the list row it
-// answers.
+// answers. A member finds another's connection as an unknown id.
 func TestConsolePause(t *testing.T) {
 	h := newSendHarness(t)
 	c := h.consentSending(t, h.ownerToken, nil)
@@ -899,7 +916,14 @@ func TestConsolePause(t *testing.T) {
 	patch := func(token string, body any) reply {
 		return h.call(t, http.MethodPatch, "/v1/mcp/connections/"+c.id+"/send", body, bearer(token))
 	}
-	expect(t, patch(member, map[string]any{"paused": true}), http.StatusForbidden, "not_authorized")
+	unknown := h.call(t, http.MethodPatch, "/v1/mcp/connections/"+uuid.NewString()+"/send", map[string]any{"paused": true}, bearer(member))
+	expect(t, unknown, http.StatusNotFound, "not_found")
+	for _, paused := range []bool{true, false} {
+		theirs := patch(member, map[string]any{"paused": paused})
+		if theirs.status != unknown.status || string(theirs.body) != string(unknown.body) {
+			t.Fatalf("a member's pause %v on another's connection = %d %s", paused, theirs.status, theirs.body)
+		}
+	}
 	r := patch(admin, map[string]any{"paused": true})
 	expect(t, r, http.StatusOK, "")
 	if !strings.Contains(string(r.body), `"send_paused":true`) || !strings.Contains(string(r.body), `"id":"`+c.id+`"`) {
@@ -938,6 +962,20 @@ func TestOutboundMessagesRoute(t *testing.T) {
 	}
 	// A person who does not read the number.
 	expect(t, h.call(t, http.MethodGet, path, nil, bearer(h.session(t, h.person(t, "admin")))), http.StatusForbidden, "not_authorized")
+	// An admin who reads it gets the owner's answer, byte for byte; a
+	// member who reads it is not told whose assistant sent what.
+	reader := h.person(t, "admin")
+	h.consenterReads(t, reader.ID)
+	if r := h.call(t, http.MethodGet, path, nil, bearer(h.session(t, reader))); r.status != http.StatusOK || strings.TrimSpace(string(r.body)) != want {
+		t.Fatalf("an admin's via = %d %s", r.status, r.body)
+	}
+	member := h.person(t, "member")
+	h.consenterReads(t, member.ID)
+	r = h.call(t, http.MethodGet, path, nil, bearer(h.session(t, member)))
+	expect(t, r, http.StatusOK, "")
+	if strings.TrimSpace(string(r.body)) != `{"items":[]}` {
+		t.Fatalf("a member's via = %s", r.body)
+	}
 	many := make([]string, 101)
 	for i := range many {
 		many[i] = uuid.NewString()

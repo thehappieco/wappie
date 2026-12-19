@@ -82,10 +82,17 @@ func checkLiveList(raw json.RawMessage, workspace, nonce string) error {
 }
 
 // liveList relays the attested live list of the signed-in person's
-// workspace. Any member who may list may ask; ten a minute per workspace.
+// workspace to an owner or an admin; ten a minute per workspace. The list
+// names every live connection, and the reader attests its bytes, so it
+// cannot be cut down to a member's own: a member is refused, before the
+// limit, so they cannot spend the workspace's minute either.
 func (h *Handler) liveList(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
+		return
+	}
+	if !manager(user) {
+		fail(w, http.StatusForbidden, "not_authorized", "the live list is for a workspace owner or an administrator")
 		return
 	}
 	workspace, err := uuid.Parse(r.PathValue("id"))

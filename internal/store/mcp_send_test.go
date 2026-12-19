@@ -772,6 +772,14 @@ func TestClaimDraft(t *testing.T) {
 	if _, err := f.conns.PendingDrafts(ctx, f.tenant, someone, conn.ID); !errors.Is(err, store.ErrMembershipForbidden) {
 		t.Fatalf("another person listed drafts: %v", err)
 	}
+	// A member who did not consent finds the connection as an unknown id.
+	member, _ := transferOwner(t, f.archive, "member")
+	if _, err := f.conns.PendingDrafts(ctx, f.tenant, member, conn.ID); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+		t.Fatalf("a member listed another's drafts: %v", err)
+	}
+	if _, err := f.conns.PendingDrafts(ctx, f.tenant, member, uuid.NewString()); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+		t.Fatalf("a member listed an unknown id's drafts: %v", err)
+	}
 	pending, err := f.conns.PendingDrafts(ctx, f.tenant, f.owner, conn.ID)
 	if err != nil || len(pending) != 1 || pending[0].ID != lostSend || string(pending[0].Sealed) != "sealed draft" {
 		t.Fatalf("pending = %+v %v", pending, err)
@@ -1316,15 +1324,18 @@ func TestLedgerLeavesADeletedNumberOut(t *testing.T) {
 }
 
 // The console's pause: the consenter, an owner or an admin pause; only the
-// consenter takes it off; and a connection that cannot send has no pause.
+// consenter takes it off; and a connection that cannot send has no pause. A
+// member who did not consent finds another's connection as an unknown id.
 func TestSendPause(t *testing.T) {
 	f := newSendFixture(t)
 	ctx := context.Background()
 	admin, _ := transferOwner(t, f.archive, "admin")
 	member, _ := transferOwner(t, f.archive, "member")
 	conn, _, _ := f.sendingConsent(ctx, t, f.owner, nil)
-	if err := f.conns.SetSendPaused(ctx, f.tenant, member, conn.ID, true); !errors.Is(err, store.ErrMembershipForbidden) {
-		t.Fatalf("a member paused: %v", err)
+	for _, paused := range []bool{true, false} {
+		if err := f.conns.SetSendPaused(ctx, f.tenant, member, conn.ID, paused); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+			t.Fatalf("a member switched another's pause to %v: %v", paused, err)
+		}
 	}
 	if err := f.conns.SetSendPaused(ctx, f.tenant, admin, conn.ID, true); err != nil {
 		t.Fatalf("an admin could not pause: %v", err)
@@ -1351,8 +1362,9 @@ func TestSendPause(t *testing.T) {
 	if err := f.conns.SetSendPaused(ctx, f.tenant, f.owner, uuid.NewString(), true); !errors.Is(err, store.ErrMCPConnectionNotFound) {
 		t.Fatalf("no such connection: %v", err)
 	}
-	// Who may read a ledger: the consenter, an owner, an admin.
-	if _, _, err := f.conns.ConsoleOutbound(ctx, f.tenant, member, conn.ID, store.OutboundQuery{Limit: 20}); !errors.Is(err, store.ErrMembershipForbidden) {
+	// Who may read a ledger: the consenter, an owner, an admin; to any
+	// other member the connection is an unknown id.
+	if _, _, err := f.conns.ConsoleOutbound(ctx, f.tenant, member, conn.ID, store.OutboundQuery{Limit: 20}); !errors.Is(err, store.ErrMCPConnectionNotFound) {
 		t.Fatalf("a member read a ledger: %v", err)
 	}
 	if _, _, err := f.conns.ConsoleOutbound(ctx, f.tenant, admin, conn.ID, store.OutboundQuery{Limit: 20}); err != nil {
@@ -1396,11 +1408,22 @@ func TestOutboundMessages(t *testing.T) {
 	if err := f.conns.FinishSend(ctx, f.tenant, started.ID, store.SendOutcome{Status: store.OutboundSent, MessageUID: &uid, At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := f.conns.OutboundMessages(ctx, f.tenant, f.device, []uuid.UUID{uid, uuid.New()})
-	if err != nil || len(got) != 1 || got[0].MessageUID != uid || got[0].ConnectionID != conn.ID || got[0].ClientName != "Claude" || got[0].Kind != store.OutboundSelf {
-		t.Fatalf("via = %+v %v", got, err)
+	admin, _ := transferOwner(t, f.archive, "admin")
+	member, _ := transferOwner(t, f.archive, "member")
+	for name, tc := range map[string]struct {
+		viewer uuid.UUID
+		all    bool
+	}{"an admin": {admin, true}, "the consenter": {f.owner, false}} {
+		got, err := f.conns.OutboundMessages(ctx, f.tenant, f.device, []uuid.UUID{uid, uuid.New()}, tc.viewer, tc.all)
+		if err != nil || len(got) != 1 || got[0].MessageUID != uid || got[0].ConnectionID != conn.ID || got[0].ClientName != "Claude" || got[0].Kind != store.OutboundSelf {
+			t.Fatalf("%s: via = %+v %v", name, got, err)
+		}
 	}
-	if got, err := f.conns.OutboundMessages(ctx, f.tenant, uuid.New(), []uuid.UUID{uid}); err != nil || len(got) != 0 {
+	// Another person's assistant, and what it sent, are not a member's to see.
+	if got, err := f.conns.OutboundMessages(ctx, f.tenant, f.device, []uuid.UUID{uid}, member, false); err != nil || len(got) != 0 {
+		t.Fatalf("a member = %+v %v", got, err)
+	}
+	if got, err := f.conns.OutboundMessages(ctx, f.tenant, uuid.New(), []uuid.UUID{uid}, f.owner, true); err != nil || len(got) != 0 {
 		t.Fatalf("another number = %+v %v", got, err)
 	}
 }

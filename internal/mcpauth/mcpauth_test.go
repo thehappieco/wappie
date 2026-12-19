@@ -500,8 +500,8 @@ func TestReaderRevocationRevokesKey(t *testing.T) {
 	expect(t, h.call(t, http.MethodPost, "/v1/mcp/internal/connections/"+id+"/activate", nil, internal()), http.StatusConflict, "connection_state")
 }
 
-// A member may look but may not consent or revoke; nobody may without a
-// session.
+// A member may not consent or revoke, and is not shown another person's
+// connection; nobody may do anything without a session.
 func TestMemberCannotConsent(t *testing.T) {
 	h := newHarness(t)
 	member := h.session(t, h.person(t, "member"))
@@ -521,7 +521,14 @@ func TestMemberCannotConsent(t *testing.T) {
 
 	id, _ := h.approve(t, owner)
 	expect(t, h.call(t, http.MethodDelete, "/v1/mcp/connections/"+id, nil, bearer(member)), http.StatusForbidden, "not_authorized")
-	expect(t, h.call(t, http.MethodGet, "/v1/mcp/connections", nil, bearer(member)), http.StatusOK, "")
+	r := h.call(t, http.MethodGet, "/v1/mcp/connections", nil, bearer(member))
+	expect(t, r, http.StatusOK, "")
+	if strings.TrimSpace(string(r.body)) != `{"connections":[]}` {
+		t.Fatalf("a member's list = %s", r.body)
+	}
+	if r := h.call(t, http.MethodGet, "/v1/mcp/connections", nil, bearer(owner)); r.status != http.StatusOK || !strings.Contains(string(r.body), `"id":"`+id+`"`) {
+		t.Fatalf("the owner's list = %d %s", r.status, r.body)
+	}
 
 	expect(t, h.call(t, http.MethodGet, "/v1/mcp/connections", nil, nil), http.StatusUnauthorized, "unauthorized")
 	expect(t, h.call(t, http.MethodPost, "/v1/mcp/connections", body, bearer("not-a-session")), http.StatusUnauthorized, "unauthorized")

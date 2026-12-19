@@ -486,12 +486,15 @@ func (m *MCPConnections) Create(ctx context.Context, tenant, actor uuid.UUID, in
 // archive", exactly like a revoked key. AI authorizations are not
 // assistants' connections: AIAuthorizations lists them.
 func (m *MCPConnections) List(ctx context.Context, tenant uuid.UUID) ([]MCPConnection, error) {
-	return m.ListFor(ctx, tenant, uuid.Nil)
+	return m.ListFor(ctx, tenant, uuid.Nil, true)
 }
 
 // ListFor is List as viewer sees it: each row says whether viewer marked it
-// seen (docs/mcp-enclave.md §19.22).
-func (m *MCPConnections) ListFor(ctx context.Context, tenant, viewer uuid.UUID) ([]MCPConnection, error) {
+// seen (docs/mcp-enclave.md §19.22). With all (an owner or an admin asking)
+// it is every row; otherwise only those viewer consented to, in the same
+// order: a member sees a connection, its renewals and its activity only as
+// its consenter (spec 14.2).
+func (m *MCPConnections) ListFor(ctx context.Context, tenant, viewer uuid.UUID, all bool) ([]MCPConnection, error) {
 	out := []MCPConnection{}
 	// Neither mcp_connections nor api_keys carries a row-level policy, so the
 	// WHERE is the whole of their isolation, as it is for api_keys. The
@@ -515,8 +518,8 @@ func (m *MCPConnections) ListFor(ctx context.Context, tenant, viewer uuid.UUID) 
 			          FROM mcp_connection_notices n WHERE n.connection_id = c.id AND n.event <> 'activated')
 			  FROM mcp_connections c JOIN api_keys k ON k.id = c.api_key_id
 			  LEFT JOIN users u ON u.id = c.created_by
-			 WHERE c.tenant_id = $1 AND c.kind <> 'ai'
-			 ORDER BY c.created_at DESC, c.id DESC`, tenant, viewer)
+			 WHERE c.tenant_id = $1 AND c.kind <> 'ai' AND ($3 OR c.created_by = $2)
+			 ORDER BY c.created_at DESC, c.id DESC`, tenant, viewer, all)
 		if err != nil {
 			return err
 		}

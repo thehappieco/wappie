@@ -135,7 +135,9 @@ func (h *Handler) WaitNotices() { h.notices.Wait() }
 // ---------------------------------------------------------------------------
 
 // seen marks one of the workspace's connections seen by the viewer, for the
-// new-assistant banner. Any member who may list may mark; idempotent.
+// new-assistant banner: any connection the viewer is listed, so an owner's
+// or an admin's any, a member's only their own (another person's is 404, as
+// an unknown id). Idempotent.
 func (h *Handler) seen(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
@@ -145,7 +147,7 @@ func (h *Handler) seen(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := h.Connections.MarkSeen(r.Context(), user.TenantID, user.ID, id); err != nil {
+	if err := h.Connections.MarkSeen(r.Context(), user.TenantID, user.ID, id, manager(user)); err != nil {
 		h.connectionError(w, err)
 		return
 	}

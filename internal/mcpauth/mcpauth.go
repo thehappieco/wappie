@@ -840,14 +840,16 @@ func checkCreate(w http.ResponseWriter, req createRequest) (store.CreateMCPConne
 // the console's clock.
 const maxContentLifetime = 90*24*time.Hour + time.Hour
 
-// list shows every connection of the workspace, in every status. A member
-// may look: knowing which assistants reach the archive is not a privilege.
+// list shows the connections of the workspace, in every status: every one
+// to an owner or an admin, and to anyone else only those they consented to
+// (spec 14.2: who has which assistant, its hosts and its activity are not
+// a member's to see), in the same order and shape.
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
-	rows, err := h.Connections.ListFor(r.Context(), user.TenantID, user.ID)
+	rows, err := h.Connections.ListFor(r.Context(), user.TenantID, user.ID, manager(user))
 	if err != nil {
 		h.log().Error("could not list mcp connections", "error", err)
 		fail(w, http.StatusInternalServerError, "internal", "could not list the connections")
@@ -1185,6 +1187,11 @@ func (h *Handler) readerError(w http.ResponseWriter, err error) {
 // ---------------------------------------------------------------------------
 // Plumbing, as in authapi
 // ---------------------------------------------------------------------------
+
+// manager is whether the signed-in person is an owner or an admin of the
+// workspace, who see every connection; anyone else sees their own (spec
+// 14.2). The role is the membership's, read again with every session.
+func manager(user store.User) bool { return user.Role == "owner" || user.Role == "admin" }
 
 // authenticate resolves a bearer token to a session and its account.
 func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (store.Session, store.User, bool) {
