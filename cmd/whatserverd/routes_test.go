@@ -99,6 +99,10 @@ func TestARouteKeepsItsMethodNotAllowed(t *testing.T) {
 			{http.MethodGet, "/v1/auth/login", "POST"},
 			{http.MethodHead, "/v1/mcp/token-requests", "POST"},
 			{http.MethodPost, "/.well-known/wappie", "GET, HEAD"},
+			// An owner's purge at once, beside the archive's read-only
+			// device routes, and neither of them changed by it.
+			{http.MethodGet, "/v1/devices/01a08e0e-c546-7db3-9c44-e6352636d330/purge", "POST"},
+			{http.MethodPost, "/v1/devices/01a08e0e-c546-7db3-9c44-e6352636d330/chats", "GET, HEAD"},
 		} {
 			rec := ask(h, tc.method, "https://app.wappie.thehappie.co"+tc.route)
 			if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != tc.allow {

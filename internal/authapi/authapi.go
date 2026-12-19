@@ -135,6 +135,10 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/auth/workspaces/invites", h.inviteMember)
 	mux.HandleFunc("POST /v1/auth/workspaces/accept-invite", h.acceptWorkspaceInvite)
 	mux.HandleFunc("POST /v1/auth/workspaces/session", h.workspaceSession)
+	// An owner's "delete for good now" of a deleted number (purge.go): a
+	// person's act with a step-up, so here rather than in the archive's
+	// read-only routes (internal/restapi), whose paths it shares.
+	mux.HandleFunc("POST /v1/devices/{id}/purge", h.purgeNow)
 	// The way back from a forgotten password, in two steps that share one
 	// proof: open returns the wrap, finish replaces everything.
 	mux.HandleFunc("POST /v1/auth/recover/open", h.local(false, h.recoverOpen))

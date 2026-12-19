@@ -1,0 +1,89 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"whatserver2/internal/pg"
+)
+
+// An owner's purge now (decision 0045's conditions; the console's
+// purge-number act, acts-pilot): a deleted number whose recovery is still
+// open is made due at once, and the janitor's next pass purges it with
+// PurgeDevice, in its own order and budget, and writes the purged event as
+// for any other. Nothing is deleted here: the purge is long and deletes
+// objects, so it never runs in a person's request. "Now" is therefore
+// "within about an hour": the hourly pass, at most five numbers of a
+// workspace each, a number held by a client or a logout left for the next
+// one, and none while WS_DELETED_NUMBER_PURGE=hold.
+//
+// The date only ever moves earlier (least), never later, as the operator's
+// --now moves it, and so closes the recovery at once: a recovery is
+// refused from purge_after on (Recover). The write fires 0051's and 0052's
+// devices triggers, so the snapshot and the numbers section are sent again
+// with recovery_open false.
+
+// ErrNotDeleted is a purge now of a number that is not deleted: a live one,
+// or a registration that never linked.
+var ErrNotDeleted = errors.New("store: this number is not deleted")
+
+// PurgedNow is what PurgeNow did, or found.
+type PurgedNow struct {
+	DeletedAt, PurgeAfter time.Time
+	// Already is a number whose purge was already due, or has started:
+	// nothing was written, and the answer is the same as for the first
+	// call (a retry, or a link drawn before the number fell due).
+	Already bool
+}
+
+// PurgeNow makes an excluded number due now, for an owner only, in one
+// transaction: the live owner check, which locks the workspace's row
+// first, as the deletion, the recovery and every purge transaction do (so
+// it serializes with them); the number's row, with deleted numbers
+// visible; then its purge_after brought to now, and the until of its
+// number_deleted and number_stranded notices with it, which say its purge
+// date. Anyone but an active owner of an active workspace gets
+// ErrOwnerOnly; a number this workspace does not have, another
+// workspace's included, ErrNotFound; a live one ErrNotDeleted.
+func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID) (PurgedNow, error) {
+	var out PurgedNow
+	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
+		if err := requireOwnerTx(ctx, tx, tenant, actor); err != nil {
+			return err
+		}
+		return withQuarantine(ctx, tx, func() error {
+			var deletedAt, purgeAfter *time.Time
+			var due bool
+			err := tx.QueryRow(ctx, `SELECT deleted_at, purge_after,
+				coalesce(purge_started_at IS NOT NULL OR purge_after <= clock_timestamp(), false)
+				FROM devices WHERE id = $1 FOR UPDATE`, device).Scan(&deletedAt, &purgeAfter, &due)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if deletedAt == nil || purgeAfter == nil {
+				return ErrNotDeleted
+			}
+			out.DeletedAt, out.PurgeAfter = *deletedAt, *purgeAfter
+			if due {
+				out.Already = true
+				return nil
+			}
+			if err := tx.QueryRow(ctx, `UPDATE devices SET purge_after = least(purge_after, clock_timestamp())
+				WHERE id = $1 AND deleted_at IS NOT NULL RETURNING purge_after`, device).Scan(&out.PurgeAfter); err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `UPDATE device_notices SET until = least(until, $2)
+				WHERE device_id = $1 AND kind IN ('`+NoticeNumberDeleted+`', '`+NoticeNumberStranded+`') AND until IS NOT NULL`,
+				device, out.PurgeAfter)
+			return err
+		})
+	})
+	return out, err
+}

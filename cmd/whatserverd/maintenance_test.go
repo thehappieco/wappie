@@ -213,6 +213,7 @@ func TestMaintenanceRoutes(t *testing.T) {
 		{http.MethodDelete, "/v1/auth/passkeys/x"},
 		{http.MethodPost, "/v1/auth/workspaces/storage/resume"},
 		{http.MethodPut, "/v1/auth/workspaces/devices/" + uuid.NewString() + "/permissions"},
+		{http.MethodPost, "/v1/devices/" + uuid.NewString() + "/purge"},
 		{http.MethodPost, "/v1/upload"},
 	} {
 		rec := ask(h, tc.method, "https://api.wappie.thehappie.co"+tc.route)
