@@ -30,11 +30,17 @@ import (
 //     lock.
 //  3. A recent step-up (internal/stepup), step_up_required otherwise.
 //  4. The freshness hook, RequireFresh, before the store's transaction:
-//     gated in a recorded team, never in a personal workspace (README 7.1);
-//     503 memberships_unconfirmed when the enforce flag refuses.
+//     gated in a recorded team, never in a personal workspace (README 7.1).
+//     In this release it only logs its verdict, as for a deletion and a
+//     recovery ("at observe nothing is refused", the owner's decision of
+//     2026-10-14; Members.Enforce is never set): 0045's refusal of a stale
+//     owner's purge comes with the enforce flag, which answers 503
+//     memberships_unconfirmed. Nothing here enforces it on its own, so the
+//     purge, which cannot be undone, is not the one act refused at observe.
 //  5. The store: a number the workspace does not have is not_found, a live
-//     one not_deleted, and one already due, or whose purge has started,
-//     answers as the first call did, with already true.
+//     one not_deleted, and one already due, whose purge has started, or
+//     already purged here (its purged event kept), answers as the first
+//     call did, with already true.
 func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {
 	session, user, ok := h.authenticate(w, r)
 	if !ok {

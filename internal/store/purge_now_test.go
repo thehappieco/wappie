@@ -208,8 +208,27 @@ func TestPurgeNow(t *testing.T) {
 	if events != 1 {
 		t.Fatalf("%d purged events", events)
 	}
-	// Gone: not found.
-	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, device); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("after the purge: %v, want ErrNotFound", err)
+	// Gone: done as well (conformance fix 3, the last step of the same
+	// purge), with the purged event's dates and nothing written: a retry
+	// after a lost reply, or a link drawn before the number fell due.
+	before := len(readEvents(t, w.pool, w.tenant, device))
+	gone, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, device)
+	if err != nil || !gone.Already || !gone.DeletedAt.Equal(q.DeletedAt) || !gone.PurgeAfter.Equal(purged.PurgeAfter) {
+		t.Fatalf("after the purge: %+v %v, want already with the event's dates", gone, err)
+	}
+	if after := len(readEvents(t, w.pool, w.tenant, device)); after != before {
+		t.Fatalf("an answer after the purge wrote events: %d, was %d", after, before)
+	}
+	// Still owners only once it is gone.
+	if _, err := w.devices.PurgeNow(ctx, w.tenant, admin, device); !errors.Is(err, store.ErrOwnerOnly) {
+		t.Fatalf("an admin after the purge: %v, want ErrOwnerOnly", err)
+	}
+	// Another workspace's purged number is still not found here: its
+	// purged event is that workspace's.
+	if res, err := store.PurgeDevice(ctx, w.pool, other, foreign, nil, store.PurgeOptions{Now: true}); err != nil || !res.Final {
+		t.Fatalf("the other workspace's purge: %+v %v", res, err)
+	}
+	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, foreign); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("another workspace's purged number: %v, want ErrNotFound", err)
 	}
 }

@@ -34,9 +34,9 @@ var ErrNotDeleted = errors.New("store: this number is not deleted")
 // PurgedNow is what PurgeNow did, or found.
 type PurgedNow struct {
 	DeletedAt, PurgeAfter time.Time
-	// Already is a number whose purge was already due, or has started:
-	// nothing was written, and the answer is the same as for the first
-	// call (a retry, or a link drawn before the number fell due).
+	// Already is a number whose purge was already due, has started, or
+	// has ended: nothing was written, and the answer is the same as for
+	// the first call (a retry, or a link drawn before the number fell due).
 	Already bool
 }
 
@@ -48,7 +48,10 @@ type PurgedNow struct {
 // number_deleted and number_stranded notices with it, which say its purge
 // date. Anyone but an active owner of an active workspace gets
 // ErrOwnerOnly; a number this workspace does not have, another
-// workspace's included, ErrNotFound; a live one ErrNotDeleted.
+// workspace's included, ErrNotFound; a live one ErrNotDeleted. A number
+// already purged here, its row gone but its purged event kept (the label
+// scrubbed; the event housekeeping keeps it at least 30 days), is Already
+// with that event's dates: the last step of the same purge, done.
 func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID) (PurgedNow, error) {
 	var out PurgedNow
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
@@ -62,7 +65,7 @@ func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID)
 				coalesce(purge_started_at IS NOT NULL OR purge_after <= clock_timestamp(), false)
 				FROM devices WHERE id = $1 FOR UPDATE`, device).Scan(&deletedAt, &purgeAfter, &due)
 			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
+				return purgedAlreadyTx(ctx, tx, tenant, device, &out)
 			}
 			if err != nil {
 				return err
@@ -86,4 +89,22 @@ func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID)
 		})
 	})
 	return out, err
+}
+
+// purgedAlreadyTx answers a purge now of a number whose row is gone: the
+// latest purged event of device in tenant, with its deleted_at and
+// purge_after, is Already; none is ErrNotFound (an id this workspace never
+// purged, another workspace's included).
+func purgedAlreadyTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, out *PurgedNow) error {
+	err := tx.QueryRow(ctx, `SELECT deleted_at, purge_after FROM item_events
+		WHERE tenant_id = $1 AND item_id = $2 AND type = '`+eventPurged+`'
+		ORDER BY seq DESC LIMIT 1`, tenant, device).Scan(&out.DeletedAt, &out.PurgeAfter)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	out.Already = true
+	return nil
 }

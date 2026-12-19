@@ -26,8 +26,8 @@ import (
 // recent step-up, the freshness hook (RequireFresh, the owner IfStale)
 // before the store's transaction and its refusal answered 503, then the
 // store's answers: the date brought to now, already for a number already
-// due, not_found for another workspace's number or an unknown id, and
-// not_deleted for a live one. No refusal moves the date.
+// due or already purged, not_found for another workspace's number or an
+// unknown id, and not_deleted for a live one. No refusal moves the date.
 
 type purgeAnswer struct {
 	Code       string    `json:"code"`
@@ -199,5 +199,16 @@ func TestPurgeNowRoute(t *testing.T) {
 	code, again := purgeRequest(t, h, token, device.String())
 	if code != http.StatusOK || !again.Already || !again.PurgeAfter.Equal(got.PurgeAfter) || !again.DeletedAt.Equal(got.DeletedAt) {
 		t.Fatalf("again: %d %+v, first %+v", code, again, got)
+	}
+
+	// Purged by the janitor, its row gone: done as well, with the dates of
+	// its purged event (conformance fix 3; a retry after a lost reply).
+	if res, err := store.PurgeDevice(ctx, h.pool, h.tenant, device, nil, store.PurgeOptions{}); err != nil || !res.Final {
+		t.Fatalf("the janitor's purge: %+v %v", res, err)
+	}
+	code, gone := purgeRequest(t, h, token, device.String())
+	if code != http.StatusOK || !gone.Already || gone.DeviceID != device.String() ||
+		!gone.PurgeAfter.Equal(got.PurgeAfter) || !gone.DeletedAt.Equal(got.DeletedAt) {
+		t.Fatalf("after the purge: %d %+v, first %+v", code, gone, got)
 	}
 }
