@@ -165,7 +165,7 @@ func TestIntegrationsRows(t *testing.T) {
 			t.Errorf("row %d: %+v, want %+v", i, row, w)
 			continue
 		}
-		if (row.EndedAt == nil) != (w.endedAt == nil) || w.endedAt != nil && !row.EndedAt.Time.Equal(*w.endedAt) {
+		if (row.EndedAt == nil) != (w.endedAt == nil) || w.endedAt != nil && !row.EndedAt.Equal(*w.endedAt) {
 			t.Errorf("row %d's ended_at: %v, want %v", i, row.EndedAt, w.endedAt)
 		}
 		switch {
@@ -488,7 +488,7 @@ func TestIntegrationsCarryNothingForbidden(t *testing.T) {
 	read.Keys = append(read.Keys,
 		store.ContractProviderKey{ID: uuid.New(), Provider: "anthropic", Label: secretLabel, CreatedAt: now},
 		store.ContractProviderKey{ID: uuid.New(), Provider: "openai", Label: uuid.NewString(), CreatedAt: now},
-		store.ContractProviderKey{ID: uuid.New(), Provider: "openai", Label: "Chave​ de teste", CreatedAt: now})
+		store.ContractProviderKey{ID: uuid.New(), Provider: "openai", Label: "Chave\u200b de teste", CreatedAt: now})
 	doc, _, why, _ := integrationsSection(read, store.SettingsOn, store.AssistantsOn, AssistantsConfig{})
 	if why != "" {
 		t.Fatal(why)

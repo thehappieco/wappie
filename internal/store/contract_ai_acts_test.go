@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	kc "github.com/thehappieco/kit/contract"
 
 	"whatserver2/internal/store"
@@ -19,13 +20,16 @@ import (
 
 // aiCommand takes a command of an AI kind by sub in the team, with no
 // result yet.
-func (w *actWorld) aiCommand(t *testing.T, kind string, user, sub uuid.UUID) store.ContractRun {
+func (w *actWorld) aiCommand(ctx context.Context, t *testing.T, kind string, user, sub uuid.UUID) store.ContractRun {
 	t.Helper()
 	w.cseq++
 	id := uuid.New()
-	w.execOne(t, `INSERT INTO contract_commands (id, generation, cseq, workspace_id, wseq, kind, section, actor, issued_at,
-		body, body_key, signed_at) VALUES ($1, $2, $3, $4, $5, $6, 'integrations', $7, clock_timestamp(), '{}', $8, clock_timestamp())`,
-		id, w.gen, w.cseq, w.tenant, w.cseq, kind, sub, make([]byte, 32))
+	inTenantTx(ctx, t, w.pool, w.tenant, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO contract_commands (id, generation, cseq, workspace_id, wseq, kind, section, actor, issued_at,
+			body, body_key, signed_at) VALUES ($1, $2, $3, $4, $5, $6, 'integrations', $7, clock_timestamp(), '{}', $8, clock_timestamp())`,
+			id, w.gen, w.cseq, w.tenant, w.cseq, kind, sub, make([]byte, 32))
+		return err
+	})
 	return store.ContractRun{ID: id, Workspace: w.tenant, Sub: sub, User: user}
 }
 
@@ -40,21 +44,29 @@ func (w *actWorld) ownerSub(t *testing.T) uuid.UUID {
 
 // aiLater makes the team's numbers and integrations sections and its
 // snapshot due in an hour, so an act's due shows.
-func (w *actWorld) aiLater(t *testing.T) {
+func (w *actWorld) aiLater(ctx context.Context, t *testing.T) {
 	t.Helper()
-	w.later(t)
-	if _, err := w.pool.Exec(context.Background(), `UPDATE contract_sections SET due_at = clock_timestamp() + interval '1 hour'
-		WHERE workspace_id = $1 AND section = 'integrations'`, w.tenant); err != nil {
-		t.Fatal(err)
-	}
+	inTenantTx(ctx, t, w.pool, w.tenant, func(tx pgx.Tx) error {
+		for _, q := range []string{
+			`UPDATE contract_sections SET due_at = clock_timestamp() + interval '1 hour' WHERE workspace_id = $1 AND section IN ('numbers', 'integrations')`,
+			`UPDATE contract_workspaces SET snapshot_due_at = clock_timestamp() + interval '1 hour' WHERE workspace_id = $1`,
+		} {
+			if tag, err := tx.Exec(ctx, q, w.tenant); err != nil {
+				return err
+			} else if tag.RowsAffected() == 0 {
+				return errors.New("the statement changed no row")
+			}
+		}
+		return nil
+	})
 }
 
 // integrationsDueNow reports whether the team's integrations section is
 // due now.
-func (w *actWorld) integrationsDueNow(t *testing.T) bool {
+func (w *actWorld) integrationsDueNow(ctx context.Context, t *testing.T) bool {
 	t.Helper()
 	var due bool
-	if err := w.pool.QueryRow(context.Background(), `SELECT due_at <= clock_timestamp() FROM contract_sections
+	if err := w.pool.QueryRow(ctx, `SELECT due_at <= clock_timestamp() FROM contract_sections
 		WHERE workspace_id = $1 AND section = 'integrations'`, w.tenant).Scan(&due); err != nil {
 		t.Fatal(err)
 	}
@@ -71,10 +83,10 @@ type aiState struct {
 	revoked *time.Time
 }
 
-func (w *actWorld) aiState(t *testing.T, id uuid.UUID) aiState {
+func (w *actWorld) aiState(ctx context.Context, t *testing.T, id uuid.UUID) aiState {
 	t.Helper()
 	var s aiState
-	if err := w.pool.QueryRow(context.Background(), `SELECT status, coalesce(revoke_reason, ''), ai_paused_at, ai_off, ai_cap_tokens, revoked_at
+	if err := w.pool.QueryRow(ctx, `SELECT status, coalesce(revoke_reason, ''), ai_paused_at, ai_off, ai_cap_tokens, revoked_at
 		FROM mcp_connections WHERE id = $1`, id).Scan(&s.status, &s.reason, &s.paused, &s.off, &s.capTo, &s.revoked); err != nil {
 		t.Fatal(err)
 	}
@@ -96,15 +108,22 @@ func TestAIActs(t *testing.T) {
 	// both sides nor the creator.
 	halfAdmin, halfSub := w.actor(t, "admin", "member")
 	gone := uuid.New()
+	// The provider keys' world, made here on the world's own context: a
+	// second AI integration naming the owner's keys, and a person whose
+	// key the document does not name.
+	live, _ := w.connect(t, w.owner, store.KindAI, w.shared)
+	keys := w.aiKeysOf(t, w.owner)
+	other, otherSub := w.actor(t, "member", "")
+	theirs := w.aiKeysOf(t, other)
 
 	narrow := func(user, sub, id uuid.UUID, n store.AINarrow) store.ContractAct {
 		t.Helper()
-		w.aiLater(t)
-		act, err := w.c.RunAIIntegrationNarrow(ctx, w.aiCommand(t, kc.OpAIIntegrationNarrow, user, sub), id, n)
+		w.aiLater(ctx, t)
+		act, err := w.c.RunAIIntegrationNarrow(ctx, w.aiCommand(ctx, t, kc.OpAIIntegrationNarrow, user, sub), id, n)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !w.integrationsDueNow(t) {
+		if !w.integrationsDueNow(ctx, t) {
 			t.Fatal("the integrations section is not due after a narrowing")
 		}
 		return act
@@ -113,16 +132,16 @@ func TestAIActs(t *testing.T) {
 
 	t.Run("params the kit refused", func(t *testing.T) {
 		for _, n := range []store.AINarrow{{}, {CapSet: true}, {Pause: true, Function: "audio"}, {Function: "fax"}, {CapSet: true, Cap: -1}} {
-			if _, err := w.c.RunAIIntegrationNarrow(ctx, w.aiCommand(t, kc.OpAIIntegrationNarrow, w.owner, ownerSub), conn, n); !errors.Is(err, store.ErrInvalidNarrow) {
+			if _, err := w.c.RunAIIntegrationNarrow(ctx, w.aiCommand(ctx, t, kc.OpAIIntegrationNarrow, w.owner, ownerSub), conn, n); !errors.Is(err, store.ErrInvalidNarrow) {
 				t.Errorf("%+v: %v", n, err)
 			}
 		}
 	})
 	t.Run("gone is done", func(t *testing.T) {
 		ranAct(t, "narrow of no row", narrow(member, memberSub, gone, store.AINarrow{Pause: true}), nil)
-		act, _, err := w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(t, kc.OpAIIntegrationRevoke, member, memberSub), gone, true)
+		act, _, err := w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(ctx, t, kc.OpAIIntegrationRevoke, member, memberSub), gone, true)
 		ranAct(t, "revoke of no row", act, err)
-		act, ended, err := w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(t, kc.OpAIProviderKeyDelete, member, memberSub), gone)
+		act, ended, err := w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(ctx, t, kc.OpAIProviderKeyDelete, member, memberSub), gone)
 		ranAct(t, "key delete of no key", act, err)
 		if len(ended) != 0 {
 			t.Fatalf("ended %v", ended)
@@ -130,18 +149,18 @@ func TestAIActs(t *testing.T) {
 	})
 	t.Run("another kind is not found", func(t *testing.T) {
 		refusedWith(t, "narrow of a metadata connection", narrow(w.owner, ownerSub, meta, store.AINarrow{Pause: true}), nil, kc.CodeNotFound)
-		act, _, err := w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(t, kc.OpAIIntegrationRevoke, w.owner, ownerSub), meta, false)
+		act, _, err := w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(ctx, t, kc.OpAIIntegrationRevoke, w.owner, ownerSub), meta, false)
 		refusedWith(t, "revoke of a metadata connection", act, err, kc.CodeNotFound)
-		if s := w.aiState(t, meta); s.status != "active" {
+		if s := w.aiState(ctx, t, meta); s.status != "active" {
 			t.Fatalf("the metadata connection: %+v", s)
 		}
 	})
 	t.Run("roles", func(t *testing.T) {
 		refusedWith(t, "a member who did not create it", narrow(member, memberSub, conn, store.AINarrow{Pause: true}), nil, kc.CodeNotAuthorized)
 		refusedWith(t, "an admin the document calls member", narrow(halfAdmin, halfSub, conn, store.AINarrow{Pause: true}), nil, kc.CodeNotAuthorized)
-		act, _, err := w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(t, kc.OpAIIntegrationRevoke, member, memberSub), conn, false)
+		act, _, err := w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(ctx, t, kc.OpAIIntegrationRevoke, member, memberSub), conn, false)
 		refusedWith(t, "a member's revoke", act, err, kc.CodeNotAuthorized)
-		if s := w.aiState(t, conn); s.paused != nil || s.status != "active" {
+		if s := w.aiState(ctx, t, conn); s.paused != nil || s.status != "active" {
 			t.Fatalf("a refusal wrote: %+v", s)
 		}
 	})
@@ -150,16 +169,16 @@ func TestAIActs(t *testing.T) {
 		// nothing.
 		ranAct(t, "a cap above the budget", narrow(admin, adminSub, conn, capOf(6_000_000)), nil)
 		ranAct(t, "a cap at the budget", narrow(admin, adminSub, conn, capOf(5_000_000)), nil)
-		if s := w.aiState(t, conn); s.capTo != nil {
+		if s := w.aiState(ctx, t, conn); s.capTo != nil {
 			t.Fatalf("a cap at or above the budget was written: %d", *s.capTo)
 		}
 		ranAct(t, "a cap below it", narrow(admin, adminSub, conn, capOf(1000)), nil)
 		ranAct(t, "a higher cap after", narrow(admin, adminSub, conn, capOf(2000)), nil)
-		if s := w.aiState(t, conn); s.capTo == nil || *s.capTo != 1000 {
+		if s := w.aiState(ctx, t, conn); s.capTo == nil || *s.capTo != 1000 {
 			t.Fatalf("the cap: %v", s.capTo)
 		}
 		ranAct(t, "the least cap", narrow(w.owner, ownerSub, conn, capOf(1)), nil)
-		if s := w.aiState(t, conn); s.capTo == nil || *s.capTo != 1 {
+		if s := w.aiState(ctx, t, conn); s.capTo == nil || *s.capTo != 1 {
 			t.Fatalf("the cap: %v", s.capTo)
 		}
 	})
@@ -167,27 +186,27 @@ func TestAIActs(t *testing.T) {
 		ranAct(t, "document off", narrow(w.owner, ownerSub, conn, store.AINarrow{Function: "document"}), nil)
 		ranAct(t, "audio off", narrow(w.owner, ownerSub, conn, store.AINarrow{Function: "audio"}), nil)
 		ranAct(t, "audio off again", narrow(w.owner, ownerSub, conn, store.AINarrow{Function: "audio"}), nil)
-		if s := w.aiState(t, conn); !slices.Equal(s.off, []string{"audio", "document"}) {
+		if s := w.aiState(ctx, t, conn); !slices.Equal(s.off, []string{"audio", "document"}) {
 			t.Fatalf("off: %v", s.off)
 		}
 		ranAct(t, "the pause", narrow(w.owner, ownerSub, conn, store.AINarrow{Pause: true}), nil)
-		first := w.aiState(t, conn).paused
+		first := w.aiState(ctx, t, conn).paused
 		ranAct(t, "the pause again", narrow(admin, adminSub, conn, store.AINarrow{Pause: true}), nil)
-		if again := w.aiState(t, conn).paused; first == nil || again == nil || !again.Equal(*first) {
+		if again := w.aiState(ctx, t, conn).paused; first == nil || again == nil || !again.Equal(*first) {
 			t.Fatalf("the pause's time: %v then %v", first, again)
 		}
 	})
 	t.Run("revoke, then ended is done", func(t *testing.T) {
-		w.aiLater(t)
-		act, ended, err := w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(t, kc.OpAIIntegrationRevoke, admin, adminSub), conn, true)
+		w.aiLater(ctx, t)
+		act, ended, err := w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(ctx, t, kc.OpAIIntegrationRevoke, admin, adminSub), conn, true)
 		ranAct(t, "revoke", act, err)
-		if len(ended) != 1 || ended[0].ID != conn.String() || ended[0].Reader != "enclave" || !w.integrationsDueNow(t) {
+		if len(ended) != 1 || ended[0].ID != conn.String() || ended[0].Reader != "enclave" || !w.integrationsDueNow(ctx, t) {
 			t.Fatalf("ended %v", ended)
 		}
-		if s := w.aiState(t, conn); s.status != "revoked" || s.reason != store.ReasonConsole || s.revoked == nil {
+		if s := w.aiState(ctx, t, conn); s.status != "revoked" || s.reason != store.ReasonConsole || s.revoked == nil {
 			t.Fatalf("after the revoke: %+v", s)
 		}
-		act, ended, err = w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(t, kc.OpAIIntegrationRevoke, admin, adminSub), conn, true)
+		act, ended, err = w.c.RunAIIntegrationRevoke(ctx, w.aiCommand(ctx, t, kc.OpAIIntegrationRevoke, admin, adminSub), conn, true)
 		ranAct(t, "revoke again", act, err)
 		if len(ended) != 0 {
 			t.Fatalf("ended again: %v", ended)
@@ -195,40 +214,41 @@ func TestAIActs(t *testing.T) {
 		// The role is judged before "ended counts as done".
 		refusedWith(t, "a member on an ended one", narrow(member, memberSub, conn, capOf(10)), nil, kc.CodeNotAuthorized)
 		ranAct(t, "a narrowing of an ended one", narrow(w.owner, ownerSub, conn, capOf(10)), nil)
-		if s := w.aiState(t, conn); s.capTo == nil || *s.capTo != 1 {
+		if s := w.aiState(ctx, t, conn); s.capTo == nil || *s.capTo != 1 {
 			t.Fatalf("an ended one's cap was written: %v", s.capTo)
 		}
 	})
 	t.Run("provider keys", func(t *testing.T) {
-		live, _ := w.connect(t, w.owner, store.KindAI, w.shared)
-		keys := w.aiKeysOf(t, w.owner)
 		// Another person's key: not_authorized, deleted or not (P7).
-		act, _, err := w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(t, kc.OpAIProviderKeyDelete, admin, adminSub), keys["google"])
+		act, _, err := w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(ctx, t, kc.OpAIProviderKeyDelete, admin, adminSub), keys["google"])
 		refusedWith(t, "an admin on the owner's key", act, err, kc.CodeNotAuthorized)
-		w.aiLater(t)
-		act, ended, err := w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(t, kc.OpAIProviderKeyDelete, w.owner, ownerSub), keys["google"])
+		w.aiLater(ctx, t)
+		act, ended, err := w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(ctx, t, kc.OpAIProviderKeyDelete, w.owner, ownerSub), keys["google"])
 		ranAct(t, "the owner's delete", act, err)
-		if len(ended) != 1 || ended[0].ID != live || !w.integrationsDueNow(t) {
+		if len(ended) != 1 || ended[0].ID != live || !w.integrationsDueNow(ctx, t) {
 			t.Fatalf("ended %v", ended)
 		}
-		if s := w.aiState(t, uuid.MustParse(live)); s.status != "revoked" || s.reason != store.ReasonAIKeyDeleted {
+		if s := w.aiState(ctx, t, uuid.MustParse(live)); s.status != "revoked" || s.reason != store.ReasonAIKeyDeleted {
 			t.Fatalf("the integration naming it: %+v", s)
 		}
-		act, ended, err = w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(t, kc.OpAIProviderKeyDelete, w.owner, ownerSub), keys["google"])
+		act, ended, err = w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(ctx, t, kc.OpAIProviderKeyDelete, w.owner, ownerSub), keys["google"])
 		ranAct(t, "the owner's delete again", act, err)
 		if len(ended) != 0 {
 			t.Fatalf("ended again: %v", ended)
 		}
-		act, _, err = w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(t, kc.OpAIProviderKeyDelete, admin, adminSub), keys["google"])
+		act, _, err = w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(ctx, t, kc.OpAIProviderKeyDelete, admin, adminSub), keys["google"])
 		refusedWith(t, "an admin on the owner's deleted key", act, err, kc.CodeNotAuthorized)
 		// Its owner with no role in the document may not.
-		other, otherSub := w.actor(t, "member", "")
-		theirs := w.aiKeysOf(t, other)
-		act, _, err = w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(t, kc.OpAIProviderKeyDelete, other, otherSub), theirs["anthropic"])
+		act, _, err = w.c.RunAIProviderKeyDelete(ctx, w.aiCommand(ctx, t, kc.OpAIProviderKeyDelete, other, otherSub), theirs["anthropic"])
 		refusedWith(t, "an owner of the key the document does not name", act, err, kc.CodeNotAuthorized)
+		// ai_keychain is under the tenant's row security: read it in the
+		// team.
 		var deleted bool
-		if err := w.pool.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM ai_keychain WHERE id = $1`, theirs["anthropic"]).Scan(&deleted); err != nil || deleted {
-			t.Fatalf("a refused delete deleted it: %v %v", deleted, err)
+		inTenantTx(ctx, t, w.pool, w.tenant, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM ai_keychain WHERE id = $1`, theirs["anthropic"]).Scan(&deleted)
+		})
+		if deleted {
+			t.Fatal("a refused delete deleted it")
 		}
 	})
 	// Every result was written in its act's transaction, at a seq; the
