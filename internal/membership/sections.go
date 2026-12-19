@@ -38,9 +38,9 @@ import (
 // Cloud's kinds within seconds.
 
 // rendered are the sections this binary sends. The sender picks only
-// their rows, so a row a later binary added (mcp) never holds it in a loop
-// after a rollback (DS25).
-var rendered = []string{kc.SectionNumbers, kc.SectionInstallations, kc.SectionIntegrations}
+// their rows, so a row of a section a later binary adds never holds it in
+// a loop after a rollback (DS25).
+var rendered = []string{kc.SectionNumbers, kc.SectionInstallations, kc.SectionIntegrations, kc.SectionMCP}
 
 // Renders reports whether this binary sends section: contract settings
 // status --check owes nothing of a row it never sends.
@@ -345,6 +345,8 @@ func (s *sectionSender) send(ctx context.Context, next store.ContractSectionDue)
 		return s.sendInstallations(ctx, next)
 	case kc.SectionIntegrations:
 		return s.sendIntegrations(ctx, next)
+	case kc.SectionMCP:
+		return s.sendMCP(ctx, next)
 	}
 	sw := s.sw
 	l, m := sw.l, sw.l.Members
@@ -574,6 +576,79 @@ func (s *sectionSender) sendIntegrations(ctx context.Context, next store.Contrac
 	return stored
 }
 
+// sendMCP measures one workspace's mcp section (R5; store.MCPOf), renders
+// it (mcpSection), checks it, sends it and records what the platform
+// answered, as sendIntegrations does the integrations section's: one the
+// kit would refuse is recorded local_invalid, never sent, with one ERROR
+// per run; rows left out, and seers with no sub, are one ERROR per run
+// each. It reports false when no outcome could be stored, and the section
+// is due as it was.
+func (s *sectionSender) sendMCP(ctx context.Context, next store.ContractSectionDue) bool {
+	sw := s.sw
+	l, m := sw.l, sw.l.Members
+	c, ws := m.Contract, next.Workspace
+	read, ok, err := c.MCPOf(ctx, ws)
+	switch {
+	case err != nil:
+		if ctx.Err() != nil {
+			return true
+		}
+		l.log().Warn("contract: could not read a workspace's mcp section", "workspace", ws, "error", err)
+		_, stored := s.record(ctx, ws, store.SectionMCP, next.Seq, next.DueAt, store.SnapshotFailed, "database")
+		return stored
+	case !ok:
+		// Parked meanwhile, or no snapshot numbered yet: nothing goes.
+		return true
+	}
+	doc, dropped, seers, why, rule := mcpSection(read, sw.mode(), sw.assistants(), sw.cfg.Assistants)
+	if why != "" {
+		class := "local_invalid:" + why
+		rec, stored := s.record(ctx, ws, store.SectionMCP, read.Seq, read.MeasuredAt, store.SnapshotFailed, class)
+		if stored && rec.Recorded && rec.Before != class {
+			attrs := []any{"workspace", ws, "reason", why, "connections", len(read.Connections), "activity", len(read.Activity)}
+			if rule != nil {
+				attrs = append(attrs, "rule", rule.Error())
+			}
+			l.log().Error("contract: a workspace's mcp section is not sent: Wappie would not send it", attrs...)
+			if err := c.RecordError(ctx, store.ContractErrorSectionInvalid); err != nil && ctx.Err() == nil {
+				l.log().Warn("contract: could not record an ERROR", "error", err)
+			}
+		}
+		return stored
+	}
+	s.droppedRows(ctx, ws, kc.SectionMCP, dropped)
+	s.droppedRows(ctx, ws, mcpSeers, seers)
+	err = m.Client.PutSettings(ctx, doc)
+	if ctx.Err() != nil {
+		// The leader is stopping: the next sends again at its start.
+		return true
+	}
+	outcome, class := snapshotResult(err)
+	rec, stored := s.record(ctx, ws, store.SectionMCP, read.Seq, read.MeasuredAt, outcome, class)
+	switch {
+	case !rec.Recorded:
+	case outcome == store.SnapshotAccepted:
+		l.log().Debug("contract: mcp section accepted", "workspace", ws, "seq", read.Seq,
+			"connections", len(read.Connections), "accepts", len(doc.Accepts))
+	case rec.Parked:
+		attrs := []any{"workspace", ws, "class", class}
+		if rec.NotFoundSince != nil {
+			attrs = append(attrs, "not_found_since", rec.NotFoundSince.UTC().Format(time.RFC3339))
+		}
+		l.log().Error("contract: a workspace's mcp section is parked", attrs...)
+		if err := c.RecordError(ctx, store.ContractErrorSectionParked); err != nil && ctx.Err() == nil {
+			l.log().Warn("contract: could not record an ERROR", "error", err)
+		}
+	default:
+		if time.Since(s.warned) >= warnEvery {
+			s.warned = time.Now()
+			l.log().Warn("contract: an mcp section was not accepted",
+				append([]any{"workspace", ws, "tries", rec.Tries}, callAttrs(err)...)...)
+		}
+	}
+	return stored
+}
+
 // installationsDoc is read's installations section as the leader sends
 // it: Wappie Cloud's producer, no snapshot_seq, the data as Cloud
 // rendered it, and accepts Cloud's only for its document in the mode on
@@ -588,10 +663,16 @@ func installationsDoc(read store.ContractCloudSection, mode string) kc.SettingsD
 		MeasuredAt: kc.T(read.MeasuredAt), Truncated: read.Truncated, Accepts: accepts, Data: read.Data}
 }
 
+// mcpSeers is droppedRows' key for the connections of an mcp section
+// whose seers with no sub it leaves out (the platform's P6), apart from
+// its rows the wire refuses.
+const mcpSeers = kc.SectionMCP + "/seen_by"
+
 // droppedRows logs at ERROR, once per run for the same rows, and records
 // for --check, the rows a section of ws leaves out because the wire refuses
 // them: a bug of Wappie's, never a row of the database (numbersSection,
-// integrationsSection).
+// integrationsSection, mcpSection; for mcpSeers, the connections whose
+// seers with no sub it leaves out).
 func (s *sectionSender) droppedRows(ctx context.Context, ws uuid.UUID, section string, dropped []uuid.UUID) {
 	at := section + "/" + ws.String()
 	if len(dropped) == 0 {
@@ -607,11 +688,17 @@ func (s *sectionSender) droppedRows(ctx context.Context, ws uuid.UUID, section s
 	}
 	s.dropped[at] = key
 	l := s.sw.l
-	msg := "contract: a workspace's numbers section leaves out rows the wire refuses: it goes truncated"
-	if section == kc.SectionIntegrations {
-		msg = "contract: a workspace's integrations section leaves out rows the wire refuses: it goes truncated"
+	attrs := []any{"workspace", ws, "rows", len(dropped), "first", dropped[0]}
+	switch section {
+	case kc.SectionIntegrations:
+		l.log().Error("contract: a workspace's integrations section leaves out rows the wire refuses: it goes truncated", attrs...)
+	case kc.SectionMCP:
+		l.log().Error("contract: a workspace's mcp section leaves out rows the wire refuses: it goes truncated", attrs...)
+	case mcpSeers:
+		l.log().Error("contract: a workspace's mcp section leaves out who saw a connection with no sub: it goes truncated", attrs...)
+	default:
+		l.log().Error("contract: a workspace's numbers section leaves out rows the wire refuses: it goes truncated", attrs...)
 	}
-	l.log().Error(msg, "workspace", ws, "rows", len(dropped), "first", dropped[0])
 	if err := l.Members.Contract.RecordError(ctx, store.ContractErrorSectionInvalid); err != nil && ctx.Err() == nil {
 		l.log().Warn("contract: could not record an ERROR", "error", err)
 	}

@@ -86,14 +86,14 @@ func TestContractAssistantsCommand(t *testing.T) {
 
 	ws := uuid.New()
 	execSQL(t, pool, `INSERT INTO contract_workspaces (workspace_id, kind, named_at, status) VALUES ($1, 'team', clock_timestamp(), 'open')`, ws)
-	// Old and failing: the mcp one is owed nothing, as this binary never
-	// sends it; the integrations one (R4) is sent. Each was accepted once.
+	// Old and failing: both are sent (R4's integrations, R5's mcp), and
+	// owed nothing while settings are off. Each was accepted once.
 	execSQL(t, pool, `UPDATE contract_sections SET ok_at = clock_timestamp() - interval '3 hours', error = 'refused:unavailable', tries = 3
 		WHERE workspace_id = $1 AND section IN ('integrations', 'mcp')`, ws)
 	out, findings, _ := assistantsRun(t, c)
 	if len(findings) != 0 || !strings.Contains(out, "assistants: off") ||
 		!strings.Contains(out, "assistants: integrations sections 1 (sent; 1 accepted, 0 parked, 0 local_invalid)") ||
-		!strings.Contains(out, "assistants: mcp sections 1 (not sent by this binary; 1 accepted, 0 parked, 0 local_invalid)") ||
+		!strings.Contains(out, "assistants: mcp sections 1 (sent; 1 accepted, 0 parked, 0 local_invalid)") ||
 		!strings.Contains(out, "assistants: ai.* and mcp.* commands delivered again and open 0") {
 		t.Fatalf("status, nothing open:\n%s", out)
 	}
@@ -156,10 +156,10 @@ func TestContractAssistantsCommand(t *testing.T) {
 }
 
 // TestAssistantsSectionsOwed: while settings are followed, the stale
-// finding owes the integrations section whatever the assistants switch
-// (the leader sends it with accepts [] while off, and the release's checks
-// wait for it accepted so), and never the mcp section, which this binary
-// does not send; neither is owed once accepted within the hour.
+// finding owes the integrations and mcp sections whatever the assistants
+// switch (the leader sends both with accepts [] while off, and the
+// release's checks wait for them accepted so); neither is owed once
+// accepted within the hour.
 func TestAssistantsSectionsOwed(t *testing.T) {
 	pool := pgtest.Fresh(t, migrate.Run)
 	ctx := context.Background()
@@ -182,16 +182,21 @@ func TestAssistantsSectionsOwed(t *testing.T) {
 			}
 		}
 		_, findings, _ := settingsRun(t, c)
-		if !has(findings, stale(store.SectionIntegrations)) || has(findings, stale(store.SectionMCP)) || has(findings, stale(store.SectionNumbers)) {
+		if !has(findings, stale(store.SectionIntegrations)) || !has(findings, stale(store.SectionMCP)) || has(findings, stale(store.SectionNumbers)) {
 			t.Fatalf("assistants %s, the integrations and mcp sections 3 hours old: %v", mode, findings)
 		}
-		if _, all, _ := statusRun(t, c, config.Contract{}); !has(all, stale(store.SectionIntegrations)) || has(all, stale(store.SectionMCP)) {
+		if _, all, _ := statusRun(t, c, config.Contract{}); !has(all, stale(store.SectionIntegrations)) || !has(all, stale(store.SectionMCP)) {
 			t.Fatalf("contract status --check, assistants %s: %v", mode, all)
 		}
 	}
 	execSQL(t, pool, `UPDATE contract_sections SET ok_at = clock_timestamp() - interval '59 minutes' WHERE workspace_id = $1
 		AND section = 'integrations'`, ws)
-	if _, findings, _ := settingsRun(t, c); has(findings, "workspace "+ws.String()+" has no ") {
+	if _, findings, _ := settingsRun(t, c); has(findings, stale(store.SectionIntegrations)) || !has(findings, stale(store.SectionMCP)) {
 		t.Fatalf("the integrations section accepted 59 minutes ago: %v", findings)
+	}
+	execSQL(t, pool, `UPDATE contract_sections SET ok_at = clock_timestamp() - interval '59 minutes' WHERE workspace_id = $1
+		AND section = 'mcp'`, ws)
+	if _, findings, _ := settingsRun(t, c); has(findings, "workspace "+ws.String()+" has no ") {
+		t.Fatalf("both sections accepted 59 minutes ago: %v", findings)
 	}
 }

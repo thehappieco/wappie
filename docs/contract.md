@@ -787,9 +787,10 @@ every recorded workspace whose snapshot is numbered, a parked snapshot's
 included: its own `not_found` run and park stand for it, and a snapshot
 Wappie's check refused does not hold back a section the platform takes.
 A binary sends only the sections it renders (`numbers`, since R7
-`installations` of Wappie Cloud's documents, and since R4 `integrations`):
-a row of another section, which a later binary added (`mcp`), is never
-picked, so after a rollback the older binary never loops on it (DS25).
+`installations` of Wappie Cloud's documents, since R4 `integrations` and
+since R5 `mcp`): a row of another section, which a later binary adds, is
+never picked, so after a rollback the older binary never loops on it
+(DS25).
 
 ### Wappie Cloud's installations section
 
@@ -990,6 +991,57 @@ the call's limit empties its larger list, then the other, with
 `local_invalid:<why>` and logged at ERROR once per run, never sent. Its
 cadence and outcomes are the numbers section's, made due by 0056's
 triggers and by every AI act ([the assistants switch](#the-assistants-switch)).
+
+### The mcp section
+
+R5 (the spec's 14.2 `mcp` section, the kit's `MCPSettings`; the plan's
+3.2 and 3.3). Each recorded platform workspace's assistants
+(`PUT /contract/v1/workspaces/{id}/settings/mcp`), measured in its own
+transaction after it takes its `state_seq` on the workspace's one clock,
+as the numbers section is (`Contract.MCPOf`): an act that holds the
+record makes the measure wait and run again at a higher seq, and the
+switches are read from the database, never from a process's cache, so a
+section at or above a switch's result shows it. The section carries
+every connection, seer, renewal waiting and old local token, unfiltered;
+the platform narrows them before a person sees them (owners and admins
+see the section, every member its switches, a consenter their own
+connections and activity), and Wappie checks every command again. A
+person is a sub or `null`; no row carries an e-mail, a key or its prefix,
+a client's id, a redirect URL, a chat or a push name.
+
+| Member | From |
+|---|---|
+| `state_seq`, `snapshot_seq`, `measured_at`, `accepts` | as the integrations section's; `accepts` the `mcp.*` kinds this binary runs, only in `on` with the assistants switch on |
+| `truncated` | a list that says who or what has access over its bound (`connections` over 500, a connection's `items` over 1000, `renewals_waiting` over 5000, `legacy_tokens` over 200) goes `[]` with `truncated`, never cut; `activity` over 5000 keeps its newest days and a connection's `seen_by` over 5000 its first, with `truncated`; a row left out, below, too |
+| `switches[]` | the four, `text`, `attachments`, `drafts`, `ai`: `set` the workspace's own `tenants.mcp_text`, `mcp_media`, `mcp_send`, `mcp_ai` (`null` while unset); `default` `WS_MCP_WORKSPACE_DEFAULT`; `operator` `allow` while the connector is on, the workspace not on `WS_MCP_DENY_TENANTS` and the switch's own kill switch on (`WS_MCP_CONTENT_ENABLED`, `WS_MCP_MEDIA_ENABLED`, `WS_MCP_SEND_ENABLED`, `WS_AI_ENABLED`), else `deny`; `effective` exactly Wappie's connector's gate (`mcpview.Effective`: the enclave reader's workspaces included, attachments and drafts riding on text, AI on attachments); `token_effective`, for text and attachments only, the switch (or the default) under the deny list alone, attachments riding on text; `changeable` while `operator` is `allow` |
+| `switched_at`, `switched_by` | `tenants.mcp_switched_at` and the sub of `mcp_switched_by` (`null` with none, and only beside a time) |
+| `server_allows` | `[]` with the connector off; else, in the kit's order: `metadata` (the hosted reader listed, or the enclave reader admits the workspace), `verified_reader` (the enclave reader admits it), `untested_clients` (`WS_MCP_CIMD_MODE=any`), `untested_text` (that, and the new-assistant e-mail can go), `own_chat_notes` (Wappie's own-chat gate: content, sending and own-chat on, the workspace not denied and the enclave reader's); never `direct_send` |
+| `connections[]` | every `mcp_connections` row of another kind than `ai` live at the measure, or ended within 90 days of it (a revoked one at its `revoked_at`, any other at its deadline; an older one is left out with no `truncated`), newest first |
+| `connections[].status` | as stored, but an active or reseal one past its deadline is `expired`, as Wappie's own list shows it before the janitor writes it; `ended_at` and `end_reason` only beside `revoked` and `expired`, as the integrations section's |
+| `connections[].tier`, `verified_host`, `main_domain` | the limits tier its trust, locality and client give; the client's verified host, for a legacy row its redirect host allowlisted at consent (`WS_MCP_REDIRECT_HOSTS`), none for a token; `main_domain` the client host's registrable domain, `null` for a legacy row or a token |
+| `connections[].name`, `calls_itself` | what `label.Name` lets leave of the stored client name and the name the client gave itself, else `null` |
+| `connections[].consent`, `history_days`, `items`, `send_paused` | its consent (`text` for a content connection, `attachments`, `send` its send mode or `off`, `own_chat`, `groups`), its history window (`null` for none), the numbers its key is restricted to, and its sending pause |
+| `connections[]` times, `budget_hits`, `consenter`, `seen_by` | `created_at`, `activated_at`, `first_used_at`, `last_used_at` (its last status check), `expires_at`; each limit's latest hit; the sub of who consented; the subs of who marked it seen, in the order they did |
+| `renewals_waiting[]` | the live content connections waiting in reseal, counted by their consenter's sub, every consenter with none counted once as `null` |
+| `legacy_tokens[]` | every live key named `MCP · …`, read-only, restricted to its numbers, with no deadline and no connection behind it (the old console's own rule, moved to the server): `id` the key's id, never its prefix, `name` what `label.Name` lets leave after `MCP · `, `created_by` the sub of its creator; always a list |
+| `activity[]` | the outbound ledger of the last 30 days by the UTC day of each row and its connection, days with activity only: `drafts` the drafts a connection prepared that Wappie did not refuse, whatever became of them; `sends` the rows that left or whose outcome is not known (`uncertain`), never one still sending |
+
+A workspace Wappie has no tenants row of sends true zeros: every switch
+unset, neither effective nor changeable, empty lists, the server's own
+`server_allows`. A row the wire refuses alone is left out and the section
+goes `truncated`, with an ERROR once per run (`section_invalid`), as the
+numbers section's rows; so is a connection whose stored host
+`contract.ValidHost` refuses (never sent with its host nulled), and one
+whose key is not restricted to its numbers. A seer with no sub is left
+out, with `truncated` and an ERROR once per run too, so the console's
+"seen by" never undercounts silently. A section over the call's limit
+cuts first the lists that grant nothing: `activity`, its oldest days
+first, then each connection's `seen_by` to its first 100; only then does
+it empty the lists that say who or what has access, the largest first,
+with `truncated`. A section that still fails is recorded
+`local_invalid:<why>` and logged at ERROR once per run, never sent. Its
+cadence and outcomes are the numbers section's, made due by 0056's
+triggers ([the assistants switch](#the-assistants-switch)).
 
 ### The command feed and the ledger
 
@@ -1880,7 +1932,12 @@ sent: Wappie would not send it", "contract: a workspace's installations
 section is parked", "contract: a workspace's integrations section is not
 sent: Wappie would not send it", "contract: a workspace's integrations
 section leaves out rows the wire refuses: it goes truncated", "contract: a
-workspace's integrations section is parked", "contract: a second reset from the command feed
+workspace's integrations section is parked", "contract: a workspace's mcp
+section is not sent: Wappie would not send it", "contract: a workspace's
+mcp section leaves out rows the wire refuses: it goes truncated",
+"contract: a workspace's mcp section leaves out who saw a connection with
+no sub: it goes truncated", "contract: a workspace's mcp section is
+parked", "contract: a second reset from the command feed
 within a minute waits", "contract: a command taken could not be read;
 refused invalid_command", "contract: a command delivered again keeps
 waiting", "contract: a person's document is not sent:
@@ -2008,6 +2065,8 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | check cloud again | 5 minutes | `--check`: a `wappie-cloud` row delivered again, open |
 | check assistants again | 5 minutes | `--check`: an `ai.*` or `mcp.*` row delivered again, open |
 | integrations ended | 90 days | an ended AI integration stays in its workspace's integrations section after it ended, then is left out with no `truncated` |
+| connections ended | 90 days | an ended assistant's connection stays in its workspace's mcp section after it ended, then is left out with no `truncated` |
+| activity window | 30 days | the mcp section's `activity` counts the outbound ledger this far back from the measure |
 | relink window | 160 seconds | WhatsApp's window for a relink's scan, and the most `item_busy`'s `retry_after` says while it pairs |
 | relink session | 175 seconds | a relink's pairing session, past the window, so the last QR's end is told from a failure |
 | QR ahead | 85 seconds | the furthest a QR's `expires_at` is sent ahead of Wappie's clock (the kit's 90 seconds less 5 for the platform's clock) |
