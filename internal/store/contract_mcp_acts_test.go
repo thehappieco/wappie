@@ -106,9 +106,9 @@ func (w *ownWorld) keyRevoked(t *testing.T, id uuid.UUID) bool {
 
 // mcpDue checks the team's mcp section is due now after an act, and so
 // is integrations when both.
-func (w *actWorld) mcpDue(t *testing.T, what string, both bool) {
+func (w *actWorld) mcpDue(ctx context.Context, t *testing.T, what string, both bool) {
 	t.Helper()
-	due := w.sectionsDueSoon(t, 0)
+	due := w.sectionsDueSoon(ctx, t, 0)
 	if !slices.Contains(due, store.SectionMCP) || both != slices.Contains(due, store.SectionIntegrations) {
 		t.Fatalf("%s: the sections due now %v", what, due)
 	}
@@ -158,10 +158,10 @@ func TestMCPRowActs(t *testing.T) {
 	}
 	do := func(kind string, user, sub uuid.UUID, f actFunc) (store.ContractAct, error) {
 		t.Helper()
-		w.sectionsLater(t, false)
+		w.sectionsLater(ctx, t, false)
 		act, err := f(w.mcpCommand(ctx, t, kind, user, sub))
 		if err == nil {
-			w.mcpDue(t, kind, false)
+			w.mcpDue(ctx, t, kind, false)
 		}
 		return act, err
 	}
@@ -255,10 +255,10 @@ func TestMCPRowActs(t *testing.T) {
 		refusedWith(t, "a member's revoke", act, err, kc.CodeNotAuthorized)
 		act, err = do(kinds["revoke"], halfAdmin, halfSub, revoke(sending))
 		refusedWith(t, "an admin the document calls member", act, err, kc.CodeNotAuthorized)
-		w.sectionsLater(t, false)
+		w.sectionsLater(ctx, t, false)
 		act, ended, err := w.c.RunMCPConnectionRevoke(ctx, w.mcpCommand(ctx, t, kc.OpMCPConnectionRevoke, admin, adminSub), sending)
 		ranAct(t, "an admin's revoke", act, err)
-		w.mcpDue(t, "the revoke", false)
+		w.mcpDue(ctx, t, "the revoke", false)
 		if len(ended) != 1 || ended[0].ID != sending.String() || ended[0].Reader != "enclave" {
 			t.Fatalf("ended %v", ended)
 		}
@@ -338,20 +338,20 @@ func TestMCPSwitchActs(t *testing.T) {
 	}
 	off := func(user, sub uuid.UUID, name string) (store.ContractAct, *store.AssistantSwitches, store.ContractRun, error) {
 		t.Helper()
-		w.sectionsLater(t, false)
+		w.sectionsLater(ctx, t, false)
 		run := w.mcpCommand(ctx, t, kc.OpMCPSwitchOff, user, sub)
 		act, a, err := w.c.RunMCPSwitchOff(ctx, run, name)
 		if err == nil {
-			w.mcpDue(t, "switch_off "+name, true)
+			w.mcpDue(ctx, t, "switch_off "+name, true)
 		}
 		return act, a, run, err
 	}
 	on := func(user, sub uuid.UUID, name string, before *bool, gate store.MCPSwitchGate) (store.ContractAct, *store.AssistantSwitches, error) {
 		t.Helper()
-		w.sectionsLater(t, false)
+		w.sectionsLater(ctx, t, false)
 		act, a, err := w.c.RunMCPSwitchOn(ctx, w.mcpCommand(ctx, t, kc.OpMCPSwitchOn, user, sub), name, before, gate)
 		if err == nil {
-			w.mcpDue(t, "switch_on "+name, true)
+			w.mcpDue(ctx, t, "switch_on "+name, true)
 		}
 		return act, a, err
 	}
@@ -455,10 +455,10 @@ func TestMCPLegacyTokenRevoke(t *testing.T) {
 	admin, adminSub := w.actor(t, "admin", "admin")
 	revoke := func(user, sub, id uuid.UUID) (store.ContractAct, bool, error) {
 		t.Helper()
-		w.sectionsLater(t, false)
+		w.sectionsLater(ctx, t, false)
 		act, wrote, err := w.c.RunMCPLegacyTokenRevoke(ctx, w.mcpCommand(ctx, t, kc.OpMCPLegacyTokenRevoke, user, sub), id)
 		if err == nil {
-			w.mcpDue(t, "a legacy revoke", false)
+			w.mcpDue(ctx, t, "a legacy revoke", false)
 		}
 		return act, wrote, err
 	}
@@ -762,6 +762,12 @@ func TestMCPActsLockOrder(t *testing.T) {
 		if !w.keyRevoked(t, legacy) {
 			t.Fatalf("round %d: the old token is live", round)
 		}
+		// The round's sending connection is still live (only meta was
+		// revoked): end it, or the workspace's cap of live connections
+		// refuses a later round's connect.
+		if _, err := w.conns.Revoke(ctx, w.tenant, w.owner, sending.String()); err != nil {
+			t.Fatalf("round %d: the sending connection's revoke: %v", round, err)
+		}
 	}
 	if strings.Contains(logs.String(), "deadlocked") {
 		t.Fatalf("a deadlock, retried:\n%s", logs.String())
@@ -808,7 +814,8 @@ func TestMCPSwitchActAndUserDeletion(t *testing.T) {
 			return
 		}
 		l := w.ledger(t, off.ID)
-		if l.seq == nil || !(l.outcome == store.CommandRan || l.outcome == store.CommandRefused && l.code == kc.CodeOwnerOnly) {
+		want := l.outcome == store.CommandRan || l.outcome == store.CommandRefused && l.code == kc.CodeOwnerOnly
+		if l.seq == nil || !want {
 			t.Fatalf("round %d: the result %+v", round, l)
 		}
 	}

@@ -18,9 +18,9 @@ import (
 
 // sectionsDueSoon are the workspace's sections due within d and not
 // parked, sorted.
-func (w *actWorld) sectionsDueSoon(t *testing.T, d time.Duration) []string {
+func (w *actWorld) sectionsDueSoon(ctx context.Context, t *testing.T, d time.Duration) []string {
 	t.Helper()
-	rows, err := w.pool.Query(context.Background(), `SELECT section FROM contract_sections WHERE workspace_id = $1
+	rows, err := w.pool.Query(ctx, `SELECT section FROM contract_sections WHERE workspace_id = $1
 		AND due_at <= clock_timestamp() + $2::interval AND parked_at IS NULL ORDER BY section`, w.tenant, d)
 	if err != nil {
 		t.Fatal(err)
@@ -34,9 +34,9 @@ func (w *actWorld) sectionsDueSoon(t *testing.T, d time.Duration) []string {
 
 // sectionsLater makes every section of the workspace due in an hour, and
 // parks them when parked.
-func (w *actWorld) sectionsLater(t *testing.T, parked bool) {
+func (w *actWorld) sectionsLater(ctx context.Context, t *testing.T, parked bool) {
 	t.Helper()
-	if _, err := w.pool.Exec(context.Background(), `UPDATE contract_sections SET due_at = clock_timestamp() + interval '1 hour',
+	if _, err := w.pool.Exec(ctx, `UPDATE contract_sections SET due_at = clock_timestamp() + interval '1 hour',
 		parked_at = CASE WHEN $2 THEN clock_timestamp() END WHERE workspace_id = $1`, w.tenant, parked); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestSetAssistants(t *testing.T) {
 		t.Fatalf("after the refusals: %q %v", sst.Assistants, err)
 	}
 
-	w.sectionsLater(t, true)
+	w.sectionsLater(ctx, t, true)
 	if _, err := w.pool.Exec(ctx, `DELETE FROM contract_sections WHERE workspace_id = $1 AND section = 'mcp'`, w.tenant); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestSetAssistants(t *testing.T) {
 	if err != nil || !change.Changed || change.From != store.AssistantsOff || change.To != store.AssistantsOn {
 		t.Fatalf("on: %+v %v", change, err)
 	}
-	if got := w.sectionsDueSoon(t, 0); !slices.Equal(got, store.AssistantsSections) {
+	if got := w.sectionsDueSoon(ctx, t, 0); !slices.Equal(got, store.AssistantsSections) {
 		t.Fatalf("due after the switch: %v, want %v", got, store.AssistantsSections)
 	}
 	waitNotice(ctx, t, conn, "assistants")
@@ -90,17 +90,17 @@ func TestSetAssistants(t *testing.T) {
 		t.Fatalf("after on: %q %v", sst.Assistants, err)
 	}
 
-	w.sectionsLater(t, false)
+	w.sectionsLater(ctx, t, false)
 	if change, err := w.c.SetAssistants(ctx, store.AssistantsOn, true); err != nil || change.Changed || change.From != store.AssistantsOn {
 		t.Fatalf("on again: %+v %v", change, err)
 	}
-	if got := w.sectionsDueSoon(t, 0); len(got) != 0 {
+	if got := w.sectionsDueSoon(ctx, t, 0); len(got) != 0 {
 		t.Fatalf("due after on again: %v", got)
 	}
 	if change, err := w.c.SetAssistants(ctx, store.AssistantsOff, true); err != nil || !change.Changed || change.To != store.AssistantsOff {
 		t.Fatalf("off: %+v %v", change, err)
 	}
-	if got := w.sectionsDueSoon(t, 0); !slices.Equal(got, store.AssistantsSections) {
+	if got := w.sectionsDueSoon(ctx, t, 0); !slices.Equal(got, store.AssistantsSections) {
 		t.Fatalf("due after off: %v", got)
 	}
 	if _, err := w.pool.Exec(ctx, `UPDATE contract_settings_state SET assistants = 'read'`); err == nil {
@@ -114,32 +114,32 @@ func TestSetAssistants(t *testing.T) {
 func TestSectionsDirtyIn(t *testing.T) {
 	ctx := context.Background()
 	w := newActWorld(t)
-	w.sectionsLater(t, false)
+	w.sectionsLater(ctx, t, false)
 	if err := w.c.SectionsDirtyIn(ctx, []uuid.UUID{w.tenant}, false, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.c.SectionsDirtyIn(ctx, nil, false, []string{store.SectionMCP}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := w.sectionsDueSoon(t, time.Minute); len(got) != 0 {
+	if got := w.sectionsDueSoon(ctx, t, time.Minute); len(got) != 0 {
 		t.Fatalf("due after nothing named: %v", got)
 	}
 	if err := w.c.SectionsDirtyIn(ctx, []uuid.UUID{uuid.New()}, false, []string{store.SectionMCP}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := w.sectionsDueSoon(t, time.Minute); len(got) != 0 {
+	if got := w.sectionsDueSoon(ctx, t, time.Minute); len(got) != 0 {
 		t.Fatalf("due after another workspace: %v", got)
 	}
 	if err := w.c.SectionsDirtyIn(ctx, []uuid.UUID{w.tenant}, false, []string{store.SectionMCP}, 2*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if got := w.sectionsDueSoon(t, time.Minute); !slices.Equal(got, []string{store.SectionMCP}) {
+	if got := w.sectionsDueSoon(ctx, t, time.Minute); !slices.Equal(got, []string{store.SectionMCP}) {
 		t.Fatalf("due after mcp: %v", got)
 	}
 	if err := w.c.SectionsDirtyIn(ctx, nil, true, []string{store.SectionInstallations, store.SectionNumbers}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if got := w.sectionsDueSoon(t, time.Minute); !slices.Contains(got, store.SectionNumbers) || slices.Contains(got, store.SectionIntegrations) {
+	if got := w.sectionsDueSoon(ctx, t, time.Minute); !slices.Contains(got, store.SectionNumbers) || slices.Contains(got, store.SectionIntegrations) {
 		t.Fatalf("due after all, numbers and installations: %v", got)
 	}
 }
@@ -149,28 +149,28 @@ func TestSectionsDirtyIn(t *testing.T) {
 func TestSectionsDueIn(t *testing.T) {
 	ctx := context.Background()
 	w := newActWorld(t)
-	w.sectionsLater(t, true)
+	w.sectionsLater(ctx, t, true)
 	if _, err := w.pool.Exec(ctx, `DELETE FROM contract_sections WHERE workspace_id = $1 AND section = 'integrations'`, w.tenant); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.c.SectionsDueIn(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := w.sectionsDueSoon(t, 0); len(got) != 0 {
+	if got := w.sectionsDueSoon(ctx, t, 0); len(got) != 0 {
 		t.Fatalf("due after none named: %v", got)
 	}
 	if err := w.c.SectionsDueIn(ctx, store.AssistantsSections); err != nil {
 		t.Fatal(err)
 	}
-	if got := w.sectionsDueSoon(t, 0); !slices.Equal(got, store.AssistantsSections) {
+	if got := w.sectionsDueSoon(ctx, t, 0); !slices.Equal(got, store.AssistantsSections) {
 		t.Fatalf("due after the assistants' sections: %v", got)
 	}
 	// A leader's start: every section, every row the binary knows written.
-	w.sectionsLater(t, true)
+	w.sectionsLater(ctx, t, true)
 	if err := w.c.SectionsDue(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := w.sectionsDueSoon(t, 0); !slices.Contains(got, store.SectionNumbers) || !slices.Contains(got, store.SectionMCP) ||
+	if got := w.sectionsDueSoon(ctx, t, 0); !slices.Contains(got, store.SectionNumbers) || !slices.Contains(got, store.SectionMCP) ||
 		!slices.Contains(got, store.SectionIntegrations) {
 		t.Fatalf("due after a leader's start: %v", got)
 	}

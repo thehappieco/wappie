@@ -228,8 +228,10 @@ func TestMCPVectorsRun(t *testing.T) {
 			Target struct {
 				Switch string `json:"switch"`
 			} `json:"target"`
+			// Every kind's before is read here, before the mcp filter: its
+			// values are each kind's own (a label, a can list), so raw.
 			Params struct {
-				Before map[string]*bool `json:"before"`
+				Before map[string]json.RawMessage `json:"before"`
 			} `json:"params"`
 		}
 		if err := json.Unmarshal(c.Value, &head); err != nil {
@@ -294,9 +296,13 @@ func TestMCPVectorsRun(t *testing.T) {
 			}
 		case kc.OpMCPSwitchOn:
 			switchKinds++
-			before, has := head.Params.Before["set"]
+			raw, has := head.Params.Before["set"]
 			if !has {
 				t.Fatalf("%s: no before.set", c.Name)
+			}
+			var before *bool
+			if err := json.Unmarshal(raw, &before); err != nil {
+				t.Fatalf("%s: before.set: %v", c.Name, err)
 			}
 			cur := stored[name]
 			switch {
