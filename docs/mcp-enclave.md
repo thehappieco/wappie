@@ -4400,7 +4400,14 @@ and its activity only as its `created_by` (the spec's 14.2; amended
 person's connection answers a member exactly as an id that does not exist
 does (404 `not_found` "no such connection in this workspace"), so the
 answer tells them nothing about it; 403 is an owner's or an admin's
-answer only. Owners' and admins' answers are unchanged.
+answer only. Owners' and admins' answers are unchanged. This rule covers
+Wappie's own REST and websocket routes only, not the contract's acts
+(docs/contract.md): `mcp.connection_seen`, `mcp.send_pause`,
+`mcp.send_resume` and `mcp.connection_revoke` look the row up before the
+actor's role, in the order the kit's acts table fixes, so their answer
+still tells a member whether a connection id exists (and `connection_seen`
+marks another person's connection seen for them). The contract's mcp
+section is left as it is; the platform decides.
 
 **WebSocket** (`message.send`, §17.7a below).
 
