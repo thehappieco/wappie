@@ -34,10 +34,11 @@ import (
 //	   (not_found, team_closed); then, for item.flags_raise, its target
 //	   active locally, read-only (a final not_found: the platform's Q6);
 //	R4 the freshness the kind asks before any write (the plan's 3.1; at
-//	   observe it only logs): item.sync_stop, item.sync_resume and
-//	   item.relink the actor's in a team (RequireFresh, as the socket's
-//	   relink asks freshPairing), item.flags_raise the actor's and
-//	   the target's in every workspace (RequireWidening), and a drop of
+//	   observe it only logs): item.sync_stop, item.sync_resume,
+//	   item.relink and mcp.send_resume the actor's in a team
+//	   (RequireFresh, as the socket's relink asks freshPairing),
+//	   item.flags_raise the actor's and the target's and mcp.switch_on
+//	   the actor's in every workspace (RequireWidening), and a drop of
 //	   read or an access_remove of someone who reads or holds the key the
 //	   minute rule in a team (RequireBackups);
 //
@@ -359,8 +360,12 @@ func (sw *settingsWork) fresh(ctx context.Context, cmd store.ContractCommand, ac
 	m, ws := sw.l.Members, *cmd.Workspace
 	var err error
 	switch cmd.Kind {
-	case kc.OpItemSyncStop, kc.OpItemSyncResume, kc.OpItemRelink:
+	case kc.OpItemSyncStop, kc.OpItemSyncResume, kc.OpItemRelink, kc.OpMCPSendResume:
 		_, err = m.RequireFresh(ctx, cmd.Kind, ws, Party{User: actor, How: IfStale})
+	case kc.OpMCPSwitchOn:
+		// Turning on an assistant's switch widens what assistants read
+		// (the spec's 14.6), in every workspace.
+		_, err = m.RequireWidening(ctx, cmd.Kind, ws, Party{User: actor, How: IfStale})
 	case kc.OpItemFlagsRaise:
 		parties := []Party{{User: actor, How: IfStale}}
 		if target != actor {
@@ -420,6 +425,9 @@ func (sw *settingsWork) dispatch(ctx context.Context, cmd store.ContractCommand,
 	}
 	if cmd.Section == kc.SectionIntegrations {
 		return runAI(ctx, acts, run, cmd, target)
+	}
+	if cmd.Section == kc.SectionMCP {
+		return runMCP(ctx, acts, run, cmd, target, sw.cfg.Assistants)
 	}
 	item, err := ourID(target.Item)
 	if err != nil {
@@ -560,4 +568,69 @@ func narrowParams(raw json.RawMessage) (store.AINarrow, error) {
 		}
 	}
 	return store.AINarrow{}, errUnreadable
+}
+
+// runMCP runs an MCP kind (R5) on its target: a switch kind on the switch
+// the kit checked (one of the four; another is errUnreadable), switch_on
+// with its params' before.set as the kit read it and the operator's half
+// of the workspace from cfg (store.MCPSwitchGate: the deployment's default,
+// and each switch's operator as the mcp section shows it, the platform's
+// P4); a row kind on the row's id as one of Wappie's (a non-UUID is
+// errNotOurs, not_found: it was never Wappie's).
+func runMCP(ctx context.Context, acts *numberacts.Runner, run numberacts.Run, cmd store.ContractCommand, target kc.CommandTarget,
+	cfg AssistantsConfig) (store.ContractAct, error) {
+	var act store.ContractAct
+	var err error
+	switch cmd.Kind {
+	case kc.OpMCPSwitchOn:
+		before, perr := switchBefore(cmd.Params)
+		if perr != nil {
+			return store.ContractAct{}, perr
+		}
+		gate := store.MCPSwitchGate{Default: cfg.WorkspaceDefault, Own: operatorOf(cfg, run.Workspace).Own()}
+		act, err = acts.MCPSwitchOn(ctx, run, target.Switch, before, gate)
+	case kc.OpMCPSwitchOff:
+		act, err = acts.MCPSwitchOff(ctx, run, target.Switch)
+	default:
+		row, rerr := ourID(target.Row)
+		if rerr != nil {
+			return store.ContractAct{}, rerr
+		}
+		switch cmd.Kind {
+		case kc.OpMCPConnectionRevoke:
+			act, err = acts.MCPConnectionRevoke(ctx, run, row)
+		case kc.OpMCPConnectionSeen:
+			act, err = acts.MCPConnectionSeen(ctx, run, row)
+		case kc.OpMCPSendPause:
+			act, err = acts.MCPSendPause(ctx, run, row)
+		case kc.OpMCPSendResume:
+			act, err = acts.MCPSendResume(ctx, run, row)
+		case kc.OpMCPLegacyTokenRevoke:
+			act, err = acts.MCPLegacyTokenRevoke(ctx, run, row)
+		default:
+			return store.ContractAct{}, errNotRun
+		}
+	}
+	if errors.Is(err, store.ErrInvalidSwitch) {
+		return store.ContractAct{}, errUnreadable
+	}
+	return act, err
+}
+
+// switchBefore reads an mcp.switch_on's params.before.set as the kit read
+// it, member by member: true, false or null (nil).
+func switchBefore(raw json.RawMessage) (*bool, error) {
+	var p, before map[string]json.RawMessage
+	if json.Unmarshal(raw, &p) != nil || json.Unmarshal(p["before"], &before) != nil {
+		return nil, errUnreadable
+	}
+	v, ok := before["set"]
+	if !ok {
+		return nil, errUnreadable
+	}
+	var set *bool
+	if json.Unmarshal(v, &set) != nil {
+		return nil, errUnreadable
+	}
+	return set, nil
 }

@@ -85,6 +85,9 @@ type Runner struct {
 	// Readers tells the readers of the connections a flags act ended; nil
 	// leaves it to their re-tell.
 	Readers Readers
+	// Switches is the process's assistant switches, which a switch act's
+	// values go into (mcp.go); nil leaves them to their refresh.
+	Switches Switches
 	// Recorder observes the receipt policy's decisions of a number it
 	// starts, as the frames' does.
 	Recorder func(kind, decision string)

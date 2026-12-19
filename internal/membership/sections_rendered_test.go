@@ -12,16 +12,29 @@ import (
 )
 
 // TestSenderSkipsUnknownSection (DS25): a section row this binary does not
-// render (a later binary's mcp, left due after a rollback) is never
-// picked: the sender does not loop on it sending numbers, the row stays as
-// it was, and the numbers section keeps flowing.
+// render (a later binary's, left due after a rollback) is never picked:
+// the sender does not loop on it sending numbers, the row stays as it was,
+// and the numbers section keeps flowing. Since R5 this binary renders
+// every section 0056 names, so the test plays an older binary that sends
+// numbers alone, with mcp's row the later binary's.
 func TestSenderSkipsUnknownSection(t *testing.T) {
+	was := rendered
+	rendered = []string{kc.SectionNumbers}
+	// Registered before run's own stop, so it runs after the leader
+	// stopped.
+	t.Cleanup(func() { rendered = was })
+	if Renders(kc.SectionMCP) {
+		t.Fatal("the older binary renders mcp")
+	}
 	w := newSnapshotWorld(t)
 	ctx := context.Background()
 	w.settingsOn(t, store.SettingsRead)
 	w.exec(ctx, t, `INSERT INTO contract_sections (workspace_id, section, due_at) VALUES ($1, 'mcp', clock_timestamp() - interval '1 hour')
 		ON CONFLICT (workspace_id, section) DO UPDATE SET due_at = excluded.due_at`, w.team)
-	run(t, w.settingsLeader(w.members, &membershiptest.Logs{}, settingsTimes()))
+	cfg := settingsTimes()
+	// The sections the binary renders, not a test's own choice.
+	cfg.sections = nil
+	run(t, w.settingsLeader(w.members, &membershiptest.Logs{}, cfg))
 	w.settleSection(t, w.team)
 	sent := len(w.fake.Sections(w.team.String()))
 	// A loop on the mcp row would send the numbers again at the round's

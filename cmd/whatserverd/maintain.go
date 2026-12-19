@@ -147,6 +147,7 @@ func (a *app) maintainOnce(ctx context.Context, grace time.Duration, objects obj
 	} else if keys > 0 {
 		a.log.Info("api keys expired", "keys", keys)
 	}
+	a.removeKeptLegacyAccounts(ctx)
 	if a.cfg.MCP.Enabled {
 		a.maintainMCP(ctx)
 	}
@@ -165,6 +166,26 @@ func (a *app) maintainOnce(ctx context.Context, grace time.Duration, objects obj
 	a.compactLedger(time.Now())
 	a.applyRetention(ctx, deletes)
 	a.deleteOrphans(ctx, tenants, deletes, limits.orphans)
+}
+
+// removeKeptLegacyAccounts removes the standing accounts of revoked old
+// local MCP tokens once nothing needs them (the platform's P8): one that
+// mcp.legacy_token_revoke kept, because a person did not yet hold its key
+// on every number or another live key acted as it, goes in the first pass
+// after that changes. With or without the connector: the old tokens are the
+// local setup's. The sockets on this process check their access again
+// after one goes.
+func (a *app) removeKeptLegacyAccounts(ctx context.Context) {
+	accounts, err := store.RemoveKeptLegacyAccounts(ctx, a.pools.API)
+	if err != nil {
+		a.log.Warn("kept legacy mcp accounts were not all removed", "error", err, "removed", accounts)
+	}
+	if accounts > 0 {
+		a.log.Info("kept legacy mcp accounts removed", "accounts", accounts)
+		if a.ws != nil {
+			a.ws.RevalidateAccess()
+		}
+	}
 }
 
 // maintainMCP is the assistant connector's share of the pass.

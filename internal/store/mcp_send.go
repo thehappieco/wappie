@@ -941,11 +941,18 @@ func (m *MCPConnections) SetSendPaused(ctx context.Context, tenant, user uuid.UU
 		if !liveStatus(l.status) || !l.expiresAt.After(time.Now()) || l.sendMode == "" {
 			return ErrMCPConnectionState
 		}
-		_, err = tx.Exec(ctx, `UPDATE mcp_connections
+		return writeSendPausedTx(ctx, tx, tenant, connection, paused)
+	})
+}
+
+// writeSendPausedTx is SetSendPaused's write in the caller's tenant
+// transaction, which holds the connection's row: a pause keeps its first
+// time, and a resume clears it.
+func writeSendPausedTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, connection string, paused bool) error {
+	_, err := tx.Exec(ctx, `UPDATE mcp_connections
 			SET send_paused_at = CASE WHEN $3 THEN coalesce(send_paused_at, now()) END
 			WHERE id = $1 AND tenant_id = $2`, connection, tenant, paused)
-		return err
-	})
+	return err
 }
 
 // OutboundMessage says which connection sent an archived message.

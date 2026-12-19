@@ -32,6 +32,7 @@ var timingsElsewhere = []string{
 	"person not found", "resume repair", "check person", "start bound", "failed start wait",
 	"check entitlements feed", "check acknowledgement", "check GET", "check freshness", "check usage", "usage kept",
 	"cloud fresh", "check cloud again", "check assistants again", "integrations ended",
+	"connections ended", "activity window",
 }
 
 // docs/contract.md's timings and limits that this package sets (the rest

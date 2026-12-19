@@ -277,7 +277,9 @@ func TestWorkspaceClockWriters(t *testing.T) {
 		// NumbersOf's pattern.
 		"Contract.MeasureCloudSection": "sections_seq",
 		// The integrations section's measure (R4), NumbersOf's pattern.
-		"Contract.IntegrationsOf": "sections_seq"}
+		"Contract.IntegrationsOf": "sections_seq",
+		// The mcp section's measure (R5), NumbersOf's pattern.
+		"Contract.MCPOf": "sections_seq"}
 	got := map[string]string{}
 	for _, root := range []string{"../../cmd", "../../internal"} {
 		files, err := goFiles(root)
