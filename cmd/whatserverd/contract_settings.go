@@ -376,6 +376,11 @@ func (a *app) settingsConfig() membership.SettingsConfig {
 	if a.ws != nil {
 		acts.Sockets = a.ws
 	}
+	// Never a typed nil: a switch act's values go into this process's
+	// switches, as Wappie's own switches route puts them.
+	if a.switches != nil {
+		acts.Switches = a.switches
+	}
 	cfg.Acts = acts
 	cfg.Assistants = assistantsConfig(a.cfg.MCP, a.cfg.Signup.SMTP.Configured(), a.cfg.Env.IsProd())
 	return cfg

@@ -50,7 +50,8 @@ func TestAcceptsUnderTheSwitch(t *testing.T) {
 	if kc.SectionIntegrations != store.SectionIntegrations || kc.SectionMCP != store.SectionMCP {
 		t.Error("the store's section names are not the kit's")
 	}
-	if !Renders(kc.SectionNumbers) || !Renders(kc.SectionInstallations) || Renders(kc.SectionMCP) || !Renders(kc.SectionIntegrations) {
+	if !Renders(kc.SectionNumbers) || !Renders(kc.SectionInstallations) || !Renders(kc.SectionMCP) || !Renders(kc.SectionIntegrations) ||
+		Renders(kc.SectionPerson) {
 		t.Error("the sections this binary sends")
 	}
 	// The integrations section's kinds: the three AI kinds, in on with the

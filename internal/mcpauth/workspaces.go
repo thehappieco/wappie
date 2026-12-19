@@ -53,6 +53,13 @@ type WorkspaceSwitches struct {
 
 	mu       sync.RWMutex
 	switches map[uuid.UUID]store.AssistantSwitches
+	// reads holds every database read that goes into switches, Load's and
+	// Put's, with its store, one at a time: each read starts after the one
+	// before it stored, so it sees every commit that one saw, and the cache
+	// never goes back to older values, whatever order the writers (this
+	// process's route, the contract leader's switch acts, the refresh)
+	// reach it in.
+	reads sync.Mutex
 }
 
 // refreshEvery is how often the switches are read again: a change made
@@ -69,6 +76,8 @@ func NewWorkspaceSwitches(ledger *store.MCPConnections, def bool, operator Opera
 // Load reads every workspace's switches. Start calls it before serving: a
 // server that cannot read them does not know what it may allow.
 func (w *WorkspaceSwitches) Load(ctx context.Context) error {
+	w.reads.Lock()
+	defer w.reads.Unlock()
 	all, err := w.store.WorkspaceSwitches(ctx)
 	if err != nil {
 		return err
@@ -119,8 +128,31 @@ func (w *WorkspaceSwitches) effective(tenant uuid.UUID) mcpview.Values {
 	return mcpview.Effective(mcpview.Set{Text: a.Text, Attachments: a.Media, Drafts: a.Send, AI: a.AI}, w.Default, allowed)
 }
 
-// put records one workspace's switches, after the owner's change.
-func (w *WorkspaceSwitches) put(tenant uuid.UUID, a store.AssistantSwitches) {
+// Put records one workspace's switches, after the owner's change
+// committed: this process's own route, or a console switch act the
+// contract's leader ran here (numberacts.Switches). It reads the row again
+// rather than trust a, the values that write returned: two writes of the
+// row can reach Put in another order than they committed, and a refresh
+// read before the commit could store after it. Under reads, this read sees
+// this commit and every one before it, and any Put or refresh that stores
+// later reads later still. Only when the read fails is a stored, as
+// before; the next refresh puts the row right. Another process sees the
+// change within refreshEvery.
+func (w *WorkspaceSwitches) Put(ctx context.Context, tenant uuid.UUID, a store.AssistantSwitches) {
+	w.reads.Lock()
+	defer w.reads.Unlock()
+	if w.store != nil {
+		fresh, err := w.store.WorkspaceSwitchesOf(ctx, tenant)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			fresh = store.AssistantSwitches{}
+		case err != nil:
+			w.log().Warn("could not read a workspace's assistant switches again after a change; keeping the change's own", "tenant", tenant,
+				"error", err)
+			fresh = a
+		}
+		a = fresh
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if a.Set() {
@@ -247,7 +279,7 @@ func (h *Handler) workspaceSwitches(w http.ResponseWriter, r *http.Request) {
 		}
 		a, err = h.Connections.SetWorkspaceSwitches(ctx, tenant, user.ID, *req.Text, *req.Media, *req.Send, *req.AI)
 		if err == nil {
-			h.Workspaces.put(tenant, a)
+			h.Workspaces.Put(ctx, tenant, a)
 			h.log().Info("mcp workspace switches changed", "tenant", tenant, "by", user.ID, "text", *req.Text, "media", *req.Media,
 				"send", *req.Send, "ai", *req.AI)
 		}

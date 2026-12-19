@@ -204,25 +204,33 @@ func (m *MCPConnections) MarkSeen(ctx context.Context, tenant, viewer uuid.UUID,
 		if err := shareWorkspaceTx(ctx, tx, tenant); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO mcp_connection_seen (connection_id, tenant_id, user_id)
-			SELECT c.id, c.tenant_id, $3 FROM mcp_connections c WHERE c.id = $1 AND c.tenant_id = $2 AND c.kind <> 'ai'
-			ON CONFLICT (connection_id, user_id) DO NOTHING`, id, tenant, viewer)
-		if err != nil {
-			return fmt.Errorf("store: mark mcp connection seen: %w", err)
-		}
-		if tag.RowsAffected() == 1 {
-			return nil
-		}
-		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mcp_connections WHERE id=$1 AND tenant_id=$2 AND kind <> 'ai')`,
-			id, tenant).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return ErrMCPConnectionNotFound
-		}
-		return nil
+		return markSeenTx(ctx, tx, tenant, viewer, id)
 	})
+}
+
+// markSeenTx is MarkSeen's mark in the caller's tenant transaction, which
+// holds the workspace's tenants row (FOR KEY SHARE, or FOR UPDATE in a
+// console act): idempotent, and ErrMCPConnectionNotFound for an id that
+// is not one of the workspace's assistant connections.
+func markSeenTx(ctx context.Context, tx pgx.Tx, tenant, viewer uuid.UUID, id string) error {
+	tag, err := tx.Exec(ctx, `INSERT INTO mcp_connection_seen (connection_id, tenant_id, user_id)
+		SELECT c.id, c.tenant_id, $3 FROM mcp_connections c WHERE c.id = $1 AND c.tenant_id = $2 AND c.kind <> 'ai'
+		ON CONFLICT (connection_id, user_id) DO NOTHING`, id, tenant, viewer)
+	if err != nil {
+		return fmt.Errorf("store: mark mcp connection seen: %w", err)
+	}
+	if tag.RowsAffected() == 1 {
+		return nil
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mcp_connections WHERE id=$1 AND tenant_id=$2 AND kind <> 'ai')`,
+		id, tenant).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrMCPConnectionNotFound
+	}
+	return nil
 }
 
 // NoticeActivated is the notice event (mcp_connection_notices.event) of a

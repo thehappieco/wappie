@@ -192,6 +192,10 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 				"contract: a workspace's integrations section is not sent: Wappie would not send it",
 				"contract: a workspace's integrations section leaves out rows the wire refuses: it goes truncated",
 				"contract: a workspace's integrations section is parked",
+				"contract: a workspace's mcp section is not sent: Wappie would not send it",
+				"contract: a workspace's mcp section leaves out rows the wire refuses: it goes truncated",
+				"contract: a workspace's mcp section leaves out who saw a connection with no sub: it goes truncated",
+				"contract: a workspace's mcp section is parked",
 				"contract: a command taken could not be read; refused invalid_command",
 				"contract: a person's document is not sent: Wappie would not send it",
 				"contract: a person's notices are left out: the wire refuses them",
@@ -1001,6 +1005,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			"check cloud again":       spoken(store.CloudAgainCheck),
 			"check assistants again":  spoken(store.AssistantsAgainCheck),
 			"integrations ended":      spoken(store.IntegrationsEndedFor),
+			"connections ended":       spoken(store.MCPEndedFor),
+			"activity window":         spoken(store.MCPActivityFor),
 		}
 		// The rows the membership package checks (TestContractTimingsMatchTheDocs,
 		// which lists these as checked here), and wsapi's and mcpauth's.
