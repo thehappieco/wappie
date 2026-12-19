@@ -815,6 +815,9 @@ func TestQuarantineScopeHasOneDoor(t *testing.T) {
 		"ReadExcludedTx": true,
 		// Slice 19's codes at send time: a deleted number keeps its identity until its purge.
 		"eventIdentitiesTx": true,
+		// The owner's purge now (acts-pilot): a deleted number's date moved
+		// earlier, read and written while its recovery is open, as Recover does.
+		"Devices.PurgeNow": true,
 	}
 	const guc = "app.device_quarantine"
 	var found []string

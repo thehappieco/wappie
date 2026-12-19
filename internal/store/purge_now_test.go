@@ -71,7 +71,7 @@ func TestPurgeNow(t *testing.T) {
 		t.Helper()
 		var at time.Time
 		var due bool
-		w.scoped(t, func(tx pgx.Tx) error {
+		w.scopedCtx(ctx, t, func(tx pgx.Tx) error {
 			return tx.QueryRow(ctx, `SELECT purge_after, purge_after <= clock_timestamp() FROM devices WHERE id = $1`, d).Scan(&at, &due)
 		})
 		return at, due
@@ -79,7 +79,7 @@ func TestPurgeNow(t *testing.T) {
 	until := func(d, user uuid.UUID) time.Time {
 		t.Helper()
 		var at time.Time
-		w.scoped(t, func(tx pgx.Tx) error {
+		w.scopedCtx(ctx, t, func(tx pgx.Tx) error {
 			return tx.QueryRow(ctx, `SELECT until FROM device_notices WHERE device_id = $1 AND user_id = $2 AND kind = 'number_deleted'`,
 				d, user).Scan(&at)
 		})
@@ -231,4 +231,13 @@ func TestPurgeNow(t *testing.T) {
 	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, foreign); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("another workspace's purged number: %v, want ErrNotFound", err)
 	}
+}
+
+// scopedCtx is delWorld.scoped with the caller's ctx (contextcheck: a closure
+// that has the test's ctx passes it on).
+func (w *delWorld) scopedCtx(ctx context.Context, t *testing.T, fn func(pgx.Tx) error) {
+	t.Helper()
+	inTenantTx(ctx, t, w.pool, w.tenant, func(tx pgx.Tx) error {
+		return store.WithQuarantineForTest(ctx, tx, func() error { return fn(tx) })
+	})
 }
