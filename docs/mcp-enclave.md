@@ -6395,6 +6395,17 @@ the enclave's public listener.
 the listing, the revocation and the deletions: a person can still see and
 delete what they hold.
 
+AI authorizations are out of the member narrowing of the assistants'
+connections (§17.7, §19.22; amended 2026-12-19) on purpose: the spec's
+14.2 counts AI rows as integrations, not as the `mcp` row, and the
+platform narrows the contract's integrations section by Wappie's own
+screen's rule. The listing above already gives a member their own rows
+only. `PATCH` and `DELETE /v1/ai/authorizations/{id}` keep 404 for an id
+the workspace does not have and 403 for another person's, before any
+state check: the id is no secret, since `GET /v1/ai/derived` names the
+`authorization_id` of every result on a number the person reads, and the
+403 tells nothing of the row's state, its creator or its devices.
+
 **Go → enclave** (§4 HMAC `to-reader`, listener 5444):
 
 | Method and path | Body → success | Other |
