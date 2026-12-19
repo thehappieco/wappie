@@ -469,8 +469,10 @@ const legacyAccountRemovableSQL = `SELECT u.role = $4
 // removeLegacyAccountTx removes the standing account that the old local
 // MCP token key acted as, when legacyAccountRemovableSQL holds and it is
 // the last key holder of no number (strandedDevicesTx): removed reports
-// whether it went. Otherwise it stays, and a later run on the revoked key
-// removes it once the condition holds (P8). The act holds the tenants row.
+// whether it went. Otherwise it stays, and the janitor
+// (RemoveKeptLegacyAccounts) removes it once the condition holds (P8): the
+// console cannot ask again, since the revoked key left legacy_tokens. The
+// caller holds the tenants row, then the key.
 func removeLegacyAccountTx(ctx context.Context, tx pgx.Tx, tenant, key, account uuid.UUID) (removed bool, err error) {
 	var removable bool
 	err = tx.QueryRow(ctx, legacyAccountRemovableSQL, tenant, account, key, RoleService).Scan(&removable)
@@ -499,10 +501,11 @@ func removeLegacyAccountTx(ctx context.Context, tx pgx.Tx, tenant, key, account 
 // key), not_found; then an owner or admin by both sides (RuleAdmin, as
 // Wappie's own key revoke asks). The key is revoked, as APIKeys.Revoke
 // does, one revoked already is ran; and the standing account it acts as
-// goes too, only when removeLegacyAccountTx lets it, on a rerun too, else
-// it stays and the answer is still ran. wrote reports a key revoked or an
-// account removed, for the sockets to check their access again after the
-// commit, only for a ran.
+// goes too, only when removeLegacyAccountTx lets it (a run on a key
+// revoked already too), else it stays, the answer is still ran, and the
+// janitor's RemoveKeptLegacyAccounts removes it once that holds. wrote
+// reports a key revoked or an account removed, for the sockets to check
+// their access again after the commit, only for a ran.
 func (c *Contract) RunMCPLegacyTokenRevoke(ctx context.Context, run ContractRun, id uuid.UUID) (ContractAct, bool, error) {
 	var wrote bool
 	act, err := c.mcpAct(ctx, run, true, func(tx pgx.Tx) (actWrite, error) {

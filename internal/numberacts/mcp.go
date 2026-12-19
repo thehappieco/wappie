@@ -18,18 +18,19 @@ import (
 // token's sessions check their access again.
 
 // Switches records a workspace's switches in the process's cache after a
-// switch act changed them (*mcpauth.WorkspaceSwitches' Put), with the
-// values the act's write returned: this process's gates answer them at
-// once, as after Wappie's own switches route, and other processes within
-// their refresh.
+// switch act changed them (*mcpauth.WorkspaceSwitches' Put, which reads
+// the row again, so a later write that reached it first is never undone;
+// the values the act's write returned only if that read fails): this
+// process's gates answer them at once, as after Wappie's own switches
+// route, and other processes within their refresh.
 type Switches interface {
-	Put(tenant uuid.UUID, a store.AssistantSwitches)
+	Put(ctx context.Context, tenant uuid.UUID, a store.AssistantSwitches)
 }
 
 // putSwitches records a switch act's values, when it wrote any.
-func (r *Runner) putSwitches(tenant uuid.UUID, a *store.AssistantSwitches) {
+func (r *Runner) putSwitches(ctx context.Context, tenant uuid.UUID, a *store.AssistantSwitches) {
 	if a != nil && r.Switches != nil {
-		r.Switches.Put(tenant, *a)
+		r.Switches.Put(ctx, tenant, *a)
 	}
 }
 
@@ -61,7 +62,7 @@ func (r *Runner) MCPSendResume(ctx context.Context, run Run, id uuid.UUID) (stor
 // gate: its values go into the process's switches.
 func (r *Runner) MCPSwitchOn(ctx context.Context, run Run, name string, before *bool, gate store.MCPSwitchGate) (store.ContractAct, error) {
 	act, switches, err := r.Store.RunMCPSwitchOn(ctx, run.contract(), name, before, gate)
-	r.putSwitches(run.Workspace, switches)
+	r.putSwitches(ctx, run.Workspace, switches)
 	return act, err
 }
 
@@ -70,7 +71,7 @@ func (r *Runner) MCPSwitchOn(ctx context.Context, run Run, name string, before *
 // readers lose what it took away at their next status check.
 func (r *Runner) MCPSwitchOff(ctx context.Context, run Run, name string) (store.ContractAct, error) {
 	act, switches, err := r.Store.RunMCPSwitchOff(ctx, run.contract(), name)
-	r.putSwitches(run.Workspace, switches)
+	r.putSwitches(ctx, run.Workspace, switches)
 	return act, err
 }
 

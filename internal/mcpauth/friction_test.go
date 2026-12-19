@@ -205,6 +205,34 @@ func readSwitches(t *testing.T, h *attestedHarness, token string) switchesReply 
 	return out
 }
 
+// A Put that reaches the cache after a later write committed (a console
+// switch act's, after the owner's own route on this process) leaves the
+// later write's values: Put reads the row again rather than trust the
+// values it was given. One that reads nothing keeps the given values.
+func TestWorkspaceSwitchesPutReadsAgain(t *testing.T) {
+	ctx := context.Background()
+	h, sw := switchesHarness(t, false)
+	older, err := h.conns.SetWorkspaceSwitches(ctx, h.tenant, h.owner.ID, true, true, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, err := h.conns.SetWorkspaceSwitches(ctx, h.tenant, h.owner.ID, true, false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw.Put(ctx, h.tenant, newer)
+	sw.Put(ctx, h.tenant, older)
+	if !sw.Content(h.tenant) || sw.Media(h.tenant) || sw.Send(h.tenant) || sw.AI(h.tenant) {
+		t.Fatal("an older write's Put undid a later one")
+	}
+	dead, cancel := context.WithCancel(ctx)
+	cancel()
+	sw.Put(dead, h.tenant, older)
+	if !sw.Media(h.tenant) || !sw.AI(h.tenant) {
+		t.Fatal("a Put whose read failed dropped the change's own values")
+	}
+}
+
 // The owner switches what assistants may do in the workspace; anyone may
 // look; the change reaches every gate at once, live connections included,
 // and survives in the database for the next process.

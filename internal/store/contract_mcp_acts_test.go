@@ -497,7 +497,8 @@ func TestMCPLegacyTokenRevoke(t *testing.T) {
 	}
 
 	// Another live key acts as the account: the key goes, the account
-	// stays; once that key is revoked, a rerun removes it.
+	// stays; once that key is revoked, a run on the revoked key removes it
+	// (as the janitor's pass would: TestRemoveKeptLegacyAccounts).
 	other, err := w.apiKeys.IssueActingAsForDevices(ctx, w.tenant.String(), "other", store.ScopeRead, &w.owner, &standing,
 		[]uuid.UUID{w.shared}, nil)
 	if err != nil {
@@ -552,6 +553,80 @@ func TestMCPLegacyTokenRevoke(t *testing.T) {
 	if !w.member(t, second) {
 		t.Fatal("the other standing account went")
 	}
+}
+
+// TestRemoveKeptLegacyAccounts (the platform's P8, its second amendment):
+// an account the console's revoke kept, because no person held its
+// number's key, goes in the janitor's next pass once a person does, with no
+// command (the console cannot ask again: the revoked key left
+// legacy_tokens); so does one Wappie's own key revoke left behind. A live
+// old token's account stays, and a pass with nothing to do removes none.
+func TestRemoveKeptLegacyAccounts(t *testing.T) {
+	ctx := context.Background()
+	w := newOwnWorld(t)
+	admin, adminSub := w.actor(t, "admin", "admin")
+	sweep := func(what string, want int64) {
+		t.Helper()
+		if got, err := store.RemoveKeptLegacyAccounts(ctx, w.pool); err != nil || got != want {
+			t.Fatalf("%s: %d accounts removed, %v; want %d", what, got, err, want)
+		}
+	}
+
+	// Only the standing account holds the number's key: the revoke keeps it.
+	lonely := w.number(t, "Lonely")
+	standing := w.standingAccount(t)
+	w.reads(t, standing, lonely)
+	token := w.legacyToken(t, w.owner, standing, lonely)
+	// A live old token on a number the owner holds the key of.
+	live := w.standingAccount(t)
+	w.reads(t, live, w.shared)
+	w.legacyToken(t, w.owner, live, w.shared)
+	// An old token Wappie's own key revoke ended, by its prefix: its
+	// account stays behind, on a number the owner holds the key of.
+	left := w.standingAccount(t)
+	w.reads(t, left, w.shared)
+	key, err := w.apiKeys.IssueActingAsForDevices(ctx, w.tenant.String(), store.LegacyTokenPrefix+"Claude", store.ScopeRead, &w.owner,
+		&left, []uuid.UUID{w.shared}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix, _, _ := strings.Cut(key, ".")
+	if err := w.apiKeys.Revoke(ctx, w.tenant.String(), prefix); err != nil {
+		t.Fatal(err)
+	}
+	if !w.member(t, left) {
+		t.Fatal("the key revoke removed its account")
+	}
+
+	act, wrote, err := w.c.RunMCPLegacyTokenRevoke(ctx, w.mcpCommand(ctx, t, kc.OpMCPLegacyTokenRevoke, admin, adminSub), token)
+	ranAct(t, "the revoke", act, err)
+	if !wrote || !w.keyRevoked(t, token) || !w.member(t, standing) {
+		t.Fatalf("the revoke: wrote %v, revoked %v, member %v", wrote, w.keyRevoked(t, token), w.member(t, standing))
+	}
+	sweep("no person holds the lonely key yet", 1)
+	if !w.member(t, standing) || !w.member(t, live) || w.member(t, left) {
+		t.Fatalf("the first pass: kept %v, live %v, left behind %v", w.member(t, standing), w.member(t, live), w.member(t, left))
+	}
+	sweep("the condition still fails", 0)
+	if !w.member(t, standing) {
+		t.Fatal("a pass removed the kept account while no person held the key")
+	}
+
+	// A person gets the key: the next pass removes the account, with no
+	// command, and the person's key stays.
+	w.grantAt(t, lonely, w.owner, 1)
+	w.set(t, lonely, w.owner, true, false, false)
+	sweep("a person holds the key", 1)
+	if p, g := w.holds(t, standing, lonely); w.member(t, standing) || p != 0 || g != 0 {
+		t.Fatalf("after the pass: member %v, %d permissions, %d grants", w.member(t, standing), p, g)
+	}
+	if p, g := w.holds(t, w.owner, lonely); p != 1 || g != 1 {
+		t.Fatalf("the owner's: %d permissions, %d grants", p, g)
+	}
+	if !w.member(t, live) {
+		t.Fatal("a live old token's account went")
+	}
+	sweep("nothing left", 0)
 }
 
 // TestMCPActsLockOrder (the plan's 3.4 and 9): the MCP acts at the same
