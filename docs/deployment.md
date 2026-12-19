@@ -394,7 +394,14 @@ re-pairing is necessary for frontend extraction.
 Migration 0050 keeps a deleted number 30 days, recoverable by an owner, and
 then purges it ([device lifecycle](devices.md#deletion-and-recovery)). The
 hourly janitor of every server process does the purge, in every workspace
-whatever its status. Every deletion, recovery, purge and move to Personal
+whatever its status. An owner may bring the date to now from the console
+(`POST /v1/devices/{id}/purge`, [purging at once](devices.md#purging-at-once)):
+nothing is deleted in the request, and the janitor's next pass purges the
+number as any due one, so it ends within about an hour, and not while
+`WS_DELETED_NUMBER_PURGE=hold`. The ledger has no line for the new date: a
+restore from a snapshot taken before that request, and before the purge
+ended, brings the number back with its deletion's own 30-day date, and the
+owner purges it again. Every deletion, recovery, purge and move to Personal
 is also appended to the **deletion ledger**, a file outside the database
 that a restore replays over an older snapshot, so that no number deleted,
 purged or moved since the snapshot comes back as it was. The events behind

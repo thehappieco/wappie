@@ -521,7 +521,7 @@ transaction):
 
 | Act (its name in the logs) | Hook | Parties |
 |---|---|---|
-| `device.delete`, `device.recover` | `RequireFresh` | the owner, `IfStale` |
+| `device.delete`, `device.recover`, `device.purge` | `RequireFresh` | the owner, `IfStale` (`device.purge` is an owner's purge at once, [devices](devices.md#purging-at-once)) |
 | `device.stop` by a person | `RequireFresh` | the person, `IfStale` (an API key's stop is never gated) |
 | `pair` | `RequireFresh` | the person `IfStale`, each other account the pairing's grants give the key to `Always` (a key's pairing is never gated) |
 | `device.transfer.preview` | `RequireFresh` | the mover, `Stored` |

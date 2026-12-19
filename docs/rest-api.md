@@ -63,7 +63,11 @@ an external installation; authenticate separately at each origin.
 
 All IDs in paths are complete, nonzero UUIDs. Unknown and repeated query
 parameters are rejected. Query strings are limited to 8192 bytes. Only GET
-(and HTTP HEAD semantics) is registered for these archive resources.
+(and HTTP HEAD semantics) is registered for these archive resources. One
+write shares their prefix: an owner's `POST /v1/devices/{id}/purge`, the
+console's purge of a deleted number at once ([device lifecycle](devices.md#purging-at-once)),
+which takes a person's session only and is not part of this API or its
+OpenAPI document.
 
 | Route | Successful response and limits |
 | --- | --- |
