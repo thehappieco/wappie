@@ -452,7 +452,7 @@ func TestCommandOrder(t *testing.T) {
 		r.Delivery != store.DeliveryDropped {
 		t.Fatalf("a stuck row's answer: %+v", r)
 	}
-	if st, err := l.c.SettingsStatus(ctx); err != nil || st.StuckAt == nil || st.Retrying != 0 || len(st.Sections) != 2 ||
+	if st, err := l.c.SettingsStatus(ctx); err != nil || st.StuckAt == nil || st.Retrying != 0 || len(st.Sections) != 6 ||
 		!slices.ContainsFunc(st.Results, func(r store.ContractResultCount) bool { return r.Code == store.CommandRateLimited && r.N == 1 }) {
 		t.Fatalf("the status of a stuck row: %+v %v", st, err)
 	}
@@ -504,7 +504,8 @@ func TestCommandReset(t *testing.T) {
 		(SELECT count(*) FROM contract_persons WHERE due_at <= clock_timestamp() AND tries = 0)`).Scan(&memory, &due, &persons); err != nil {
 		t.Fatal(err)
 	}
-	if st.FeedCursor != 0 || memory != 0 || due != 1 || persons != 1 {
+	// The workspace's three sections (0056: integrations, mcp, numbers).
+	if st.FeedCursor != 0 || memory != 0 || due != 3 || persons != 1 {
 		t.Fatalf("after the reset: cursor %d, %d memory rows, %d sections and %d persons due afresh", st.FeedCursor, memory, due, persons)
 	}
 	if r := l.row(t, done.ID); r.Delivery != store.DeliveryAccepted {

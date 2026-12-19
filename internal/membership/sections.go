@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -37,9 +38,13 @@ import (
 // Cloud's kinds within seconds.
 
 // rendered are the sections this binary sends. The sender picks only
-// their rows, so a row a later binary added (mcp, integrations) never
-// holds it in a loop after a rollback (DS25).
-var rendered = []string{kc.SectionNumbers, kc.SectionInstallations}
+// their rows, so a row a later binary added (mcp) never holds it in a loop
+// after a rollback (DS25).
+var rendered = []string{kc.SectionNumbers, kc.SectionInstallations, kc.SectionIntegrations}
+
+// Renders reports whether this binary sends section: contract settings
+// status --check owes nothing of a row it never sends.
+func Renders(section string) bool { return slices.Contains(rendered, section) }
 
 // sectionSender is one leader's sender of the settings sections, and of
 // the persons' documents (person.go), as one sender.
@@ -53,9 +58,10 @@ type sectionSender struct {
 	leftOut map[uuid.UUID]int
 	// warned spaces the WARNs of failed sends.
 	warned time.Time
-	// dropped is, per workspace, the rows its last section left out because
-	// the wire refuses them: their ERROR is logged once per run.
-	dropped map[uuid.UUID]string
+	// dropped is, per section and workspace, the rows its last section
+	// left out because the wire refuses them: their ERROR is logged once
+	// per run.
+	dropped map[string]string
 	// relinkable is, per workspace, what its last section sent of each
 	// live logged-out number's can_relink that no row change shows: a
 	// pairing's start and end, and a half of its identity whatsmeow's map
@@ -123,7 +129,7 @@ func (s *sectionSender) run(ctx context.Context) {
 			}
 			continue
 		}
-		next, ok, err := c.NextSection(ctx, rendered)
+		next, ok, err := c.NextSection(ctx, cfg.picks())
 		var person store.ContractPersonDue
 		var pok bool
 		if err == nil {
@@ -220,25 +226,30 @@ func (s *sectionSender) applyPersonNotices(ctx context.Context) bool {
 	return true
 }
 
-// applySectionNotices makes the workspaces the notices named due within
-// their debounce.
+// applySectionNotices makes the sections the notices named due within
+// their debounce, one statement per group and debounce (sectionDirt).
 func (s *sectionSender) applySectionNotices(ctx context.Context) bool {
 	sw := s.sw
 	c := sw.l.Members.Contract
-	ids, flips, all := sw.sections.take()
-	if !all && len(ids) == 0 && len(flips) == 0 {
-		return true
-	}
-	err := c.SectionsDirty(ctx, ids, all, or(sw.cfg.SectionDebounce, sectionDebounce))
-	if err == nil {
-		err = c.SectionsDirty(ctx, flips, false, or(sw.cfg.ConnectionDebounce, connectionDebounce))
-	}
-	if err != nil {
-		sw.sections.give(ids, flips, all)
-		if ctx.Err() == nil {
-			sw.l.log().Warn("contract: could not make the changed workspaces' sections due", "error", err)
+	dirts := sw.sections.take()
+	for i, d := range dirts {
+		debounce := or(sw.cfg.SectionDebounce, sectionDebounce)
+		if d.slow {
+			debounce = or(sw.cfg.ConnectionDebounce, connectionDebounce)
 		}
-		return false
+		var err error
+		if sections := d.sections(); sections == nil {
+			err = c.SectionsDirty(ctx, d.ids, d.all, debounce)
+		} else {
+			err = c.SectionsDirtyIn(ctx, d.ids, d.all, sections, debounce)
+		}
+		if err != nil {
+			sw.sections.give(dirts[i:])
+			if ctx.Err() == nil {
+				sw.l.log().Warn("contract: could not make the changed workspaces' sections due", "error", err)
+			}
+			return false
+		}
 	}
 	return true
 }
@@ -329,8 +340,11 @@ func (s *sectionSender) lookCloud(ctx context.Context) {
 // section: sendInstallations). It reports false when no outcome could be
 // stored, and the section is due as it was.
 func (s *sectionSender) send(ctx context.Context, next store.ContractSectionDue) bool {
-	if next.Section == kc.SectionInstallations {
+	switch next.Section {
+	case kc.SectionInstallations:
 		return s.sendInstallations(ctx, next)
+	case kc.SectionIntegrations:
+		return s.sendIntegrations(ctx, next)
 	}
 	sw := s.sw
 	l, m := sw.l, sw.l.Members
@@ -368,7 +382,7 @@ func (s *sectionSender) send(ctx context.Context, next store.ContractSectionDue)
 		}
 		return stored
 	}
-	s.droppedRows(ctx, ws, dropped)
+	s.droppedRows(ctx, ws, kc.SectionNumbers, dropped)
 	err = m.Client.PutSettings(ctx, doc)
 	if ctx.Err() != nil {
 		// The leader is stopping: the next sends again at its start.
@@ -488,6 +502,78 @@ func (s *sectionSender) sendInstallations(ctx context.Context, next store.Contra
 	return stored
 }
 
+// sendIntegrations measures one workspace's integrations section (R4;
+// store.IntegrationsOf), renders it (integrationsSection), checks it,
+// sends it and records what the platform answered, as send does the
+// numbers section's: one the kit would refuse is recorded local_invalid,
+// never sent, with one ERROR per run; rows left out are one ERROR per run.
+// It reports false when no outcome could be stored, and the section is
+// due as it was.
+func (s *sectionSender) sendIntegrations(ctx context.Context, next store.ContractSectionDue) bool {
+	sw := s.sw
+	l, m := sw.l, sw.l.Members
+	c, ws := m.Contract, next.Workspace
+	read, ok, err := c.IntegrationsOf(ctx, ws)
+	switch {
+	case err != nil:
+		if ctx.Err() != nil {
+			return true
+		}
+		l.log().Warn("contract: could not read a workspace's integrations section", "workspace", ws, "error", err)
+		_, stored := s.record(ctx, ws, store.SectionIntegrations, next.Seq, next.DueAt, store.SnapshotFailed, "database")
+		return stored
+	case !ok:
+		// Parked meanwhile, or no snapshot numbered yet: nothing goes.
+		return true
+	}
+	doc, dropped, why, rule := integrationsSection(read, sw.mode(), sw.assistants(), sw.cfg.Assistants)
+	if why != "" {
+		class := "local_invalid:" + why
+		rec, stored := s.record(ctx, ws, store.SectionIntegrations, read.Seq, read.MeasuredAt, store.SnapshotFailed, class)
+		if stored && rec.Recorded && rec.Before != class {
+			attrs := []any{"workspace", ws, "reason", why, "keys", len(read.Keys), "integrations", len(read.Integrations)}
+			if rule != nil {
+				attrs = append(attrs, "rule", rule.Error())
+			}
+			l.log().Error("contract: a workspace's integrations section is not sent: Wappie would not send it", attrs...)
+			if err := c.RecordError(ctx, store.ContractErrorSectionInvalid); err != nil && ctx.Err() == nil {
+				l.log().Warn("contract: could not record an ERROR", "error", err)
+			}
+		}
+		return stored
+	}
+	s.droppedRows(ctx, ws, kc.SectionIntegrations, dropped)
+	err = m.Client.PutSettings(ctx, doc)
+	if ctx.Err() != nil {
+		// The leader is stopping: the next sends again at its start.
+		return true
+	}
+	outcome, class := snapshotResult(err)
+	rec, stored := s.record(ctx, ws, store.SectionIntegrations, read.Seq, read.MeasuredAt, outcome, class)
+	switch {
+	case !rec.Recorded:
+	case outcome == store.SnapshotAccepted:
+		l.log().Debug("contract: integrations section accepted", "workspace", ws, "seq", read.Seq,
+			"integrations", len(read.Integrations), "accepts", len(doc.Accepts))
+	case rec.Parked:
+		attrs := []any{"workspace", ws, "class", class}
+		if rec.NotFoundSince != nil {
+			attrs = append(attrs, "not_found_since", rec.NotFoundSince.UTC().Format(time.RFC3339))
+		}
+		l.log().Error("contract: a workspace's integrations section is parked", attrs...)
+		if err := c.RecordError(ctx, store.ContractErrorSectionParked); err != nil && ctx.Err() == nil {
+			l.log().Warn("contract: could not record an ERROR", "error", err)
+		}
+	default:
+		if time.Since(s.warned) >= warnEvery {
+			s.warned = time.Now()
+			l.log().Warn("contract: an integrations section was not accepted",
+				append([]any{"workspace", ws, "tries", rec.Tries}, callAttrs(err)...)...)
+		}
+	}
+	return stored
+}
+
 // installationsDoc is read's installations section as the leader sends
 // it: Wappie Cloud's producer, no snapshot_seq, the data as Cloud
 // rendered it, and accepts Cloud's only for its document in the mode on
@@ -504,23 +590,28 @@ func installationsDoc(read store.ContractCloudSection, mode string) kc.SettingsD
 
 // droppedRows logs at ERROR, once per run for the same rows, and records
 // for --check, the rows a section of ws leaves out because the wire refuses
-// them: a bug of Wappie's, never a row of the database (numbersSection).
-func (s *sectionSender) droppedRows(ctx context.Context, ws uuid.UUID, dropped []uuid.UUID) {
+// them: a bug of Wappie's, never a row of the database (numbersSection,
+// integrationsSection).
+func (s *sectionSender) droppedRows(ctx context.Context, ws uuid.UUID, section string, dropped []uuid.UUID) {
+	at := section + "/" + ws.String()
 	if len(dropped) == 0 {
-		delete(s.dropped, ws)
+		delete(s.dropped, at)
 		return
 	}
 	key := fmt.Sprint(dropped)
-	if s.dropped[ws] == key {
+	if s.dropped[at] == key {
 		return
 	}
 	if s.dropped == nil {
-		s.dropped = map[uuid.UUID]string{}
+		s.dropped = map[string]string{}
 	}
-	s.dropped[ws] = key
+	s.dropped[at] = key
 	l := s.sw.l
-	l.log().Error("contract: a workspace's numbers section leaves out rows the wire refuses: it goes truncated",
-		"workspace", ws, "rows", len(dropped), "first", dropped[0])
+	msg := "contract: a workspace's numbers section leaves out rows the wire refuses: it goes truncated"
+	if section == kc.SectionIntegrations {
+		msg = "contract: a workspace's integrations section leaves out rows the wire refuses: it goes truncated"
+	}
+	l.log().Error(msg, "workspace", ws, "rows", len(dropped), "first", dropped[0])
 	if err := l.Members.Contract.RecordError(ctx, store.ContractErrorSectionInvalid); err != nil && ctx.Err() == nil {
 		l.log().Warn("contract: could not record an ERROR", "error", err)
 	}

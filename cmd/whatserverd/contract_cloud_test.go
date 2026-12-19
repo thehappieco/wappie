@@ -185,8 +185,11 @@ func TestContractCloudCommand(t *testing.T) {
 	}
 	execSQL(t, pool, `UPDATE contract_settings_state SET mode_changed_at = clock_timestamp() - interval '2 hours',
 		read_at = clock_timestamp(), first_read_at = clock_timestamp()`)
+	// The numbers and integrations sections accepted (both are sent, the
+	// integrations one with accepts [] while the assistants switch is
+	// off): only the installations ones are looked at.
 	execSQL(t, pool, `UPDATE contract_sections SET ok_at = clock_timestamp(), due_at = clock_timestamp() + interval '1 hour'
-		WHERE section = 'numbers'`)
+		WHERE section IN ('numbers', 'integrations')`)
 	_, findings, _ = settingsRun(t, c)
 	if has(findings, "workspace "+bare.String()) || !has(findings, "workspace "+ws.String()+" has no installations section accepted") {
 		t.Fatalf("installations sections, one with a document: %v", findings)

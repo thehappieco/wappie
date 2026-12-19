@@ -486,21 +486,8 @@ func (m *MCPConnections) SetAIControls(ctx context.Context, tenant, actor uuid.U
 		if widens && !creator {
 			return ErrMembershipForbidden
 		}
-		if in.Paused != nil {
-			if _, err := tx.Exec(ctx, `UPDATE mcp_connections SET ai_paused_at = CASE WHEN $3 THEN coalesce(ai_paused_at, now()) END
-				WHERE id=$1 AND tenant_id=$2`, id, tenant, *in.Paused); err != nil {
-				return err
-			}
-		}
-		if in.Off != nil {
-			if _, err := tx.Exec(ctx, `UPDATE mcp_connections SET ai_off=$3 WHERE id=$1 AND tenant_id=$2`, id, tenant, *in.Off); err != nil {
-				return err
-			}
-		}
-		if in.CapSet {
-			if _, err := tx.Exec(ctx, `UPDATE mcp_connections SET ai_cap_tokens=$3 WHERE id=$1 AND tenant_id=$2`, id, tenant, in.Cap); err != nil {
-				return err
-			}
+		if err := writeAIControlsTx(ctx, tx, tenant, id, in); err != nil {
+			return err
 		}
 		out, err = aiAuthorizationTx(ctx, tx, tenant, id)
 		return err
@@ -509,6 +496,30 @@ func (m *MCPConnections) SetAIControls(ctx context.Context, tenant, actor uuid.U
 		return AIAuthorization{}, err
 	}
 	return out, nil
+}
+
+// writeAIControlsTx is SetAIControls's write of in on the row id of
+// tenant, which the caller holds FOR UPDATE and has judged (the console's
+// ai.integration_narrow writes it too): a pause kept at its first time, the
+// functions off, the cap.
+func writeAIControlsTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, id string, in AIControls) error {
+	if in.Paused != nil {
+		if _, err := tx.Exec(ctx, `UPDATE mcp_connections SET ai_paused_at = CASE WHEN $3 THEN coalesce(ai_paused_at, now()) END
+			WHERE id=$1 AND tenant_id=$2`, id, tenant, *in.Paused); err != nil {
+			return err
+		}
+	}
+	if in.Off != nil {
+		if _, err := tx.Exec(ctx, `UPDATE mcp_connections SET ai_off=$3 WHERE id=$1 AND tenant_id=$2`, id, tenant, *in.Off); err != nil {
+			return err
+		}
+	}
+	if in.CapSet {
+		if _, err := tx.Exec(ctx, `UPDATE mcp_connections SET ai_cap_tokens=$3 WHERE id=$1 AND tenant_id=$2`, id, tenant, in.Cap); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RevokeAI ends one of the workspace's AI authorizations on a person's
@@ -534,25 +545,33 @@ func (m *MCPConnections) RevokeAI(ctx context.Context, tenant, actor uuid.UUID, 
 		if createdBy != actor && !managerRole(role) {
 			return ErrMembershipForbidden
 		}
-		if _, err := endMCPConnectionTx(ctx, tx, tenant, id, statusRevoked, ReasonConsole); err != nil {
-			return err
-		}
-		if deleteResults {
-			// A deleted number's results stay for its recovery, as in
-			// DeleteAIDerivedOf.
-			tag, err := tx.Exec(ctx, `DELETE FROM ai_derived WHERE tenant_id=$1 AND authorization_id=$2
-				AND device_id IN (SELECT id FROM devices)`, tenant, id)
-			if err != nil {
-				return err
-			}
-			deleted = tag.RowsAffected()
-		}
-		return nil
+		_, deleted, err = revokeAITx(ctx, tx, tenant, id, deleteResults)
+		return err
 	})
 	if err != nil {
 		return "", 0, err
 	}
 	return reader, deleted, nil
+}
+
+// revokeAITx is RevokeAI's write on the row id of tenant, judged by the
+// caller (the console's ai.integration_revoke runs it too): the row ended
+// revoked, reason console, with the same cascade as any connection
+// (ended: it was live), and with deleteResults its stored results deleted,
+// a deleted number's kept for its recovery, as in DeleteAIDerivedOf.
+func revokeAITx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, id string, deleteResults bool) (ended bool, deleted int64, err error) {
+	if ended, err = endMCPConnectionTx(ctx, tx, tenant, id, statusRevoked, ReasonConsole); err != nil {
+		return false, 0, err
+	}
+	if deleteResults {
+		tag, err := tx.Exec(ctx, `DELETE FROM ai_derived WHERE tenant_id=$1 AND authorization_id=$2
+			AND device_id IN (SELECT id FROM devices)`, tenant, id)
+		if err != nil {
+			return false, 0, err
+		}
+		deleted = tag.RowsAffected()
+	}
+	return ended, deleted, nil
 }
 
 // RecordAIAlert keeps what the reader reported about one of its AI

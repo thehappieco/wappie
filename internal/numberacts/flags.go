@@ -50,6 +50,11 @@ func (r *Runner) accessChanged(wrote bool) {
 // commit and within one bound for them all: the executor waits on it, and
 // a reader not told now is told again within 30 seconds.
 func (r *Runner) tellEnded(ctx context.Context, ended []store.EndedConnection) {
+	r.tellEndedFor(ctx, ended, store.ReasonAccessLost)
+}
+
+// tellEndedFor is tellEnded of connections an act ended for reason.
+func (r *Runner) tellEndedFor(ctx context.Context, ended []store.EndedConnection, reason string) {
 	if len(ended) == 0 || r.Readers == nil {
 		return
 	}
@@ -57,6 +62,6 @@ func (r *Runner) tellEnded(ctx context.Context, ended []store.EndedConnection) {
 	defer cancel()
 	for _, e := range ended {
 		r.Readers.TellRevoked(tctx, e.Reader, e.ID)
-		r.log().Info("mcp connection revoked", "connection", e.ID, "reason", store.ReasonAccessLost)
+		r.log().Info("mcp connection revoked", "connection", e.ID, "reason", reason)
 	}
 }

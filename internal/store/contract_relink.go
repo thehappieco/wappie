@@ -108,7 +108,7 @@ func (c *Contract) FinishInProgress(ctx context.Context, id uuid.UUID, r Command
 			if err := finishInProgressTx(ctx, tx, id, r); err != nil {
 				return err
 			}
-			return actSectionDueTx(ctx, tx, *workspace)
+			return actSectionsDueTx(ctx, tx, *workspace, SectionNumbers)
 		})
 	})
 }
@@ -240,7 +240,7 @@ func (c *Contract) AttachRelinkCommand(ctx context.Context, run ContractRun, dev
 				return err
 			}
 			out = ContractAct{Result: r, Seq: seq}
-			if err := actSectionDueTx(ctx, tx, run.Workspace); err != nil {
+			if err := actSectionsDueTx(ctx, tx, run.Workspace, SectionNumbers); err != nil {
 				return err
 			}
 			return snapshotDueNowTx(ctx, tx, run.Workspace)

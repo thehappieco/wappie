@@ -995,9 +995,14 @@ type ContractSettingsStatus struct {
 	RetryError     string
 	// StuckAt is the latest rate_limited answered after CommandRunTries
 	// failed runs.
-	StuckAt  *time.Time
-	Sections []ContractSectionStatus
-	Persons  []ContractPersonStatus
+	StuckAt *time.Time
+	// AssistantsAgain counts the open ai.* and mcp.* rows delivered again
+	// (0056's down-step refuses while one is open); the oldest was taken
+	// at OldestAssistantsAgain.
+	AssistantsAgain       int64
+	OldestAssistantsAgain *time.Time
+	Sections              []ContractSectionStatus
+	Persons               []ContractPersonStatus
 }
 
 // SettingsStatus reads the settings part's state, the ledger's counts, every
@@ -1026,6 +1031,11 @@ func (c *Contract) SettingsStatus(ctx context.Context) (ContractSettingsStatus, 
 				WHERE outcome IS NOT NULL AND delivery IS NULL AND `+commandLive+` ORDER BY result_at, id LIMIT 1), ''),
 			coalesce((SELECT run_error FROM contract_commands WHERE outcome IS NULL AND run_tries > 0 AND `+commandLive+`
 				ORDER BY taken_at, id LIMIT 1), '')`).Scan(&out.UndeliveredError, &out.RetryError); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT count(*), min(taken_at) FROM contract_commands
+			WHERE producer = $1 AND again AND outcome IS NULL AND `+assistantKindsSQL+` AND `+commandLive, ProducerWappie).
+			Scan(&out.AssistantsAgain, &out.OldestAssistantsAgain); err != nil {
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT outcome, coalesce(code, ''), count(*) FROM contract_commands

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -67,7 +68,19 @@ var (
 	errNotOurs = errors.New("membership: a command's target is not one of Wappie's ids")
 	// errNotRun is a kind this binary has no runner for.
 	errNotRun = errors.New("membership: no runner for the command's kind")
+	// errInvalidValue is a value the kit takes and Wappie stores not: an
+	// ai.integration_narrow's cap of 0 (the platform's P3), judged before
+	// the target, the role and "ended counts as done", so a rerun answers
+	// the same.
+	errInvalidValue = errors.New("membership: a command's value is not one Wappie stores")
 )
+
+// assistantTightening reports whether cmd is a tightening of the
+// integrations or mcp section (the kit's CommandKind.Tightening).
+func assistantTightening(cmd store.ContractCommand) bool {
+	k, ok := kc.CommandKindOf(App, cmd.Kind)
+	return ok && k.Tightening && assistantSection(k.Section)
+}
 
 // runCommand judges one row and runs its kind; false when neither a result
 // nor a failed run could be recorded.
@@ -102,7 +115,7 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 	if cmd.Producer == store.ProducerWappieCloud {
 		return sw.refuseCloud(ctx, cmd)
 	}
-	if cmd.Producer != store.ProducerWappie || !slices.Contains(accepts(sw.mode(), cmd.Section), cmd.Kind) {
+	if cmd.Producer != store.ProducerWappie || !slices.Contains(runsNow(sw.mode(), sw.assistants(), cmd.Section, cmd.Again), cmd.Kind) {
 		return refuse(code(kc.CodeKindNotAccepted), "R0")
 	}
 	docs, err := store.BasedOnDocs(cmd.BasedOnDocs)
@@ -145,9 +158,16 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 		}
 	}
 	if cmd.Workspace != nil {
-		// R3.
+		// R3. A tightening of the assistants' sections in a recorded
+		// workspace Wappie has no tenants row of goes to its act, which
+		// answers it ran with nothing written (the platform's conformance
+		// fix 1: there is nothing to take away there). A team the record
+		// holds closed is team_closed first, tenants row or none, as for
+		// every kind Wappie has the workspace of.
 		switch {
-		case !facts.Recorded, !facts.Local:
+		case !facts.Recorded:
+			return refuse(code(kc.CodeNotFound), "R3")
+		case !facts.Local && !assistantTightening(cmd):
 			return refuse(code(kc.CodeNotFound), "R3")
 		case facts.Status == "closed":
 			return refuse(code(kc.CodeTeamClosed), "R3")
@@ -182,6 +202,8 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 		return sw.unreadable(ctx, cmd, refuse)
 	case errors.Is(err, errNotOurs):
 		return refuse(code(kc.CodeNotFound), "R5")
+	case errors.Is(err, errInvalidValue):
+		return refuse(code(kc.CodeInvalidValue), "params")
 	case errors.Is(err, errNotRun):
 		return refuse(code(kc.CodeKindNotAccepted), "R0")
 	case errors.Is(err, store.ErrCommandFinished):
@@ -396,6 +418,9 @@ func (sw *settingsWork) dispatch(ctx context.Context, cmd store.ContractCommand,
 		}
 		return acts.RegistrationDelete(ctx, run, row)
 	}
+	if cmd.Section == kc.SectionIntegrations {
+		return runAI(ctx, acts, run, cmd, target)
+	}
 	item, err := ourID(target.Item)
 	if err != nil {
 		return store.ContractAct{}, err
@@ -457,4 +482,82 @@ func runFlags(ctx context.Context, acts *numberacts.Runner, run numberacts.Run, 
 		return store.ContractAct{}, errUnreadable
 	}
 	return act, err
+}
+
+// runAI runs an AI kind (R4) on its target's row: a narrowing's params
+// first, member by member as the kit read them (a cap of 0 is
+// errInvalidValue, before anything else, P3), then the row's id as one of
+// Wappie's (a non-UUID is errNotOurs, not_found: it was never Wappie's).
+func runAI(ctx context.Context, acts *numberacts.Runner, run numberacts.Run, cmd store.ContractCommand, target kc.CommandTarget) (store.ContractAct, error) {
+	var narrow store.AINarrow
+	var deleteResults bool
+	switch cmd.Kind {
+	case kc.OpAIIntegrationNarrow:
+		n, err := narrowParams(cmd.Params)
+		if err != nil {
+			return store.ContractAct{}, err
+		}
+		narrow = n
+	case kc.OpAIIntegrationRevoke:
+		var p map[string]json.RawMessage
+		if json.Unmarshal(cmd.Params, &p) != nil || json.Unmarshal(p["delete_results"], &deleteResults) != nil {
+			return store.ContractAct{}, errUnreadable
+		}
+	}
+	row, err := ourID(target.Row)
+	if err != nil {
+		return store.ContractAct{}, err
+	}
+	var act store.ContractAct
+	switch cmd.Kind {
+	case kc.OpAIProviderKeyDelete:
+		act, err = acts.AIProviderKeyDelete(ctx, run, row)
+	case kc.OpAIIntegrationNarrow:
+		act, err = acts.AIIntegrationNarrow(ctx, run, row, narrow)
+	case kc.OpAIIntegrationRevoke:
+		act, err = acts.AIIntegrationRevoke(ctx, run, row, deleteResults)
+	default:
+		return store.ContractAct{}, errNotRun
+	}
+	if errors.Is(err, store.ErrInvalidNarrow) {
+		return store.ContractAct{}, errUnreadable
+	}
+	return act, err
+}
+
+// narrowParams reads an ai.integration_narrow's params as the kit read
+// them: after holds exactly one of paused (true), cap (a number) or
+// function:<id> (false); a cap of 0 is errInvalidValue.
+func narrowParams(raw json.RawMessage) (store.AINarrow, error) {
+	var p map[string]json.RawMessage
+	var after map[string]json.RawMessage
+	if json.Unmarshal(raw, &p) != nil || json.Unmarshal(p["after"], &after) != nil || len(after) != 1 {
+		return store.AINarrow{}, errUnreadable
+	}
+	for member, v := range after {
+		switch {
+		case member == "paused":
+			var paused bool
+			if json.Unmarshal(v, &paused) != nil || !paused {
+				return store.AINarrow{}, errUnreadable
+			}
+			return store.AINarrow{Pause: true}, nil
+		case member == "cap":
+			var limit int64
+			if json.Unmarshal(v, &limit) != nil || limit < 0 {
+				return store.AINarrow{}, errUnreadable
+			}
+			if limit == 0 {
+				return store.AINarrow{}, errInvalidValue
+			}
+			return store.AINarrow{CapSet: true, Cap: limit}, nil
+		case strings.HasPrefix(member, "function:"):
+			var on bool
+			if json.Unmarshal(v, &on) != nil || on {
+				return store.AINarrow{}, errUnreadable
+			}
+			return store.AINarrow{Function: strings.TrimPrefix(member, "function:")}, nil
+		}
+	}
+	return store.AINarrow{}, errUnreadable
 }

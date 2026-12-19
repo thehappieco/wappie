@@ -6,9 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
+	"whatserver2/internal/config"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/numberacts"
 	"whatserver2/internal/store"
@@ -172,7 +174,13 @@ func contractSettingsStatus(ctx context.Context, c *store.Contract, check bool, 
 	w.f("results (30 days): %s", strings.Join(counts, ", "))
 	w.f("commands: open %d (oldest taken %s), retrying %d, undelivered %d (oldest %s), parked %d (last %s)",
 		st.Open, ago(now, st.OldestOpen), st.Retrying, st.Undelivered, ago(now, st.OldestUndelivered), st.Parked, ago(now, st.LastParked))
-	w.f("numbers sections: %d", len(st.Sections))
+	numbers := 0
+	for _, sec := range st.Sections {
+		if sec.Section == store.SectionNumbers {
+			numbers++
+		}
+	}
+	w.f("numbers sections: %d", numbers)
 	for _, sec := range st.Sections {
 		state := sec.Status
 		if state == "" {
@@ -201,6 +209,7 @@ func contractSettingsStatus(ctx context.Context, c *store.Contract, check bool, 
 		}
 	}
 	w.f("person documents: %d (%d accepted, %d parked)", len(st.Persons), accepted, parked)
+	assistantsLines(w, st)
 	if w.err != nil || !check {
 		return w.err
 	}
@@ -269,12 +278,17 @@ func settingsFindings(st store.ContractSettingsStatus) []string {
 	if st.StuckAt != nil && now.Sub(*st.StuckAt) <= checkErrors {
 		out = append(out, fmt.Sprintf("a command was answered rate_limited after %d failed runs at %s", store.CommandRunTries, stamp(*st.StuckAt)))
 	}
+	out = append(out, assistantsFindings(st)...)
 	if !following {
 		return out
 	}
 	for _, sec := range st.Sections {
 		if sec.Section == store.SectionInstallations && !sec.CloudDocument {
 			// Wappie Cloud never measured it: nothing is sent, nothing owed.
+			continue
+		}
+		if !membership.Renders(sec.Section) {
+			// A row this binary never sends (DS25): nothing owed.
 			continue
 		}
 		why := ""
@@ -363,5 +377,26 @@ func (a *app) settingsConfig() membership.SettingsConfig {
 		acts.Sockets = a.ws
 	}
 	cfg.Acts = acts
+	cfg.Assistants = assistantsConfig(a.cfg.MCP, a.cfg.Signup.SMTP.Configured(), a.cfg.Env.IsProd())
 	return cfg
+}
+
+// assistantsConfig is the operator's half of the assistants as the
+// integrations and mcp sections read it: the connector's switches, its
+// deny list and default, the enclave reader's workspaces, and whether the
+// new-assistant e-mail can go (a mail server and the notice's origin, as
+// routes wires it).
+func assistantsConfig(m config.MCP, smtp, prod bool) membership.AssistantsConfig {
+	out := membership.AssistantsConfig{
+		Enabled: m.Enabled, ContentEnabled: m.ContentEnabled, MediaEnabled: m.MediaEnabled, SendEnabled: m.SendEnabled,
+		SendSelfEnabled: m.SendSelfEnabled, AIEnabled: m.AIEnabled,
+		DenyTenants: slices.Clone(m.DenyTenants), WorkspaceDefault: m.WorkspaceDefault,
+		Hosted: m.Hosted(), UnknownAllowed: m.UnknownAllowed(),
+		AIOffFeatures: slices.Clone(m.AIOffFeatures), AIOffProviders: slices.Clone(m.AIOffProviders),
+		NoticeMail: m.NoticeLinkOrigin(prod) != "" && smtp,
+	}
+	if enclave, ok := m.Reader(config.ContentReader); ok {
+		out.EnclaveAllTenants, out.EnclaveTenants = enclave.AllTenants, slices.Clone(enclave.Tenants)
+	}
+	return out
 }

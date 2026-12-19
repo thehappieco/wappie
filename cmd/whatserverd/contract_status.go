@@ -196,6 +196,9 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	} else {
 		cloudLines(w, cst)
 	}
+	if serr == nil {
+		assistantsLines(w, sst)
+	}
 	// Person invitations into a recorded team are paused (the plan's DB6):
 	// before the switch, B2b reads here how many of a team's will stop
 	// being redeemable once a document names it.

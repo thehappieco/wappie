@@ -672,6 +672,9 @@ func TestDownStepAfterDeletionAndRecovery(t *testing.T) {
 	}
 	down51 := func() {
 		t.Helper()
+		if _, err := w.pool.Exec(ctx, downStep(t, 56)); err != nil {
+			t.Fatalf("0056 down-step: %v", err)
+		}
 		if _, err := w.pool.Exec(ctx, downStep(t, 55)); err != nil {
 			t.Fatalf("0055 down-step: %v", err)
 		}

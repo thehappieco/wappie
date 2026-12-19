@@ -709,10 +709,15 @@ whatserverd contract settings status [--check]
   `item.sync_stop`, `item.sync_resume`, `item.sync_now`,
   `item.registration_delete`, `item.flags_raise`, `item.flags_drop`,
   `item.access_remove` and `item.relink` in `numbers`, nine kinds;
-  `person.notices_dismiss` and
-  `person.sign_out_everywhere` in the person's document) and runs them.
-  There is no switch per kind: a binary lists the kinds it runs from its
-  start, so the platform is told before a release that adds kinds (DS46). A switch makes every section and
+  `ai.provider_key_delete`, `ai.integration_narrow` and
+  `ai.integration_revoke` in `integrations`, listed and run only while
+  [the assistants switch](#the-assistants-switch) is on too;
+  `person.notices_dismiss` and `person.sign_out_everywhere` in the
+  person's document) and runs them. There is no switch per kind: a binary
+  lists the kinds it runs from its start, so the platform is told before
+  a release that adds kinds (DS46); the assistants switch holds the
+  integrations and mcp sections' kinds as one group, never one kind
+  alone. A switch makes every section and
   person document due at once, with the new `accepts`: in its own
   transaction, and again once the leader's watcher holds the new mode, so
   a document measured in between, and sent with the old `accepts`, goes
@@ -781,10 +786,10 @@ forgotten (`contract: failing sections due again`). A section is sent for
 every recorded workspace whose snapshot is numbered, a parked snapshot's
 included: its own `not_found` run and park stand for it, and a snapshot
 Wappie's check refused does not hold back a section the platform takes.
-A binary sends only the sections it renders (`numbers`, and since R7
-`installations` of Wappie Cloud's documents): a row of another section,
-which a later binary added (`mcp`, `integrations`), is never picked, so
-after a rollback the older binary never loops on it (DS25).
+A binary sends only the sections it renders (`numbers`, since R7
+`installations` of Wappie Cloud's documents, and since R4 `integrations`):
+a row of another section, which a later binary added (`mcp`), is never
+picked, so after a rollback the older binary never loops on it (DS25).
 
 ### Wappie Cloud's installations section
 
@@ -875,6 +880,116 @@ nothing.
 The way back: `whatserverd contract cloud off --platform-told`, which the
 stand-in and the refusals follow at once, and below 0055 its down-step
 ([Rolling back below 0055](deployment.md#rolling-back-below-0055)).
+
+### The assistants switch
+
+R4/R5 (migration 0056; the spec's 14.2 `integrations` and `mcp` sections
+and 14.7's `ai.*` and `mcp.*` kinds). Both sections are Wappie's own
+producer's, sent by the leader as the numbers section is, and their
+kinds are taken into the same ledger. Their switch is
+`contract_settings_state.assistants`, which starts `off`:
+
+```
+whatserverd contract assistants on|off --platform-told
+whatserverd contract assistants status [--check]
+```
+
+- **Off**, the integrations and mcp sections go with `accepts: []`
+  whatever the settings mode, and the leader answers their kinds
+  `kind_not_accepted`, but a row delivered `again`, which runs as the
+  settings mode alone allows: such a row comes only after Wappie's own
+  restore and is never issued again, so the switch never holds a
+  restore's tightening back (and 0056's down-step can go on once it ran).
+  **On**, the kinds this binary runs, while the settings mode is `on`.
+- Both ways need `--platform-told` (`contract assistants: the platform
+  reads the integrations and mcp sections' accepts as what Wappie runs`,
+  exit `4` without it, nothing changed). Either way makes every
+  integrations and mcp section due now, parks released for one try, in
+  the switch's transaction, and wakes every process's contract loop
+  (`assistants` on `wappie_contract_mode`; Wappie Cloud ignores it). The
+  leader reads the switch at each mode check and at that notice, before
+  the settings mode, and when it changed makes both sections due again
+  (INFO "contract: assistants switched"): a send measured before it saw
+  the switch may have gone with the old `accepts`.
+- **What makes them due.** 0056's notify-only triggers tell the leader
+  `ai:` and the workspace for a change the integrations section shows,
+  `mcp:` for one the mcp section shows (a workspace's own switch changes
+  both), and `ai+:` and `mcp+:` for their counters alone (charged tokens;
+  notices, sends and drafts), which wait the connection debounce (30
+  seconds) where the others wait the section debounce. A status check
+  (`last_seen_at`, `last_used_at`, `reader_notified_at`,
+  `access_version`) tells nothing. A number's change, a connection's
+  flip and 0051's dirty notices make the numbers and installations
+  sections due, never these two (neither shows a number, a permission or
+  a membership); 0051's `all` makes every section due. A flags drop or
+  access removal that ends connections makes both due in its act, beside
+  the numbers section. A workspace recorded gets its integrations, mcp
+  and numbers rows at once (`contract_sections_named`), and the leader's
+  start gives every recorded workspace any it lacks.
+
+`contract assistants status`, and `contract settings status` and
+`contract status`, print the switch, each section's rows (accepted,
+parked, `local_invalid`, and whether this binary sends it) and the
+`ai.*` and `mcp.*` rows delivered again that are still open. `--check`,
+and both other `--check`s, find `N ai.* and mcp.* commands delivered
+again are open, the oldest taken over 5 minutes ago, at …: the leader
+runs them whatever the assistants switch, and 0056's down-step refuses
+while one is open`, and while settings are followed and the switch is
+on, `workspace W's S section is not sent: Wappie would not send it (…);
+a switch's result shows only once it is accepted`. A parked one is the
+settings part's finding, as any section's. A section this binary does
+not send is owed nothing.
+
+The way back: `whatserverd contract assistants off --platform-told`, and
+below 0056 its down-step
+([Rolling back below 0056](deployment.md#rolling-back-below-0056)).
+
+### The integrations section
+
+R4 (the spec's 14.2 `integrations` section, the kit's
+`IntegrationsSettings`; the plan's 3.1 and 3.3). Each recorded platform
+workspace's AI area (`PUT /contract/v1/workspaces/{id}/settings/integrations`),
+measured in its own transaction after it takes its `state_seq` on the
+workspace's one clock, as the numbers section is (`Contract.IntegrationsOf`):
+an act that holds the record makes the measure wait and run again at a
+higher seq. The section carries every live key and every integration,
+unfiltered; the platform narrows them to Wappie's own rule before a
+person sees them (a key to its owner only, an integration to the
+workspace's owners and admins and to its creator), so it is wider than
+Wappie's own AI tab, which lists a person only their own keys, and only
+the integrations they created unless they are an owner or an admin. A
+person is a sub or `null`; no row carries an e-mail, a key, its suffix
+or envelope, the sealed configuration's own key labels or hashes, or a
+client's id.
+
+| Member | From |
+|---|---|
+| `state_seq`, `snapshot_seq`, `measured_at` | as the numbers section's: `contract_workspaces.sections_seq`, the last snapshot numbered, the database's clock at the measure; a workspace with no snapshot numbered yet sends no section |
+| `truncated` | a list over its bound (`provider_keys` over 200, `integrations` over 500) goes `[]` with `truncated`, never cut; a row left out, below, too |
+| `accepts` | `[]` with the assistants switch off or in `read`; in `on` with the switch on `ai.provider_key_delete`, `ai.integration_narrow` and `ai.integration_revoke` |
+| `ai_enabled` | the workspace's effective AI switch, as Wappie's connector answers it (`mcpview.Effective`): its own text, attachments and AI switches (or `WS_MCP_WORKSPACE_DEFAULT` while unset), the connector and its content, media and AI kill switches, the workspace not denied, and the enclave reader's workspaces; `false` with no local workspace |
+| `server_off` | `WS_AI_OFF_FEATURES` and `WS_AI_OFF_PROVIDERS`, never `null` |
+| `provider_keys[]` | every live `ai_keychain` row of the workspace (not deleted), whoever's, newest first: `owner` the sub of its person (`null` with none), `label` what `label.Name` lets leave (an id or a key's shape, as stored or as cleaned, is `null`; DS36) |
+| `integrations[]` | every `mcp_connections` row of kind `ai` live at the measure, or ended within 90 days of it (a revoked one at its `revoked_at`, any other at its deadline; an older one is left out with no `truncated`), newest first |
+| `integrations[].name` | `null`: Wappie stores none |
+| `integrations[].created_by` | the sub of its creator, or `null` |
+| `integrations[].status` | in this order: `ended` (revoked, expired, or live past its deadline), `paused` (a person's pause), `reseal`, `pending`, `active` |
+| `integrations[].functions[]` | the sealed configuration's functions in the kit's order, each with its provider, `on` false when the row's own `ai_off` names it (the server's off lists are `server_off`) |
+| `integrations[].cap` | never `null`: `limit` the least of the row's own cap and the sealed budget, `used` its charged tokens of the measure's month (UTC; never clamped to the limit), `period` `month` |
+| `integrations[].items` | the numbers the sealed configuration covers |
+| `integrations[].alerts[]` | the stored alerts, their empty function or provider `null` |
+| `integrations[].ended_at`, `end_reason` | only beside `ended`: `revoked_at` (the deadline for one expired) and `revoke_reason`; one live past its deadline, before the janitor writes it, ends at its deadline, `expired` |
+
+A workspace Wappie has no tenants row of sends true zeros: `ai_enabled`
+false, empty lists, the server's own off lists. A row whose stored
+configuration or alerts do not read, and a row the wire refuses alone,
+is left out and the section goes `truncated`, with an ERROR once per run
+(`section_invalid`), as the numbers section's rows. A section still over
+the call's limit empties its larger list, then the other, with
+`truncated`. A section that still fails is recorded
+`local_invalid:<why>` and logged at ERROR once per run, never sent. Its
+cadence and outcomes are the numbers section's, made due by 0056's
+triggers and by every AI act ([the assistants switch](#the-assistants-switch)).
 
 ### The command feed and the ledger
 
@@ -980,7 +1095,13 @@ check that fails answering it with the seq it was judged on (DS5, DS15):
    stored version of the current generation (`memberships_behind`,
    `retry_after` 5, the behind retry);
 4. for a workspace's kind, the workspace is recorded, Wappie's, and open
-   (`not_found`, `team_closed`; judged again in the act's transaction,
+   (`not_found`, `team_closed`; a tightening of the integrations section
+   in a recorded workspace Wappie has no tenants row of goes on to its
+   act, which answers it `ran` with nothing written, the platform's
+   conformance fix 1: there is nothing to take away there, unless the
+   record holds the team closed, which is `team_closed` first, as with a
+   tenants row; judged again
+   in the act's transaction,
    which holds the record, so a closing stored in between, by the
    freshness below for one, is `team_closed` too); then, for
    `item.flags_raise`, a read-only look at its target: an active,
@@ -1026,6 +1147,21 @@ check that fails answering it with the seq it was judged on (DS5, DS15):
 | `item.access_remove` | as the raise | as the raise | `last_reader` | every flag false with the row kept, so a key shared later gives no read or send; every grant of the person on the number deleted, a key holder's without read too; the person's own MCP connections and AI integrations that held the number end whole, as a drop of read's (DS47); the number and the membership as the drop's (DS20) |
 | `person.sign_out_everywhere` | the actor | the actor | none | every session family of the actor begun before `issued_at` ends, its workspace sessions with it (the sockets close within a second), never a later one, an API key, an MCP or AI connection; `sessions_ended` counts the live sessions ended (DS11) |
 | `person.notices_dismiss` | the actor's own notices | the actor | `state_changed` (a pause notice whose version rose stays; every other one is dismissed) | Wappie's own "seen", at the version shown |
+| `ai.provider_key_delete` | the key's own person (Wappie's AI tab: only its owner deletes a key) | any role, and the actor is the key's person | `not_authorized` (another person's key, a deleted one included: the owner is judged before `deleted_at`, the platform's P7; or no role in the document) | `DeleteKeychainItem`'s write: the envelope emptied, the key marked deleted, every live AI integration that names it ended `ai_key_deleted` and its reader told after the commit; a deleted key of the actor's is `ran` with nothing written |
+| `ai.integration_narrow` | its creator, an owner or an admin | its creator with any role, else owner or admin | `invalid_value` (a cap of 0, judged before anything of the target, the platform's P3), `not_found` (a connection of another kind) | `SetAIControls`'s narrowing: `paused` false to true sets the pause, `function:<id>` true to false switches the function off, `cap` sets a cap below the one the row shows (the least of its own and the sealed budget); one already paused, off or at or below that cap, and an ended integration, is `ran` with nothing written |
+| `ai.integration_revoke` | its creator, an owner or an admin | its creator with any role, else owner or admin | `not_found` (a connection of another kind) | `RevokeAI`'s write: a live integration ended `revoked`, reason `console`, its reader told after the commit; with `delete_results` its stored results deleted, an ended one's too, as Wappie's AI tab deletes them |
+
+**The AI kinds** (R4; the spec's 14.7 `ai.*`) take the integrations
+section's rows by the id the section sent (`target.row`, one of Wappie's
+ids, else `not_found`), and have one gone rule (the platform's P7): a key
+or an integration Wappie has no row of, or one ended or deleted, is `ran`
+with nothing written, after the roles where the row is still there. Each
+act holds the record, then the ledger row, the workspace's seq and the
+tenants row, then the target `FOR UPDATE`, and makes the same writes in
+the same statements as Wappie's own AI tab (the store's
+`deleteKeychainItemTx`, `writeAIControlsTx` and `revokeAITx`, which the
+tab's calls run too); the integrations section is due at once after each,
+whatever it answered.
 
 **The relink** (`item.relink`, kit v0.11.0; the spec's 14.13) links a number
 logged out by its phone, or by its deletion and recovered since, again into
@@ -1190,8 +1326,11 @@ delivered: only an answered post clears it), the last `invalid_command`,
 the label cutover, the ledger's results over 30 days by outcome and code,
 its open, retrying, undelivered and parked rows, each section: its
 workspace's status, seq, last accepted, due time, failing run, `not_found`
-run and park, and how many person documents are accepted and parked. `--check` adds the settings findings below, which
-`contract status --check` reports too.
+run and park (`numbers sections: N` counts the numbers rows), how many
+person documents are accepted and parked, and the assistants switch's
+lines ([The assistants switch](#the-assistants-switch)). `--check` adds the
+settings findings below, which `contract status --check` reports too; a
+section this binary does not send is owed nothing.
 
 ## Person invitations into platform teams
 
@@ -1738,7 +1877,10 @@ would not send it", "contract: a workspace's numbers section leaves out
 rows the wire refuses: it goes truncated", "contract: a workspace's numbers
 section is parked", "contract: a workspace's installations section is not
 sent: Wappie would not send it", "contract: a workspace's installations
-section is parked", "contract: a second reset from the command feed
+section is parked", "contract: a workspace's integrations section is not
+sent: Wappie would not send it", "contract: a workspace's integrations
+section leaves out rows the wire refuses: it goes truncated", "contract: a
+workspace's integrations section is parked", "contract: a second reset from the command feed
 within a minute waits", "contract: a command taken could not be read;
 refused invalid_command", "contract: a command delivered again keeps
 waiting", "contract: a person's document is not sent:
@@ -1864,6 +2006,8 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | cloud look | 5 seconds | how often the section sender looks at Wappie Cloud's freshness |
 | cloud wait | 5 seconds | an installations section whose Cloud document is below its seq, before the sender looks again |
 | check cloud again | 5 minutes | `--check`: a `wappie-cloud` row delivered again, open |
+| check assistants again | 5 minutes | `--check`: an `ai.*` or `mcp.*` row delivered again, open |
+| integrations ended | 90 days | an ended AI integration stays in its workspace's integrations section after it ended, then is left out with no `truncated` |
 | relink window | 160 seconds | WhatsApp's window for a relink's scan, and the most `item_busy`'s `retry_after` says while it pairs |
 | relink session | 175 seconds | a relink's pairing session, past the window, so the last QR's end is told from a failure |
 | QR ahead | 85 seconds | the furthest a QR's `expires_at` is sent ahead of Wappie's clock (the kit's 90 seconds less 5 for the platform's clock) |

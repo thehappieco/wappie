@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/mcpview"
 	"whatserver2/internal/store"
 )
 
@@ -102,18 +103,20 @@ func (w *WorkspaceSwitches) log() *slog.Logger {
 	return slog.Default()
 }
 
-// of is one workspace's switches with the default filled in.
-func (w *WorkspaceSwitches) of(tenant uuid.UUID) (text, media, send, ai bool) {
+// effective is what holds in one workspace: its switches with the
+// default filled in, under the operator's gates and the platform's, by
+// mcpview's one rule, which the contract's sections read too.
+func (w *WorkspaceSwitches) effective(tenant uuid.UUID) mcpview.Values {
 	w.mu.RLock()
 	a := w.switches[tenant]
 	w.mu.RUnlock()
-	pick := func(v *bool) bool {
-		if v == nil {
-			return w.Default
-		}
-		return *v
+	allowed := mcpview.Values{
+		Text:        ask(w.Operator.Content, tenant) && w.platform(tenant),
+		Attachments: ask(w.Operator.Media, tenant),
+		Drafts:      ask(w.Operator.Send, tenant),
+		AI:          ask(w.Operator.AI, tenant),
 	}
-	return pick(a.Text), pick(a.Media), pick(a.Send), pick(a.AI)
+	return mcpview.Effective(mcpview.Set{Text: a.Text, Attachments: a.Media, Drafts: a.Send, AI: a.AI}, w.Default, allowed)
 }
 
 // put records one workspace's switches, after the owner's change.
@@ -137,23 +140,20 @@ func ask(gate func(uuid.UUID) bool, tenant uuid.UUID) bool { return gate != nil 
 // operator allows it, the platform does, and the workspace's text switch is
 // on.
 func (w *WorkspaceSwitches) Content(tenant uuid.UUID) bool {
-	text, _, _, _ := w.of(tenant)
-	return text && ask(w.Operator.Content, tenant) && w.platform(tenant)
+	return w.effective(tenant).Text
 }
 
 // Media is Content with attachments allowed by the operator and the
 // workspace's attachments switch on.
 func (w *WorkspaceSwitches) Media(tenant uuid.UUID) bool {
-	_, media, _, _ := w.of(tenant)
-	return media && w.Content(tenant) && ask(w.Operator.Media, tenant)
+	return w.effective(tenant).Attachments
 }
 
 // Send is Content with sending allowed by the operator and the workspace's
 // drafts switch on; SendSelf and SendDirect add the operator's own-chat and
 // direct switches.
 func (w *WorkspaceSwitches) Send(tenant uuid.UUID) bool {
-	_, _, send, _ := w.of(tenant)
-	return send && w.Content(tenant) && ask(w.Operator.Send, tenant)
+	return w.effective(tenant).Drafts
 }
 
 func (w *WorkspaceSwitches) SendSelf(tenant uuid.UUID) bool {
@@ -167,8 +167,7 @@ func (w *WorkspaceSwitches) SendDirect(tenant uuid.UUID) bool {
 // AI is Media with AI allowed by the operator and the workspace's AI switch
 // on.
 func (w *WorkspaceSwitches) AI(tenant uuid.UUID) bool {
-	_, _, _, ai := w.of(tenant)
-	return ai && w.Media(tenant) && ask(w.Operator.AI, tenant)
+	return w.effective(tenant).AI
 }
 
 // ---------------------------------------------------------------------------

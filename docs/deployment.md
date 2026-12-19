@@ -383,7 +383,7 @@ policy and is not charged Wappie storage. See [storage](storage.md).
 Retain a matching previous private artifact and database/object backups before
 rollout. Database migrations are forward-only, except for the documented
 down-steps, such as the [remote MCP one](#remote-mcp-connector),
-[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054) and [0055's](#rolling-back-below-0055); verify old binary compatibility
+[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055) and [0056's](#rolling-back-below-0056); verify old binary compatibility
 before reverting an executable. Do not restore an older archive over newer
 messages. Restore backups into separate storage when testing rollback. Never
 run two runtimes against the same WhatsApp session. No archive migration or
@@ -1085,11 +1085,51 @@ rotation happened after the platform's backup, Wappie holds a secret the
 platform no longer has: `contract check` exits `3`, and the owner
 reinstalls it (`contract-secret reset`, then the install).
 
+### Rolling back below 0056
+
+A binary older than 0056 (the assistants' share of the settings part,
+R4/R5: the `integrations` and `mcp` sections and their `ai.*` and `mcp.*`
+kinds) refuses a database at version 56, so its down-step comes first.
+After a kit's step 12 it is never run on live data alone: it is a class b
+window of its own. In this order:
+
+1. Tell the platform. Then `whatserverd contract assistants off
+   --platform-told`, as the server's user from its working directory:
+   both sections go with `accepts: []` at once. Wait until both are
+   accepted so, and until no `ai.*` or `mcp.*` row delivered again is
+   open (`whatserverd contract assistants status`: open `0`): the switch
+   never holds such a row back, so the leader runs it within its idle.
+2. Stop `wappie-billing`, then the server.
+3. The down-step in the header of `0056_contract_assistants.sql`, after
+   checking the file's sha256 against the release's (`migration56_sha256`
+   in a hosted `RELEASE.json`), as the owner of the tables, in its one
+   transaction. Its guards run first: it refuses while a migration after
+   0056 is applied (`a migration after 0056 is applied; run its down-step
+   first`), while the switch is not off (`the assistants switch is on:
+   run whatserverd contract assistants off first`) and while an `ai.*` or
+   `mcp.*` row delivered again is still open (`an ai.* or mcp.* command
+   delivered again is still open: let the leader answer it first`: an
+   older leader would answer it with a retry, and the tightening would be
+   lost; start the server again and go back to step 1's wait), and a
+   refusal changes nothing. It says what it drops (`dropping N
+   integrations sections, N mcp sections`). It comes before 0055's
+   down-step, whose guard refuses while 56 is applied.
+4. Switch back to the older binaries and start them. Once the older
+   release is live with no integrations or mcp sender, have the platform
+   forget both sections, one by one, never the whole app's settings.
+
+What it loses: every integrations and mcp section's row, the triggers that
+make them due, and the switch. An older leader sends neither section and
+answers their kinds as a binary that does not run them. A release with
+0056 deployed again starts with the switch `off`.
+
 ### Rolling back below 0055
 
 A binary older than 0055 (Wappie Cloud's share of the settings part, R7:
 the `installations` section and Cloud's three kinds) refuses a database at
-version 55, so its down-step comes first. After a kit's step 12 it is
+version 55, so its down-step comes first, after 0056's
+([Rolling back below 0056](#rolling-back-below-0056)) where 56 is
+applied. After a kit's step 12 it is
 never run on live data alone: it is a class b window of its own. In this
 order:
 
