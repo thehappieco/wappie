@@ -701,7 +701,7 @@ func TestMCPActsLockOrder(t *testing.T) {
 				return w.conns.SetSendPaused(lctx, w.tenant, w.owner, sending.String(), false)
 			},
 			"Wappie's own seen": func() error {
-				return w.conns.MarkSeen(lctx, w.tenant, admin, sending.String())
+				return w.conns.MarkSeen(lctx, w.tenant, admin, sending.String(), true)
 			},
 			"Wappie's own switches": func() error {
 				_, err := w.conns.SetWorkspaceSwitches(lctx, w.tenant, w.owner, true, true, round%2 == 0, true)

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -538,14 +539,26 @@ func TestActivationNotice(t *testing.T) {
 			t.Fatal("a new connection was seen")
 		}
 	}
-	memberToken := h.session(t, member)
 	for range 2 {
-		expect(t, h.call(t, http.MethodPost, "/v1/mcp/connections/"+id+"/seen", nil, bearer(memberToken)), http.StatusNoContent, "")
+		expect(t, h.call(t, http.MethodPost, "/v1/mcp/connections/"+id+"/seen", nil, bearer(adminToken)), http.StatusNoContent, "")
 	}
-	if !h.client(t, memberToken, id).Seen || h.client(t, h.ownerToken, id).Seen {
+	if !h.client(t, adminToken, id).Seen || h.client(t, h.ownerToken, id).Seen {
 		t.Fatal("seen is not the viewer's own")
 	}
-	expect(t, h.call(t, http.MethodPost, "/v1/mcp/connections/"+uuid.NewString()+"/seen", nil, bearer(memberToken)), http.StatusNotFound, "not_found")
+	expect(t, h.call(t, http.MethodPost, "/v1/mcp/connections/"+uuid.NewString()+"/seen", nil, bearer(adminToken)), http.StatusNotFound, "not_found")
+	// A member is not shown the admin's connection, so has no banner for it:
+	// marking it is answered exactly as an unknown id, byte for byte.
+	memberToken := h.session(t, member)
+	theirs := h.call(t, http.MethodPost, "/v1/mcp/connections/"+id+"/seen", nil, bearer(memberToken))
+	expect(t, theirs, http.StatusNotFound, "not_found")
+	unknown := h.call(t, http.MethodPost, "/v1/mcp/connections/"+uuid.NewString()+"/seen", nil, bearer(memberToken))
+	if theirs.status != unknown.status || string(theirs.body) != string(unknown.body) {
+		t.Fatalf("a member tells another's connection from an unknown id: %s, %s", theirs.body, unknown.body)
+	}
+	if r := h.call(t, http.MethodGet, "/v1/mcp/connections", nil, bearer(memberToken)); r.status != http.StatusOK ||
+		strings.TrimSpace(string(r.body)) != `{"connections":[]}` {
+		t.Fatalf("a member's list = %d %s", r.status, r.body)
+	}
 	expect(t, h.call(t, http.MethodPost, "/v1/mcp/connections/"+id+"/seen", nil, nil), http.StatusUnauthorized, "unauthorized")
 
 	// The first active status is the first use.
@@ -567,6 +580,128 @@ func TestActivationNotice(t *testing.T) {
 	if len(h.mail.mails()) != 2 || h.client(t, h.ownerToken, other).Seen {
 		t.Fatal("a notice without an origin went, or the banner missed it")
 	}
+}
+
+// Spec 14.2's visibility: an owner or an admin sees every connection; a
+// member sees one, its renewals and its activity only as its consenter. A
+// member who consented while an admin keeps their own row (mine), and
+// nothing of the owner's reaches them on any route: not the row, its
+// client, its consenter's address or id, nor an answer that tells its id
+// from one that does not exist.
+func TestMemberSeesOnlyTheirConnections(t *testing.T) {
+	h := newClientsHarness(t)
+	ctx := context.Background()
+	former := h.person(t, "admin")
+	h.consenterReads(t, former.ID)
+	requestID, prefix := h.prepareV2For(t, nil, former.ID)
+	mine := created(t, h.call(t, http.MethodPost, "/v1/mcp/connections", v2Body(t, requestID, prefix, nil), bearer(h.session(t, former))))
+	requestID, prefix = h.prepareV2(t, testedWeb)
+	theirs := created(t, h.call(t, http.MethodPost, "/v1/mcp/connections", v2Body(t, requestID, prefix, testedWeb), bearer(h.ownerToken)))
+	list := func(token string) reply {
+		t.Helper()
+		r := h.call(t, http.MethodGet, "/v1/mcp/connections", nil, bearer(token))
+		expect(t, r, http.StatusOK, "")
+		return r
+	}
+	before := list(h.ownerToken)
+	// A role change alone ends no connection; it ends the sessions.
+	if err := h.users.UpdateMember(ctx, h.tenant, h.owner.ID, former.ID, "member", "active"); err != nil {
+		t.Fatal(err)
+	}
+	member := h.session(t, former)
+	admin := h.session(t, h.person(t, "admin"))
+
+	// The owner's list is what it was, and an admin's holds the same rows
+	// in the same order, newest first.
+	if after := list(h.ownerToken); string(after.body) != string(before.body) {
+		t.Fatalf("the owner's list moved: %s, was %s", after.body, before.body)
+	}
+	type row struct {
+		ID             string  `json:"id"`
+		Mine           bool    `json:"mine"`
+		CreatedByEmail *string `json:"created_by_email"`
+	}
+	ids := func(r reply) []string {
+		t.Helper()
+		var out struct {
+			Connections []row `json:"connections"`
+		}
+		r.into(t, &out)
+		got := []string{}
+		for _, c := range out.Connections {
+			got = append(got, c.ID)
+		}
+		return got
+	}
+	for name, token := range map[string]string{"owner": h.ownerToken, "admin": admin} {
+		if got := ids(list(token)); len(got) != 2 || got[0] != theirs || got[1] != mine {
+			t.Fatalf("the %s's list = %v", name, got)
+		}
+	}
+
+	// The member's list: their own row, and nothing of the owner's.
+	r := list(member)
+	var out struct {
+		Connections []row `json:"connections"`
+	}
+	r.into(t, &out)
+	if len(out.Connections) != 1 || out.Connections[0].ID != mine || !out.Connections[0].Mine || deref(out.Connections[0].CreatedByEmail) != former.Email {
+		t.Fatalf("the member's list = %s", r.body)
+	}
+	leaks := []string{theirs, h.owner.Email, h.owner.ID.String(), `"client_host":"claude.ai"`}
+	noLeak := func(what string, r reply) {
+		t.Helper()
+		for _, leak := range leaks {
+			if strings.Contains(string(r.body), leak) {
+				t.Fatalf("%s shows a member %q: %s", what, leak, r.body)
+			}
+		}
+	}
+	noLeak("the list", r)
+
+	// Every route that takes a connection's id answers the owner's as it
+	// answers one that does not exist; their own is theirs.
+	unknown := uuid.NewString()
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPost, "/v1/mcp/connections/%s/seen", nil},
+		{http.MethodGet, "/v1/mcp/connections/%s/outbound", nil},
+		{http.MethodGet, "/v1/mcp/connections/%s/outbound?limit=5", nil},
+		{http.MethodGet, "/v1/mcp/connections/%s/drafts?status=pending", nil},
+		{http.MethodPatch, "/v1/mcp/connections/%s/send", map[string]any{"paused": true}},
+		{http.MethodPatch, "/v1/mcp/connections/%s/send", map[string]any{"paused": false}},
+		{http.MethodDelete, "/v1/mcp/connections/%s", nil},
+		{http.MethodPost, "/v1/mcp/connections/%s/renewal", prepareNonce(t, 32)},
+	} {
+		other := h.call(t, tc.method, fmt.Sprintf(tc.path, theirs), tc.body, bearer(member))
+		none := h.call(t, tc.method, fmt.Sprintf(tc.path, unknown), tc.body, bearer(member))
+		if other.status != none.status || string(other.body) != string(none.body) {
+			t.Fatalf("%s %s: another's = %d %s, unknown = %d %s", tc.method, tc.path, other.status, other.body, none.status, none.body)
+		}
+		noLeak(tc.method+" "+tc.path, other)
+	}
+	expect(t, h.call(t, http.MethodPost, "/v1/mcp/connections/"+mine+"/seen", nil, bearer(member)), http.StatusNoContent, "")
+	if c := h.client(t, member, mine); !c.Seen {
+		t.Fatalf("the member's own mark = %+v", c)
+	}
+	if h.client(t, h.ownerToken, mine).Seen || h.client(t, h.ownerToken, theirs).Seen {
+		t.Fatal("a member's mark is not their own")
+	}
+	r = h.call(t, http.MethodGet, "/v1/mcp/connections/"+mine+"/outbound", nil, bearer(member))
+	expect(t, r, http.StatusOK, "")
+	if strings.TrimSpace(string(r.body)) != `{"items":[],"next":null}` {
+		t.Fatalf("the member's own ledger = %s", r.body)
+	}
+	expect(t, h.call(t, http.MethodGet, "/v1/mcp/connections/"+mine+"/drafts?status=pending", nil, bearer(member)), http.StatusOK, "")
+	// Their own metadata connection does not send: the state, not a 404.
+	expect(t, h.call(t, http.MethodPatch, "/v1/mcp/connections/"+mine+"/send", map[string]any{"paused": true}, bearer(member)),
+		http.StatusConflict, "connection_state")
+
+	// The attested live list names every live connection: not a member's.
+	expect(t, h.call(t, http.MethodPost, "/v1/mcp/workspaces/"+h.tenant.String()+"/live-list", prepareNonce(t, 32), bearer(member)),
+		http.StatusForbidden, "not_authorized")
 }
 
 // A reader's budget_hit: its own live rows only, a strict body, the banner
@@ -939,10 +1074,27 @@ func TestLiveListRelay(t *testing.T) {
 	h := newClientsHarness(t)
 	h.handler.LiveListLimits = ratelimit.New(10, 10)
 	path := "/v1/mcp/workspaces/" + h.tenant.String() + "/live-list"
+	admin := h.session(t, h.person(t, "admin"))
 	member := h.session(t, h.person(t, "member"))
 
+	// The list names every live connection and the reader attests its
+	// bytes, so it is not cut down to a member's own: a member is refused,
+	// whatever they send, before the limit, so they spend none of the
+	// workspace's ten a minute (the loop at the end counts them).
+	for range 12 {
+		expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(member)), http.StatusForbidden, "not_authorized")
+	}
+	expect(t, h.call(t, http.MethodPost, path, map[string]any{"nonce": "short"}, bearer(member)), http.StatusForbidden, "not_authorized")
+	h.enclave.mu.Lock()
+	if n := len(h.enclave.liveLists); n != 0 {
+		h.enclave.mu.Unlock()
+		t.Fatalf("a member's live list reached the reader %d times", n)
+	}
+	h.enclave.mu.Unlock()
+	expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(h.ownerToken)), http.StatusOK, "")
+
 	nonce := prepareNonce(t, 32)
-	r := h.call(t, http.MethodPost, path, nonce, bearer(member))
+	r := h.call(t, http.MethodPost, path, nonce, bearer(admin))
 	expect(t, r, http.StatusOK, "")
 	var list struct {
 		Kind          string   `json:"kind"`
@@ -954,9 +1106,9 @@ func TestLiveListRelay(t *testing.T) {
 	if list.Kind != "live_list" || list.WorkspaceID != h.tenant.String() || list.Nonce != nonce["nonce"] || list.ConnectionIDs == nil {
 		t.Fatalf("list = %s", r.body)
 	}
-	expect(t, h.call(t, http.MethodPost, "/v1/mcp/workspaces/"+uuid.NewString()+"/live-list", prepareNonce(t, 32), bearer(member)),
+	expect(t, h.call(t, http.MethodPost, "/v1/mcp/workspaces/"+uuid.NewString()+"/live-list", prepareNonce(t, 32), bearer(admin)),
 		http.StatusNotFound, "not_found")
-	expect(t, h.call(t, http.MethodPost, path, map[string]any{"nonce": "short"}, bearer(member)), http.StatusBadRequest, "bad_request")
+	expect(t, h.call(t, http.MethodPost, path, map[string]any{"nonce": "short"}, bearer(admin)), http.StatusBadRequest, "bad_request")
 	expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), nil), http.StatusUnauthorized, "unauthorized")
 
 	// An answer that is not the list asked for is not relayed.
@@ -986,22 +1138,22 @@ func TestLiveListRelay(t *testing.T) {
 			h.enclave.mu.Lock()
 			h.enclave.liveListReply = func(w, n string) (int, any) { return http.StatusOK, reply(w, n) }
 			h.enclave.mu.Unlock()
-			expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(member)), http.StatusBadGateway, "reader_unavailable")
+			expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(admin)), http.StatusBadGateway, "reader_unavailable")
 		})
 	}
 	h.enclave.mu.Lock()
 	h.enclave.liveListReply = func(string, string) (int, any) { return http.StatusNotFound, map[string]string{"code": "not_found"} }
 	h.enclave.mu.Unlock()
-	expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(member)), http.StatusNotFound, "not_found")
+	expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(admin)), http.StatusNotFound, "not_found")
 	// Ten a minute per workspace: nine more so far, then refused.
 	h.enclave.mu.Lock()
 	h.enclave.liveListReply = nil
 	asked := len(h.enclave.liveLists)
 	h.enclave.mu.Unlock()
 	for i := asked; i < 10; i++ {
-		expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(member)), http.StatusOK, "")
+		expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(admin)), http.StatusOK, "")
 	}
-	expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(member)), http.StatusTooManyRequests, "rate_limited")
+	expect(t, h.call(t, http.MethodPost, path, prepareNonce(t, 32), bearer(admin)), http.StatusTooManyRequests, "rate_limited")
 }
 
 // Version-2 renewals: a content connection's renewal says renewal and an AI

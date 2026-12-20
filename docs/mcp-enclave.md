@@ -375,6 +375,7 @@ document comes back.
 | `POST /v1/mcp/requests/{id}/prepare` | **New, public**, rate-limited like the descriptor (`DescriptorLimits`, subject `prepare:<id>`). Body `{"nonce": b64url}` with strict keys, 16 to 64 bytes decoded. For an enclave request: 200 with the enclave's prepared descriptor verbatim, after Go checks that it is a JSON object with the same `request_id`, the reader's `resource`, and an `attestation.document` of at most 16 KiB. For a `hosted` request: 409 `attestation_unsupported`, without calling the reader. 404 and 429 as for the descriptor; 502 `reader_unavailable` |
 | `POST /v1/mcp/connections` | Same body (`DisallowUnknownFields` stays). Go resolves the reader. For a non-hosted reader it answers 403 `tenant_not_allowed` if the tenant is outside `TENANTS`, and 409 `attestation_required` unless this Go process served a prepare for this id whose `kid` equals `body.kid`. `resource` is checked per reader, and `complete_url = <reader PUBLIC_ORIGIN>/mcp/authorize/complete`. The row records `reader` and `reader_measurement` |
 | `DELETE /v1/mcp/connections/{id}` | Revokes in the ledger, then tells the row's own reader |
+| `GET /v1/mcp/connections` | Every row to an owner or an admin, and to anyone else only the rows they consented to (amended 2026-12-19; §19.22, §17.7) |
 | `GET /v1/mcp/drafts/{id}`, `POST /v1/mcp/drafts/{id}/discard`, `GET /v1/mcp/connections/{id}/drafts`, `GET /v1/mcp/connections/{id}/outbound`, `PATCH /v1/mcp/connections/{id}/send`, `GET /v1/mcp/outbound/messages` | **New since S0**, a signed-in person's session: §17.7 |
 
 **Which reader owns a request id.** Go keeps an in-memory map from request id to
@@ -4385,13 +4386,28 @@ enclave opened, is at most `REPLY_BODY_MAX_CHARS` (1,024 code units).
 | Method and path | Who | Success | Other |
 |---|---|---|---|
 | `GET /v1/mcp/drafts/{id}` | the draft's connection's `created_by` | 200 `{"id","connection_id","client_name","device_id","chat_key","reply_to_uid","epoch","sealed","status","created_at","expires_at"}` (`sealed` null once decided) | 404 for anyone else |
-| `GET /v1/mcp/connections/{id}/drafts?status=pending` | `created_by` | 200 `{"drafts":[…as above, oldest first…]}`, at most 20 | 403, 404 |
+| `GET /v1/mcp/connections/{id}/drafts?status=pending` | `created_by` | 200 `{"drafts":[…as above, oldest first…]}`, at most 20 | 403 for an owner or an admin; 404 |
 | `POST /v1/mcp/drafts/{id}/discard` | `created_by` | 204 | 404; 409 `draft_state` |
-| `GET /v1/mcp/connections/{id}/outbound?limit=&before=` | `created_by`, an owner or an admin | 200 as the enclave's listing, plus `decided_by` | 403, 404 |
-| `PATCH /v1/mcp/connections/{id}/send` | `{"paused": true}`: `created_by`, an owner or an admin; `{"paused": false}`: `created_by` only; S3 `{"remove_chats": [{device_id, chat_key}]}`: `created_by`, an owner or an admin | 200 the listing row | 400; 403; 404; 409 `connection_state` (not live, or no sending) |
-| `GET /v1/mcp/outbound/messages?device_id=&uids=` | a person who reads the device; `uids` 1 to 100 | 200 `{"items":[{"message_uid","connection_id","client_name","kind"}]}` | 400, 403 |
+| `GET /v1/mcp/connections/{id}/outbound?limit=&before=` | `created_by`, an owner or an admin | 200 as the enclave's listing, plus `decided_by` | 404 |
+| `PATCH /v1/mcp/connections/{id}/send` | `{"paused": true}`: `created_by`, an owner or an admin; `{"paused": false}`: `created_by` only; S3 `{"remove_chats": [{device_id, chat_key}]}`: `created_by`, an owner or an admin | 200 the listing row | 400; 403 for an owner or an admin; 404; 409 `connection_state` (not live, or no sending) |
+| `GET /v1/mcp/outbound/messages?device_id=&uids=` | a person who reads the device; `uids` 1 to 100 | 200 `{"items":[{"message_uid","connection_id","client_name","kind"}]}`: every connection's to an owner or an admin, the person's own connections' to anyone else | 400, 403 |
 
 The last route feeds the conversation's "via {client_name}" label (§17.13).
+
+A member who is not an owner or an admin sees a connection, its renewals
+and its activity only as its `created_by` (the spec's 14.2; amended
+2026-12-19): on every route above that names a connection, another
+person's connection answers a member exactly as an id that does not exist
+does (404 `not_found` "no such connection in this workspace"), so the
+answer tells them nothing about it; 403 is an owner's or an admin's
+answer only. Owners' and admins' answers are unchanged. This rule covers
+Wappie's own REST and websocket routes only, not the contract's acts
+(docs/contract.md): `mcp.connection_seen`, `mcp.send_pause`,
+`mcp.send_resume` and `mcp.connection_revoke` look the row up before the
+actor's role, in the order the kit's acts table fixes, so their answer
+still tells a member whether a connection id exists (and `connection_seen`
+marks another person's connection seen for them). The contract's mcp
+section is left as it is; the platform decides.
 
 **WebSocket** (`message.send`, §17.7a below).
 
@@ -6385,6 +6401,17 @@ the enclave's public listener.
 `/v1/ai/*` answers 404 while `WS_AI_ENABLED` is off, except the keychain,
 the listing, the revocation and the deletions: a person can still see and
 delete what they hold.
+
+AI authorizations are out of the member narrowing of the assistants'
+connections (§17.7, §19.22; amended 2026-12-19) on purpose: the spec's
+14.2 counts AI rows as integrations, not as the `mcp` row, and the
+platform narrows the contract's integrations section by Wappie's own
+screen's rule. The listing above already gives a member their own rows
+only. `PATCH` and `DELETE /v1/ai/authorizations/{id}` keep 404 for an id
+the workspace does not have and 403 for another person's, before any
+state check: the id is no secret, since `GET /v1/ai/derived` names the
+`authorization_id` of every result on a number the person reads, and the
+403 tells nothing of the row's state, its creator or its devices.
 
 **Go → enclave** (§4 HMAC `to-reader`, listener 5444):
 
@@ -8602,8 +8629,9 @@ token and live-list verifications):
     domain; check that you know {R}." This fires on VS Code's `vscode.dev`,
     which is the point: the person should recognise the domain, not the
     name.
-- **First time**: the card reads the workspace's connection list (any member
-  who may list it, `GET /v1/mcp/connections`). If no row ever named this
+- **First time**: the card reads the workspace's connection list (`GET
+  /v1/mcp/connections`; the consenting owner or admin is listed every row,
+  §19.22). If no row ever named this
   `client_host`, it shows "First time {client_host} asks for access to this
   workspace." An empty list counts: a version-2 descriptor implies a Go
   with migration 0046, so it is the workspace's very first assistant. Only
@@ -9261,8 +9289,10 @@ sessions, it has no row-level security: it is looked up by the hash of a
   `client_id`, `client_host`, `client_local`, `trust`, `claimed_name`,
   `history_days`, `first_used_at`, `created_by_email` and `seen` (whether
   the viewer has seen the row).
-- **`POST /v1/mcp/connections/{id}/seen`**: any member who may list; it
-  inserts into `mcp_connection_seen` and is idempotent (204).
+- **`POST /v1/mcp/connections/{id}/seen`**: any row the viewer is listed
+  (an owner or an admin any, anyone else their own; another person's is
+  404, as an unknown id, and writes nothing); it inserts into
+  `mcp_connection_seen` and is idempotent (204).
 - **`first_used_at`** is set on the first status call that answers `active`.
 - **Token routes** (§19.18): `POST /v1/mcp/token-requests` and `POST
   /v1/mcp/token-requests/{id}/bundle`, with the relays `POST
@@ -9273,7 +9303,8 @@ sessions, it has no row-level security: it is looked up by the hash of a
   records the event and raises the notice.
 - **Live list relay**: `POST /v1/mcp/workspaces/{id}/live-list {"nonce"}` →
   `POST /internal/workspaces/{id}/live-list {"nonce"}` (§19.22), 10 a minute
-  per workspace.
+  per workspace, for owners and admins only (403 `not_authorized` for anyone
+  else, before the limit).
 - **Revoke-only link**: `GET /v1/mcp/revoke-link/{token}` shows a page with
   one button and no other link; `POST` to the same path revokes that one
   connection. No session and no password are needed. The token is 32 random
@@ -9372,6 +9403,15 @@ list on the standalone assistant page `MCPConnectPage.vue`):
   it; created, first used, last used and expires; and the status.
 - A "New" badge shows until the viewer marks the row seen ("Yes, I know
   it").
+- Who is listed which rows (the spec's 14.2; amended 2026-12-19): an owner
+  or an admin every connection; anyone else only the connections they
+  consented to (`mine: true`), with their renewals and their activity, in
+  the same order. Go filters `GET /v1/mcp/connections` itself, in the
+  query, so an owner's and an admin's answer is the same bytes as before;
+  a member's never holds another person's row, client, hosts, limits
+  reached, seen mark or consenter's address. Members may see each other's
+  address elsewhere (decision 0037), but not who has which assistant. The
+  console filters on `mine` too, as a second line.
 - Revoke: owners and admins, unchanged.
 - "Revoke all untested assistants and tokens" sits above the list whenever
   an unknown or token row is live.
@@ -9484,7 +9524,12 @@ knows every live connection without trusting Go.
 
 - The console asks `POST /v1/mcp/workspaces/{id}/live-list {"nonce"}` (16 to
   64 random bytes) when the MCP tab opens and when the banner loads; Go
-  relays it to `POST /internal/workspaces/{id}/live-list`.
+  relays it to `POST /internal/workspaces/{id}/live-list`. Only an owner or
+  an admin may ask (amended 2026-12-19): the list names every live
+  connection of the workspace and its bytes are attested, so it cannot be
+  cut down to a member's own rows. Go answers anyone else 403
+  `not_authorized` before the ten-a-minute limit, so they spend none of it;
+  a member's console does not ask, and shows no live-list banner.
 - The enclave answers `{descriptor_version: 2, kind: 'live_list',
   workspace_id, nonce, connection_ids: [the workspace's live ids, sorted],
   at, attestation}`, attested with user_data v2 (§19.13; the document's
@@ -9703,6 +9748,12 @@ knows every live connection without trusting Go.
 - `create()` with descriptors v1 and v2: accepted, drift refusals, the
   expiry caps by tier, `WS_MCP_CIMD_MODE`, `WS_MCP_BLOCKED_CLIENTS`, the SMTP
   and verified-e-mail precondition, the caps of 10 and 3.
+- Who is listed what (amended 2026-12-19): as a member, another person's
+  rows, client and consenter's address or id are absent from every answer
+  (the list, `seen`, the ledger, the drafts, the pause, the "via" label),
+  each of their ids answered as an unknown one, byte for byte, and the
+  live list refused before its limit; an owner's and an admin's answers
+  unchanged (`TestMemberSeesOnlyTheirConnections`).
 - The token routes, `budget-hit`, the live-list relay, `seen`,
   `first_used_at`, and the revoke-only link behind the API's browser-origin
   guard (a GET changes nothing; a POST with the page's own origin revokes

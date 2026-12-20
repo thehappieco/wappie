@@ -817,7 +817,9 @@ func (m *MCPConnections) Draft(ctx context.Context, tenant, user, id uuid.UUID) 
 
 // connectionReaderTx reads who consented to a connection of the workspace
 // and the asker's role in it. ErrMCPConnectionNotFound for another
-// workspace's or an unknown id.
+// workspace's or an unknown id; a caller refusing a member who did not
+// consent answers notOurs's error, so the member cannot tell the two
+// apart.
 func connectionReaderTx(ctx context.Context, tx pgx.Tx, tenant, user uuid.UUID, connection string) (createdBy uuid.UUID, role string, err error) {
 	err = tx.QueryRow(ctx, `SELECT created_by FROM mcp_connections WHERE id = $1 AND tenant_id = $2`, connection, tenant).Scan(&createdBy)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -835,19 +837,33 @@ func connectionReaderTx(ctx context.Context, tx pgx.Tx, tenant, user uuid.UUID, 
 	return createdBy, role, err
 }
 
+// notOurs is the refusal of a connection to someone in the workspace who
+// did not consent to it: an owner or an admin, who sees every connection,
+// is ErrMembershipForbidden; anyone else is ErrMCPConnectionNotFound, as for
+// an unknown id, since a member sees a connection, its renewals and its
+// activity only as its consenter (spec 14.2) and must not learn from the
+// answer that the id is one.
+func notOurs(role string) error {
+	if managerRole(role) {
+		return ErrMembershipForbidden
+	}
+	return ErrMCPConnectionNotFound
+}
+
 // PendingDrafts are a connection's drafts still waiting, oldest first, at
 // most MaxPendingDraftsListed, for the person who consented, a deleted or
-// moved number's left out (see ListOutbound); anyone else in the workspace
-// is ErrMembershipForbidden.
+// moved number's left out (see ListOutbound); an owner or an admin is
+// ErrMembershipForbidden, and any other member ErrMCPConnectionNotFound
+// (notOurs).
 func (m *MCPConnections) PendingDrafts(ctx context.Context, tenant, user uuid.UUID, connection string) ([]Outbound, error) {
 	out := []Outbound{}
 	err := pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
-		createdBy, _, err := connectionReaderTx(ctx, tx, tenant, user, connection)
+		createdBy, role, err := connectionReaderTx(ctx, tx, tenant, user, connection)
 		if err != nil {
 			return err
 		}
 		if createdBy != user {
-			return ErrMembershipForbidden
+			return notOurs(role)
 		}
 		rows, err := tx.Query(ctx, `SELECT `+outboundColumns+` FROM mcp_outbound o
 			JOIN mcp_connections c ON c.id = o.connection_id
@@ -900,15 +916,15 @@ func (m *MCPConnections) DiscardDraft(ctx context.Context, tenant, user, id uuid
 
 // ConsoleOutbound is a page of a connection's ledger for the console: the
 // person who consented, an owner or an admin; any other member is
-// ErrMembershipForbidden.
+// ErrMCPConnectionNotFound, as for an unknown id (notOurs).
 func (m *MCPConnections) ConsoleOutbound(ctx context.Context, tenant, user uuid.UUID, connection string, q OutboundQuery) ([]Outbound, bool, error) {
 	err := pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
 		createdBy, role, err := connectionReaderTx(ctx, tx, tenant, user, connection)
 		if err != nil {
 			return err
 		}
-		if createdBy != user && role != "owner" && role != "admin" {
-			return ErrMembershipForbidden
+		if createdBy != user && !managerRole(role) {
+			return notOurs(role)
 		}
 		return nil
 	})
@@ -920,8 +936,10 @@ func (m *MCPConnections) ConsoleOutbound(ctx context.Context, tenant, user uuid.
 
 // SetSendPaused switches a connection's pause. The person who consented, an
 // owner or an admin may pause it; only the person who consented may take the
-// pause off (ErrMembershipForbidden). The connection must be live and have
-// sending (ErrMCPConnectionState).
+// pause off (ErrMembershipForbidden for an owner or an admin). Any other
+// member finds another person's connection ErrMCPConnectionNotFound, as an
+// unknown id (notOurs). The connection must be live and have sending
+// (ErrMCPConnectionState).
 func (m *MCPConnections) SetSendPaused(ctx context.Context, tenant, user uuid.UUID, connection string, paused bool) error {
 	return pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
 		createdBy, role, err := connectionReaderTx(ctx, tx, tenant, user, connection)
@@ -930,9 +948,9 @@ func (m *MCPConnections) SetSendPaused(ctx context.Context, tenant, user uuid.UU
 		}
 		switch {
 		case createdBy == user:
-		case paused && (role == "owner" || role == "admin"):
+		case paused && managerRole(role):
 		default:
-			return ErrMembershipForbidden
+			return notOurs(role)
 		}
 		l, err := lockSendingTx(ctx, tx, tenant, connection)
 		if err != nil {
@@ -965,14 +983,17 @@ type OutboundMessage struct {
 
 // OutboundMessages are the archived messages of one number, among uids,
 // that a connection sent or whose draft a person confirmed. The caller has
-// checked that the asker reads the number.
-func (m *MCPConnections) OutboundMessages(ctx context.Context, tenant, device uuid.UUID, uids []uuid.UUID) ([]OutboundMessage, error) {
+// checked that the asker reads the number. With all (an owner or an admin
+// asking) every connection's are; otherwise only those of the connections
+// viewer consented to, since who has which assistant and what it sent are
+// not a member's to see (spec 14.2).
+func (m *MCPConnections) OutboundMessages(ctx context.Context, tenant, device uuid.UUID, uids []uuid.UUID, viewer uuid.UUID, all bool) ([]OutboundMessage, error) {
 	out := []OutboundMessage{}
 	err := pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT o.message_uid, o.connection_id::text, c.client_name, o.kind
 			FROM mcp_outbound o JOIN mcp_connections c ON c.id = o.connection_id
-			WHERE o.tenant_id = $1 AND o.device_id = $2 AND o.message_uid = ANY($3)
-			ORDER BY o.message_uid`, tenant, device, uids)
+			WHERE o.tenant_id = $1 AND o.device_id = $2 AND o.message_uid = ANY($3) AND ($4 OR c.created_by = $5)
+			ORDER BY o.message_uid`, tenant, device, uids, all, viewer)
 		if err != nil {
 			return err
 		}

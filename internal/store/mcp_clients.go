@@ -196,26 +196,31 @@ func checkClient(in *CreateMCPConnection) error {
 
 // MarkSeen records that viewer saw one of the workspace's connections, for
 // the new-assistant banner. Idempotent. An id that is not one of the
-// workspace's assistant connections is ErrMCPConnectionNotFound.
-func (m *MCPConnections) MarkSeen(ctx context.Context, tenant, viewer uuid.UUID, id string) error {
+// workspace's assistant connections is ErrMCPConnectionNotFound, and so,
+// unless all is set (an owner or an admin marking), is another person's:
+// a member sees only the connections they consented to (spec 14.2), and
+// may not tell another's id from an unknown one.
+func (m *MCPConnections) MarkSeen(ctx context.Context, tenant, viewer uuid.UUID, id string, all bool) error {
 	return pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
 		// The mark's foreign keys share the connection's row, then the
 		// workspace's; the workspace's comes first, as in every end.
 		if err := shareWorkspaceTx(ctx, tx, tenant); err != nil {
 			return err
 		}
-		return markSeenTx(ctx, tx, tenant, viewer, id)
+		return markSeenTx(ctx, tx, tenant, viewer, id, all)
 	})
 }
 
 // markSeenTx is MarkSeen's mark in the caller's tenant transaction, which
 // holds the workspace's tenants row (FOR KEY SHARE, or FOR UPDATE in a
 // console act): idempotent, and ErrMCPConnectionNotFound for an id that
-// is not one of the workspace's assistant connections.
-func markSeenTx(ctx context.Context, tx pgx.Tx, tenant, viewer uuid.UUID, id string) error {
+// is not one of the workspace's assistant connections, or, unless all is
+// set, that viewer did not consent to.
+func markSeenTx(ctx context.Context, tx pgx.Tx, tenant, viewer uuid.UUID, id string, all bool) error {
 	tag, err := tx.Exec(ctx, `INSERT INTO mcp_connection_seen (connection_id, tenant_id, user_id)
-		SELECT c.id, c.tenant_id, $3 FROM mcp_connections c WHERE c.id = $1 AND c.tenant_id = $2 AND c.kind <> 'ai'
-		ON CONFLICT (connection_id, user_id) DO NOTHING`, id, tenant, viewer)
+		SELECT c.id, c.tenant_id, $3 FROM mcp_connections c
+		 WHERE c.id = $1 AND c.tenant_id = $2 AND c.kind <> 'ai' AND ($4 OR c.created_by = $3)
+		ON CONFLICT (connection_id, user_id) DO NOTHING`, id, tenant, viewer, all)
 	if err != nil {
 		return fmt.Errorf("store: mark mcp connection seen: %w", err)
 	}
@@ -223,8 +228,9 @@ func markSeenTx(ctx context.Context, tx pgx.Tx, tenant, viewer uuid.UUID, id str
 		return nil
 	}
 	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mcp_connections WHERE id=$1 AND tenant_id=$2 AND kind <> 'ai')`,
-		id, tenant).Scan(&exists); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mcp_connections
+		WHERE id=$1 AND tenant_id=$2 AND kind <> 'ai' AND ($3 OR created_by=$4))`,
+		id, tenant, all, viewer).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {

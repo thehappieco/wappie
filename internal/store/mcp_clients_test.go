@@ -236,7 +236,7 @@ func TestListSeenAndFirstUse(t *testing.T) {
 	}
 	row := func(viewer uuid.UUID) store.MCPConnection {
 		t.Helper()
-		listed, err := f.conns.ListFor(ctx, f.tenant, viewer)
+		listed, err := f.conns.ListFor(ctx, f.tenant, viewer, true)
 		if err != nil || len(listed) != 1 {
 			t.Fatalf("listed %+v %v", listed, err)
 		}
@@ -250,18 +250,48 @@ func TestListSeenAndFirstUse(t *testing.T) {
 	// Seen is per viewer, idempotent, and only for this workspace's
 	// assistant connections.
 	for range 2 {
-		if err := f.conns.MarkSeen(ctx, f.tenant, admin, conn.ID); err != nil {
+		if err := f.conns.MarkSeen(ctx, f.tenant, admin, conn.ID, true); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if !row(admin).Seen || row(f.owner).Seen {
 		t.Fatal("seen is not the viewer's own")
 	}
-	if err := f.conns.MarkSeen(ctx, uuid.MustParse(newTenant(t, f.pool, "Other")), admin, conn.ID); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+	if err := f.conns.MarkSeen(ctx, uuid.MustParse(newTenant(t, f.pool, "Other")), admin, conn.ID, true); !errors.Is(err, store.ErrMCPConnectionNotFound) {
 		t.Fatalf("another workspace's connection: %v", err)
 	}
-	if err := f.conns.MarkSeen(ctx, f.tenant, admin, uuid.NewString()); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+	if err := f.conns.MarkSeen(ctx, f.tenant, admin, uuid.NewString(), true); !errors.Is(err, store.ErrMCPConnectionNotFound) {
 		t.Fatalf("no such connection: %v", err)
+	}
+
+	// A member sees only the connections they consented to (spec 14.2):
+	// the owner's is not listed to them, and marking it is the answer an
+	// unknown id gets; the consenter, asking as one, still finds their own.
+	member, _ := transferOwner(t, f.archive, "member")
+	if listed, err := f.conns.ListFor(ctx, f.tenant, member, false); err != nil || len(listed) != 0 {
+		t.Fatalf("a member listed %+v %v", listed, err)
+	}
+	if err := f.conns.MarkSeen(ctx, f.tenant, member, conn.ID, false); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+		t.Fatalf("a member marked another's connection: %v", err)
+	}
+	if err := f.conns.MarkSeen(ctx, f.tenant, member, uuid.NewString(), false); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+		t.Fatalf("a member marked an unknown id: %v", err)
+	}
+	if listed, err := f.conns.ListFor(ctx, f.tenant, f.owner, false); err != nil || len(listed) != 1 || listed[0].ID != conn.ID {
+		t.Fatalf("the consenter's own = %+v %v", listed, err)
+	}
+	if err := f.conns.MarkSeen(ctx, f.tenant, f.owner, conn.ID, false); err != nil {
+		t.Fatalf("the consenter could not mark their own: %v", err)
+	}
+	if !row(f.owner).Seen {
+		t.Fatal("the consenter's own mark did not land")
+	}
+	var marks int
+	f.inTenant(ctx, t, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT count(*) FROM mcp_connection_seen WHERE user_id = $1`, member).Scan(&marks)
+	})
+	if marks != 0 {
+		t.Fatalf("a member's refused marks wrote %d rows", marks)
 	}
 
 	// The first status that lets the reader serve is the first use, and it
@@ -646,7 +676,7 @@ func TestNoticesAndEndingDoNotDeadlock(t *testing.T) {
 		// The banner's seen mark, whose foreign keys share the connection's
 		// row and the workspace's.
 		{"seen", func(conn store.MCPConnection) error {
-			if err := f.conns.MarkSeen(ctx, f.tenant, f.owner, conn.ID); err != nil {
+			if err := f.conns.MarkSeen(ctx, f.tenant, f.owner, conn.ID, true); err != nil {
 				return fmt.Errorf("the seen mark after the end: %w", err)
 			}
 			return nil
@@ -913,7 +943,7 @@ func TestMigration0046(t *testing.T) {
 	if _, err := f.conns.RaiseNotice(ctx, "enclave", tested.ID, store.NoticeActivated); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.conns.MarkSeen(ctx, f.tenant, f.owner, tested.ID); err != nil {
+	if err := f.conns.MarkSeen(ctx, f.tenant, f.owner, tested.ID, true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1014,7 +1044,7 @@ func TestMigration0046(t *testing.T) {
 	if kinds[tested.ID] != [2]string{"legacy", "tested"} || kinds[ai.ID] != [2]string{"ai", ""} || kinds[token.ID] != [2]string{"legacy", "tested"} {
 		t.Fatalf("after re-applying = %v", kinds)
 	}
-	if listed, err := f.conns.ListFor(ctx, f.tenant, f.owner); err != nil || len(listed) == 0 || listed[0].Seen {
+	if listed, err := f.conns.ListFor(ctx, f.tenant, f.owner, true); err != nil || len(listed) == 0 || listed[0].Seen {
 		t.Fatalf("list after re-applying = %v %v", listed, err)
 	}
 	f.consentAI(ctx, t, f.owner, f.aiKeys(ctx, t, f.owner), nil)

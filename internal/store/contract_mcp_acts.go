@@ -238,7 +238,7 @@ func (c *Contract) RunMCPConnectionSeen(ctx context.Context, run ContractRun, id
 		case !memberRoles(roles):
 			return refusedWith(kc.CodeNotAuthorized), nil
 		}
-		if err := markSeenTx(ctx, tx, run.Workspace, run.User, id.String()); err != nil {
+		if err := markSeenTx(ctx, tx, run.Workspace, run.User, id.String(), true); err != nil {
 			return actWrite{}, err
 		}
 		return ran(), nil

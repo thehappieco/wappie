@@ -504,12 +504,19 @@ client gave itself, and its only link is a revoke-only link
 (`GET`/`POST /v1/mcp/revoke-link/{token}`) that needs no session, ends that
 one connection once, and is replaced by the next notice. The list adds the
 client, who consented, the viewer's seen mark (`POST
-/v1/mcp/connections/{id}/seen`), the first use and the limits reached. The
-console token's routes are `POST /v1/mcp/token-requests` and `POST
-/v1/mcp/token-requests/{id}/bundle`, and the attested list of live
-connections is relayed by `POST /v1/mcp/workspaces/{id}/live-list`, ten a
-minute per workspace. The startup line prints `cimd_mode`,
-`blocked_clients`, `dcr_hosts` and `notice_origin`.
+/v1/mcp/connections/{id}/seen`), the first use and the limits reached. An
+owner or an admin is listed every connection; anyone else only the
+connections they consented to, with their renewals and activity (the
+spec's 14.2), and every console route that takes a connection's id
+(`seen`, `outbound`, `drafts`, `send`) answers them another person's
+connection as it answers an unknown id, 404; `GET /v1/mcp/outbound/messages`
+names only their own connections. The console token's routes are `POST
+/v1/mcp/token-requests` and `POST /v1/mcp/token-requests/{id}/bundle`, and
+the attested list of live connections is relayed by `POST
+/v1/mcp/workspaces/{id}/live-list` to owners and admins only (403 for
+anyone else, before the limit), ten a minute per workspace. The startup
+line prints `cimd_mode`, `blocked_clients`, `dcr_hosts` and
+`notice_origin`.
 
 A 0.6.0 reader fetches documents itself, over TLS it verifies, through the
 document egress proxy on the enclave's parent instance, `cmd/cimd-egress`: a

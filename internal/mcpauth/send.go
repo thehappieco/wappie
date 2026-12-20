@@ -872,7 +872,8 @@ type pendingReply struct {
 }
 
 // consolePending lists a connection's waiting drafts, oldest first, for the
-// person who consented; anyone else in the workspace gets 403.
+// person who consented; an owner or an admin gets 403, and any other member
+// 404, as for an unknown id.
 func (h *Handler) consolePending(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
@@ -900,7 +901,8 @@ func (h *Handler) consolePending(w http.ResponseWriter, r *http.Request) {
 }
 
 // consoleOutbound is a page of a connection's ledger for the person who
-// consented, an owner or an admin.
+// consented, an owner or an admin; any other member gets 404, as for an
+// unknown id.
 func (h *Handler) consoleOutbound(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
@@ -938,8 +940,9 @@ type pauseRequest struct {
 
 // consolePause switches a connection's sending pause: the person who
 // consented, an owner or an admin may pause it, and only the person who
-// consented may take the pause off. Reading goes on either way. It answers
-// the connection as the list shows it.
+// consented may take the pause off. Reading goes on either way. Another
+// member gets 404 for someone else's, as for an unknown id. It answers the
+// connection as the list shows it.
 func (h *Handler) consolePause(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
@@ -1014,7 +1017,8 @@ const maxOutboundUIDs = 100
 
 // outboundMessages says which of a number's archived messages a connection
 // sent, for the conversation's "via" label: to a person who reads the
-// number.
+// number, every connection's to an owner or an admin and a member's own
+// connections' to a member.
 func (h *Handler) outboundMessages(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
@@ -1054,7 +1058,7 @@ func (h *Handler) outboundMessages(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden, "not_authorized", "reading this number requires read permission and its key")
 		return
 	}
-	rows, err := h.Connections.OutboundMessages(r.Context(), user.TenantID, device, uids)
+	rows, err := h.Connections.OutboundMessages(r.Context(), user.TenantID, device, uids, user.ID, manager(user))
 	if err != nil {
 		h.log().Error("could not read which messages a connection sent", "error", err)
 		fail(w, http.StatusInternalServerError, "internal", "could not read the ledger")
