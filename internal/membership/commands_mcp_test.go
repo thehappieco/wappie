@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	kc "github.com/thehappieco/kit/contract"
 
 	"whatserver2/internal/membership/membershiptest"
+	"whatserver2/internal/pg"
 	"whatserver2/internal/store"
 )
 
@@ -192,6 +194,73 @@ func TestMCPKindsRun(t *testing.T) {
 	w.exec(ctx, t, `INSERT INTO contract_workspaces (workspace_id, kind, status, named_at) VALUES ($1, 'team', 'closed',
 		clock_timestamp() - interval '1 minute')`, shut)
 	judge("text off in a closed team", mcp(kc.OpMCPSwitchOff, shut, onSwitch(kc.SwitchText), mcpOff), store.CommandRefused, kc.CodeTeamClosed)
+}
+
+// TestMCPSendResumeFreshness: R4 of send_resume, which widens: with enforce
+// on, its actor stale and the platform down it is memberships_unconfirmed,
+// a retry, and the connection's sends stay paused; send_pause, a
+// tightening, asks nothing and runs then; the platform back, the actor is
+// asked for and the resume runs.
+func TestMCPSendResumeFreshness(t *testing.T) {
+	w := newFlagsWorld(t)
+	ctx := context.Background()
+	on := w.executorOf(t, store.SettingsOn, &membershiptest.Logs{})
+	on.cfg.Assistants = mcpOn()
+	on.setAssistants(ctx, store.AssistantsOn)
+	w.members.Enforce = true
+	var id uuid.UUID
+	w.inTenant(t, w.team, func(tx pgx.Tx) error {
+		service := uuid.New()
+		var apiKey uuid.UUID
+		if _, err := tx.Exec(ctx, `INSERT INTO users (id, tenant_id, email, public_key, role) VALUES ($1, $2, $3, $4, 'service')`,
+			service, w.team, service.String()[:8]+"@service.test", random(t, 32)); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `INSERT INTO api_keys (tenant_id, prefix, key_hash, created_by) VALUES ($1, $2, 'x', $3) RETURNING id`,
+			w.team, uuid.NewString()[:8], w.owner).Scan(&apiKey); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `INSERT INTO mcp_connections (tenant_id, request_id, api_key_id, created_by, client_name, redirect_host,
+			device_count, reader_kid, status, expires_at, kind, service_user_id, key_mode, consent_version, reader, send_mode)
+			VALUES ($1, 'req-resume', $2, $3, 'Claude', 'claude.ai', 1, 'kid', 'active', clock_timestamp() + interval '1 day',
+			'content', $4, 'ephemeral', 3, 'enclave', 'draft') RETURNING id`, w.team, apiKey, w.owner, service).Scan(&id)
+	})
+	paused := func(what string, want bool) {
+		t.Helper()
+		var got bool
+		if err := pg.InTenantTx(ctx, w.pool, w.team.String(), func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT send_paused_at IS NOT NULL FROM mcp_connections WHERE id = $1`, id).Scan(&got)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("%s: paused %v, want %v", what, got, want)
+		}
+	}
+	act := func(kind, params string) row {
+		t.Helper()
+		return row{kind: kind, ws: &w.team, actor: w.sub, target: onRow(id.String()), params: params,
+			docs: map[uuid.UUID]int64{w.sub: w.version(t, w.sub)}}
+	}
+	asked := w.asked()
+	w.staleBy(ctx, t, w.sub, "2 hours")
+	w.fake.SetDown(true)
+
+	w.judge(t, "a pause, the actor stale", on, act(kc.OpMCPSendPause, mcpPause), "")
+	paused("after the pause", true)
+	if n := asked.of(w.sub); n != 0 {
+		t.Fatalf("a pause asked for its actor %d times", n)
+	}
+	w.judge(t, "a resume, the actor stale", on, act(kc.OpMCPSendResume, mcpResume), kc.CodeMembershipsUnconfirmed)
+	paused("after the refused resume", true)
+
+	w.fake.SetDown(false)
+	before := asked.of(w.sub)
+	w.judge(t, "a resume, the actor confirmed", on, act(kc.OpMCPSendResume, mcpResume), "")
+	paused("after the resume", false)
+	if asked.of(w.sub) == before {
+		t.Fatal("the resume ran without asking for its stale actor")
+	}
 }
 
 // TestMCPVectorsRun: each valid MCP command of wire-commands.json, its
