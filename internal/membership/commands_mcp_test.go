@@ -15,6 +15,7 @@ import (
 	kc "github.com/thehappieco/kit/contract"
 
 	"whatserver2/internal/membership/membershiptest"
+	"whatserver2/internal/pg"
 	"whatserver2/internal/store"
 )
 
@@ -227,9 +228,11 @@ func TestMCPSendResumeFreshness(t *testing.T) {
 	paused := func(what string, want bool) {
 		t.Helper()
 		var got bool
-		w.inTenant(t, w.team, func(tx pgx.Tx) error {
+		if err := pg.InTenantTx(ctx, w.pool, w.team.String(), func(tx pgx.Tx) error {
 			return tx.QueryRow(ctx, `SELECT send_paused_at IS NOT NULL FROM mcp_connections WHERE id = $1`, id).Scan(&got)
-		})
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if got != want {
 			t.Fatalf("%s: paused %v, want %v", what, got, want)
 		}
