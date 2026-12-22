@@ -84,10 +84,22 @@ func TestPurgeNowRoute(t *testing.T) {
 		}
 	}
 
-	// No session, and an id that is not a UUID.
+	// No session, an API key, and an id that is not a UUID.
 	if code, _ := purgeRequest(t, h, "", device.String()); code != http.StatusUnauthorized {
 		t.Fatalf("no session: %d", code)
 	}
+	// An API key, even a full one the owner made, is no session: 401, and
+	// the hook is not asked.
+	asked := rec.count()
+	key, err := store.NewAPIKeys(h.pool).IssueActingAs(ctx, h.tenant.String(), "owner's key", store.ScopeFull, &owner.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := purgeRequest(t, h, key, device.String()); code != http.StatusUnauthorized {
+		t.Fatalf("an API key: %d", code)
+	}
+	rec.none(t, asked, "a purge by an API key")
+	unchanged("a purge by an API key")
 	if code, got := purgeRequest(t, h, token, "not-a-uuid"); code != http.StatusBadRequest || got.Code != "bad_request" {
 		t.Fatalf("a bad id: %d %+v", code, got)
 	}
