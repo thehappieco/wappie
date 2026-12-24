@@ -707,8 +707,9 @@ func TestRecoveryRacesARedemption(t *testing.T) {
 }
 
 // An invitation into a team the platform does not have (any other's are
-// paused already), accepted while the person's removal runs or after it: the
-// hold refuses it, it is not spent, and it works once the hold ended.
+// paused already), accepted while an operator's removal of the person runs or
+// after it: the hold refuses it, it is not spent, and it works once the hold
+// ended. At observe, since enforce refuses every invitation of a person.
 func TestLossRacesAnInvitation(t *testing.T) {
 	w := newApplyWorld(t)
 	ctx := context.Background()
@@ -716,6 +717,7 @@ func TestLossRacesAnInvitation(t *testing.T) {
 	owner, p := w.person(t), w.person(t)
 	team := w.team(t, "Piloto", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""})
 	w.reads(t, team, w.number(t, team), p.user)
+	w.exec(t, `UPDATE contract_state SET mode = 'observe'`)
 	secret, err := users.CreateInvite(ctx, team, "admin", "", &owner.user, time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -739,7 +741,6 @@ func TestLossRacesAnInvitation(t *testing.T) {
 	if err != nil || len(holds) != 1 {
 		t.Fatalf("the holds: %+v %v", holds, err)
 	}
-	w.exec(t, `UPDATE contract_state SET mode = 'observe'`)
 	if _, err := w.c.LiftHold(ctx, holds[0].ID, "ana"); err != nil {
 		t.Fatalf("a lift in a team no document names: %v", err)
 	}

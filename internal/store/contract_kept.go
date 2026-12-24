@@ -51,8 +51,12 @@ func keptServiceTx(ctx context.Context, tx pgx.Tx, tenant, user uuid.UUID) (bool
 // refuseKeptTx is ErrServiceKept for a kept service account, before a
 // console's act that would change its access: another holder's row does not
 // prove that they have the key, so an operator ends it (EndKeptService).
-// The caller holds the workspace's row.
+// Only a service account is asked for. The caller holds the workspace's row.
 func refuseKeptTx(ctx context.Context, tx pgx.Tx, tenant, user uuid.UUID) error {
+	var service bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_memberships WHERE tenant_id = $1 AND user_id = $2 AND role = 'service')`, tenant, user).Scan(&service); err != nil || !service {
+		return err
+	}
 	kept, err := keptServiceTx(ctx, tx, tenant, user)
 	if err == nil && kept {
 		return ErrServiceKept

@@ -1377,9 +1377,10 @@ func TestApplyHoldsTheState(t *testing.T) {
 func TestApplyLockOrder(t *testing.T) {
 	w := newApplyWorld(t)
 	ctx := context.Background()
-	owner, p, q := w.person(t), w.person(t), w.person(t)
-	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""}, applyMember{q.user, "member", ""})
+	owner, p := w.person(t), w.person(t)
+	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""})
 	other := w.team(t, "Suporte", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""})
+	robot := w.service(t, team, owner.user, w.at(t, "0 seconds"))
 	device := w.number(t, team)
 	w.reads(t, team, device, owner.user)
 	w.reads(t, team, device, p.user)
@@ -1449,7 +1450,8 @@ func TestApplyLockOrder(t *testing.T) {
 			},
 		}
 		if round == 0 {
-			calls["RemoveMember"] = func() error { return users.RemoveMember(ctx, team, owner.user, q.user) }
+			// A service account: at enforce the console removes no person.
+			calls["RemoveMember"] = func() error { return users.RemoveMember(ctx, team, owner.user, robot) }
 		}
 		var wg sync.WaitGroup
 		for name, call := range calls {
