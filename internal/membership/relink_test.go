@@ -1112,9 +1112,8 @@ func TestRelinkLeaderStops(t *testing.T) {
 		r, _ := w.ledgerRow(t, id)
 		return r.outcome == store.CommandRefused && r.code == kc.CodeConnectFailed && r.stateSeq != nil
 	})
-	if rig.running.Has(device) {
-		t.Fatal("a relink outlived its leader")
-	}
+	// The pump writes the end first and leaves the running relinks after.
+	eventually(t, soon, "the relink ended with its leader", func() bool { return !rig.running.Has(device) })
 	run(t, w.settingsLeader(w.members, logs, rig.cfg))
 	w.resultKept(t, id, kc.OutcomeRefused, kc.CodeConnectFailed)
 }
