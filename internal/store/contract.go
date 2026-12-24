@@ -40,10 +40,13 @@ type Contract struct{ pool *pgxpool.Pool }
 // NewContract returns the contract store backed by pool.
 func NewContract(pool *pgxpool.Pool) *Contract { return &Contract{pool: pool} }
 
-// The contract's modes (contract_state.mode). Enforce widens them.
+// The contract's modes (contract_state.mode).
 const (
 	ContractOff     = "off"
 	ContractObserve = "observe"
+	// ContractEnforce applies the documents and makes the refusals bind.
+	// SetMode never writes it: a switch to it needs its dry run read.
+	ContractEnforce = "enforce"
 )
 
 // The channels the contract's triggers and writers notify.
@@ -119,9 +122,12 @@ type ContractState struct {
 }
 
 // On reports whether the contract is on: every mode but off, so a mode a
-// later release adds (enforce) counts as on wherever this code gates on
-// the contract, never as off.
+// later release adds counts as on wherever this code gates on the
+// contract, never as off.
 func (s ContractState) On() bool { return s.Mode != ContractOff }
+
+// Enforcing reports whether documents are applied and refusals bind.
+func (s ContractState) Enforcing() bool { return s.Mode == ContractEnforce }
 
 // Observed reports whether the contract was ever switched to observe: from
 // then on Wappie never goes back to choosing a new account's personal
@@ -213,10 +219,11 @@ const (
 	ContractDocKindChanged ContractDocOutcome = "kind_changed"
 	// ContractDocInvalid: a document the database would not hold as
 	// received (not a JSON object by jsonb's rules: a \u0000 escape, a lone
-	// surrogate, a number past numeric's range), or one with a revocation
-	// time past the database's clock by more than ContractClockSkew:
-	// nothing stored or refreshed, logged at ERROR by sub, and the rest of
-	// the batch goes on.
+	// surrogate, a number past numeric's range), one with a revocation
+	// time past the database's clock by more than ContractClockSkew, or an
+	// active or disabled one without exactly one personal workspace, first
+	// (README 6.2: only a closed account has none): nothing stored or
+	// refreshed, logged at ERROR by sub, and the rest of the batch goes on.
 	ContractDocInvalid ContractDocOutcome = "invalid"
 )
 
@@ -244,7 +251,9 @@ const (
 // document of the stored generation records every workspace it names and,
 // when it is an answer, refreshes its sub's fresh_at; its own columns are
 // replaced only by a higher version, and its revocation times only rise.
-// Nothing here applies a document: that is enforce's.
+// An answer also records whether it agrees with the document then stored
+// (answer_*, storeAccountTx). Nothing here applies a document: that is
+// enforce's.
 func (c *Contract) StoreDocuments(ctx context.Context, from ContractSource, docs ...ContractDoc) ([]ContractDocOutcome, error) {
 	var out []ContractDocOutcome
 	err := retryDeadlock(ctx, func() error {
@@ -498,7 +507,10 @@ func workspaceKindsTx(ctx context.Context, tx pgx.Tx, ids []uuid.UUID, into map[
 }
 
 // unstorable says why d cannot be stored as received, or "": its JSON is
-// not an object jsonb holds, or a revocation time is past latest.
+// not an object jsonb holds, a revocation time is past latest, or it is
+// not closed and does not have its one personal workspace first. The kit
+// does not refuse that last one, and it must never be read as "remove this
+// person everywhere".
 func unstorable(d ContractDoc, object bool, latest time.Time) string {
 	if !object {
 		return "json"
@@ -511,25 +523,42 @@ func unstorable(d ContractDoc, object bool, latest time.Time) string {
 			return t.name + "_ahead"
 		}
 	}
+	if d.Status == "closed" {
+		return ""
+	}
+	if len(d.Workspaces) == 0 {
+		return "personal_missing"
+	}
+	for i, w := range d.Workspaces {
+		if (w.Kind == "personal") != (i == 0) {
+			return "personal_missing"
+		}
+	}
 	return ""
 }
 
 // storeAccountTx writes one document of the stored generation: the row's
 // document columns when its version is higher than the row's (or the row
-// has none), the revocation times at the highest seen, and fresh_at when
-// fresh. It reports whether the document was the newer one, and the
-// workspaces of the document the row held before (the one it replaced, or
-// the one it keeps; none for a row without one).
-func storeAccountTx(ctx context.Context, tx pgx.Tx, d ContractDoc, fresh bool) (bool, []ContractDocWorkspace, error) {
+// has none), and the revocation times at the highest seen. An answer also
+// moves fresh_at, and says in answer_* when it came, its version and
+// whether it agrees with the document now stored: a newer one does, being
+// that document; one of the same version does while its status and its
+// workspaces are the same, and is an ERROR otherwise; a lower one never
+// does (a late answer, or a platform restored without a new generation). It
+// reports whether the document was the newer one, and the workspaces of the
+// document the row held before (the one it replaced, or the one it keeps;
+// none for a row without one).
+func storeAccountTx(ctx context.Context, tx pgx.Tx, d ContractDoc, answer bool) (bool, []ContractDocWorkspace, error) {
 	// The row is made or locked in one statement, as Intend makes it: an
 	// Intend inserting it at the same moment is waited for, not collided
 	// with, and a removal in between cannot leave nothing to lock.
 	var generation *uuid.UUID
 	var version *int64
+	var status string
 	var before []byte
 	if err := tx.QueryRow(ctx, `INSERT INTO contract_accounts (sub) VALUES ($1)
 		ON CONFLICT (sub) DO UPDATE SET subscribed_at = contract_accounts.subscribed_at
-		RETURNING generation, version, doc->'workspaces'`, d.Sub).Scan(&generation, &version, &before); err != nil {
+		RETURNING generation, version, coalesce(status, ''), doc->'workspaces'`, d.Sub).Scan(&generation, &version, &status, &before); err != nil {
 		return false, nil, err
 	}
 	var previous []ContractDocWorkspace
@@ -549,6 +578,7 @@ func storeAccountTx(ctx context.Context, tx pgx.Tx, d ContractDoc, fresh bool) (
 		}
 	}
 	newer := version == nil || generation == nil || *generation != d.Generation || d.Version > *version
+	agrees := newer || (d.Version == *version && d.Status == status && sameWorkspaces(previous, d.Workspaces))
 	_, err := tx.Exec(ctx, `UPDATE contract_accounts SET
 		generation = CASE WHEN $2 THEN $3 ELSE generation END,
 		version    = CASE WHEN $2 THEN $4 ELSE version END,
@@ -558,10 +588,38 @@ func storeAccountTx(ctx context.Context, tx pgx.Tx, d ContractDoc, fresh bool) (
 		disabled_at            = greatest(disabled_at, $7),
 		sessions_revoked_at    = greatest(sessions_revoked_at, $8),
 		credentials_revoked_at = greatest(credentials_revoked_at, $9),
-		fresh_at   = CASE WHEN $10 THEN clock_timestamp() ELSE fresh_at END
+		fresh_at       = CASE WHEN $10 THEN clock_timestamp() ELSE fresh_at END,
+		answer_at      = CASE WHEN $10 THEN clock_timestamp() ELSE answer_at END,
+		answer_version = CASE WHEN $10 THEN $4 ELSE answer_version END,
+		answer_agrees  = CASE WHEN $10 THEN $11 ELSE answer_agrees END
 		WHERE sub = $1`,
-		d.Sub, newer, d.Generation, d.Version, d.Status, d.Raw, d.DisabledAt, d.SessionsRevokedAt, d.CredentialsRevokedAt, fresh)
-	return newer, previous, err
+		d.Sub, newer, d.Generation, d.Version, d.Status, d.Raw, d.DisabledAt, d.SessionsRevokedAt, d.CredentialsRevokedAt, answer, agrees)
+	if err != nil || !answer || agrees {
+		return newer, previous, err
+	}
+	if d.Version < *version {
+		obs.LoggerFrom(ctx).Warn("contract: an answer is older than the stored document",
+			"sub", d.Sub, "version", d.Version, "stored", *version)
+		return newer, previous, nil
+	}
+	obs.LoggerFrom(ctx).Error("contract: an answer differs from the stored document of its version", "sub", d.Sub, "version", d.Version)
+	return newer, previous, recordErrorTx(ctx, tx, ContractErrorAnswerConflict)
+}
+
+// sameWorkspaces reports whether two documents of one sub list the same
+// workspaces, each with the same kind, role and status, in any order.
+func sameWorkspaces(a, b []ContractDocWorkspace) bool {
+	type facts struct{ kind, role, status string }
+	was := map[uuid.UUID]facts{}
+	for _, w := range a {
+		was[w.ID] = facts{w.Kind, w.Role, w.Status}
+	}
+	for _, w := range b {
+		if f, ok := was[w.ID]; !ok || f != (facts{w.Kind, w.Role, w.Status}) {
+			return false
+		}
+	}
+	return len(a) == len(b)
 }
 
 // membersChanged lists the workspaces whose members a document changes
@@ -853,12 +911,17 @@ func (c *Contract) Wake(ctx context.Context, why string) error {
 	return err
 }
 
+// forgetVersionSQL forgets a sub's stored version and, with it, what its
+// last answer said of the document of that version.
+const forgetVersionSQL = `generation = NULL, version = NULL, answer_at = NULL, answer_version = NULL, answer_agrees = NULL`
+
 // Unfollowed forgets sub's stored version after a signed not_found on a GET
 // for it: the platform follows it no more, so its document stops counting
 // for freshness through published_through, and the round subscribes it
-// again. Its document and fresh_at stay.
+// again. What its last answer said goes with it; its document and fresh_at
+// stay.
 func (c *Contract) Unfollowed(ctx context.Context, sub uuid.UUID) error {
-	_, err := c.pool.Exec(ctx, `UPDATE contract_accounts SET generation = NULL, version = NULL WHERE sub = $1`, sub)
+	_, err := c.pool.Exec(ctx, `UPDATE contract_accounts SET `+forgetVersionSQL+` WHERE sub = $1`, sub)
 	return err
 }
 

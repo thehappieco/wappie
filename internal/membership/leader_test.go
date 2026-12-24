@@ -1504,11 +1504,13 @@ func TestFollowerRefusesPagesThatDoNotMove(t *testing.T) {
 	w := newWorld(t)
 	_, sub := w.held(t)
 	gen, _ := w.fake.Generation()
+	home := uuid.NewString()
 	const cursor = 10
 	w.exec(context.Background(), t, `UPDATE contract_state SET generation = $1, feed_cursor = $2`, uuid.MustParse(gen), cursor)
 	doc := func(seq int64) kc.FeedItem {
 		return kc.FeedItem{Seq: seq, Doc: kc.AccountDoc{V: kc.DocV, Type: kc.DocType, App: App, Generation: gen, Sub: sub.String(),
-			Version: seq, Status: kc.AccountActive, Workspaces: []kc.Workspace{}}}
+			Version: seq, Status: kc.AccountActive, Workspaces: []kc.Workspace{
+				{ID: home, Kind: kc.KindPersonal, Role: kc.RoleOwner, Status: kc.StatusOpen, WVersion: 1}}}}
 	}
 	page := func(after, next int64, more bool, items ...kc.FeedItem) kc.Feed {
 		return kc.Feed{Generation: gen, Head: after + 5, PublishedThrough: kc.T(time.Now().Add(-time.Minute)),

@@ -41,7 +41,12 @@ the only ones:
    is recorded for good in `contract_workspaces`, with its kind (`personal`
    or `team`), which never changes. A document whose workspace kind
    differs from the record or from Wappie's own workspace of that id is not
-   stored (ERROR "contract: workspace kind changed").
+   stored (ERROR "contract: workspace kind changed"). Neither is one of an
+   active or disabled account that does not have its one personal workspace
+   first (spec 6.2; ERROR "contract: a document cannot be stored", `reason`
+   `personal_missing`): the last good one stays. A
+   `personal_missing` is the platform's fault: tell it at once, with the
+   line's `sub` and `version`.
 3. **Person invitations into a recorded team are paused**
    ([below](#person-invitations-into-platform-teams)).
 
@@ -310,7 +315,10 @@ and accepts as the table before says.
 `enforce`, once a dry run was read; no command of this release writes it
 ([Rolling back below 0057](deployment.md#rolling-back-below-0057)).
 It is the database's, so every process reads the same one; each trusts
-what it read for at most 5 seconds.
+what it read for at most 5 seconds. When the next read fails (WARN
+"contract: could not read the contract's state"), the last mode the process
+read counts, however old; a process that never read one treats the contract
+as on.
 
 ```
 whatserverd contract mode off|observe
@@ -367,7 +375,13 @@ a file not loaded yet, or `missing`).
   on, at `/v1/auth/platform/session` and after a link; a new account's at
   `/v1/auth/platform/account`, once the contract has been observed. Never
   for an unlinked sign-in that only gets a ticket. Each is bounded to
-  5 seconds. Its document is stored and makes the sub fresh. A returning
+  5 seconds. Its document is stored and makes the sub fresh. Every such
+  answer, a GET's too, is also compared with the stored document, and the
+  row keeps when it came, its version and whether it agrees
+  (`contract_accounts.answer_*`): one of the same version with another
+  status or other workspaces is an ERROR ("contract: an answer differs from
+  the stored document of its version"), and one of a lower version a WARN
+  ("contract: an answer is older than the stored document"). A returning
   sign-in never waits on the platform: a document that is not `active`, or
   no document while the last trusted `published_through` is over an hour
   old, is logged WARN "contract: sign-in would refuse" (`reason`
@@ -447,8 +461,8 @@ wait of 25 seconds, from the stored cursor.
   comes first.
 - **A new generation or a signed `gone`** (spec 7.4) restarts the stored
   state: the generation (unset after `gone`), the cursor 0,
-  `published_through` and the round unset, every sub's version and
-  freshness forgotten (its document and highest revocation times kept),
+  `published_through` and the round unset, every sub's version, freshness
+  and last answer forgotten (its document and highest revocation times kept),
   every workspace's `wversion` 0, its snapshot and queue due now with no
   accepted snapshot, every park released. Then the round PUTs every sub
   again while the feed is read from 0, side by side (WARN "contract: the
@@ -1867,8 +1881,8 @@ clean until its bounds pass:
 - `a contract ERROR in the last day: <class> at <time>`: one the leader
   recorded with an ERROR line (the `wappie` user cannot read the system
   journal). Its classes: `feed_silent`, `published_through_ahead`,
-  `document_invalid`, `kind_changed`, `round_incomplete`, `snapshot_parked`,
-  `snapshot_invalid`, `event_parked`, `events_refused`,
+  `document_invalid`, `kind_changed`, `answer_conflict`, `round_incomplete`,
+  `snapshot_parked`, `snapshot_invalid`, `event_parked`, `events_refused`,
   `event_actor_unknown`, and the settings part's `command_invalid`,
   `command_stuck`, `command_reset_loop`, `section_invalid`, `section_parked`,
   `result_parked`, `person_invalid`, and the entitlements part's
@@ -1955,7 +1969,8 @@ loaded; the contract is unavailable", "contract: secrets reload failed; the
 secrets loaded before stay in use", "contract: no feed page for a long time",
 "contract: published_through ahead of the clock; the last trusted one is
 kept", "contract: a document cannot be stored", "contract: workspace kind
-changed", "contract: held subs still have no document of this generation;
+changed", "contract: an answer differs from the stored document of its
+version", "contract: held subs still have no document of this generation;
 their PUTs fail", "contract: a workspace's snapshot is parked", "contract: a
 workspace's snapshot is not sent: Wappie would not send it", and the
 events' ([contract events](contract-events.md#outcomes-parks-and-releases)).
@@ -2045,7 +2060,7 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | peer checks | 1 minute | a socket that failed its peer checks gets no request |
 | hot path | 1 minute | a send's or a group act's background check, at most once per session, act and number (per connection and number for `mcp.send`) |
 | hot path bound | 5 seconds | one such background check, which reads the stored freshness only |
-| mode cache | 5 seconds | how long a process trusts the mode it read |
+| mode cache | 5 seconds | how long a process trusts the mode it read; past it, only while the read fails |
 | pace | 100 milliseconds | between two of the leader's calls, whichever they are: the round's PUTs, the sweep's DELETEs and the senders' calls take turns |
 | orphan | 15 minutes | a subscription of a sub Wappie does not hold, before the sweep |
 | sweep | 5 minutes | how often the sweep runs |

@@ -188,7 +188,8 @@ func TestActsLockOrder(t *testing.T) {
 			"a new sub's document": func() error {
 				sub := uuid.New()
 				doc := store.ContractDoc{Sub: sub, Generation: cur, Version: 1, Status: "active",
-					Workspaces: []store.ContractDocWorkspace{{ID: w.tenant, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
+					Workspaces: []store.ContractDocWorkspace{{ID: uuid.New(), Kind: "personal", Role: "owner", Status: "open", WVersion: 1},
+						{ID: w.tenant, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
 				doc.Raw, _ = json.Marshal(map[string]any{"v": 1, "sub": sub})
 				_, err := w.c.StoreDocuments(lctx, store.ContractAnswer, doc)
 				return err
@@ -307,6 +308,7 @@ func TestFlagsActsLockOrder(t *testing.T) {
 	w := newActWorld(t)
 	admin, adminSub := w.actor(t, "admin", "admin")
 	target, targetSub := w.actor(t, "member", "member")
+	home := uuid.New()
 	raised, _ := w.actor(t, "member", "member")
 	device := w.number(t, "Vendas")
 	w.reads(t, w.owner, device)
@@ -391,7 +393,8 @@ func TestFlagsActsLockOrder(t *testing.T) {
 			},
 			"the follower's apply": func() error {
 				doc := store.ContractDoc{Sub: targetSub, Generation: cur, Version: int64(round) + 2, Status: "active",
-					Workspaces: []store.ContractDocWorkspace{{ID: w.tenant, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
+					Workspaces: []store.ContractDocWorkspace{{ID: home, Kind: "personal", Role: "owner", Status: "open", WVersion: 1},
+						{ID: w.tenant, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
 				doc.Raw, _ = json.Marshal(map[string]any{"v": 1, "sub": targetSub})
 				_, err := w.c.StoreDocuments(lctx, store.ContractAnswer, doc)
 				return err
@@ -585,6 +588,7 @@ func TestOwnConnectionsLockOrder(t *testing.T) {
 	w := newOwnWorld(t)
 	admin, adminSub := w.actor(t, "admin", "admin")
 	dropped, droppedSub := w.actor(t, "admin", "admin")
+	home := uuid.New()
 	screened, _ := w.actor(t, "admin", "admin")
 	logs := &syncBuffer{}
 	lctx := obs.WithLogger(ctx, slog.New(slog.NewTextHandler(logs, nil)))
@@ -737,7 +741,8 @@ func TestOwnConnectionsLockOrder(t *testing.T) {
 			},
 			"the follower's apply": func() error {
 				doc := store.ContractDoc{Sub: droppedSub, Generation: cur, Version: int64(round) + 2, Status: "active",
-					Workspaces: []store.ContractDocWorkspace{{ID: w.tenant, Kind: "team", Role: "admin", Status: "open", WVersion: 1}}}
+					Workspaces: []store.ContractDocWorkspace{{ID: home, Kind: "personal", Role: "owner", Status: "open", WVersion: 1},
+						{ID: w.tenant, Kind: "team", Role: "admin", Status: "open", WVersion: 1}}}
 				doc.Raw, _ = json.Marshal(map[string]any{"v": 1, "sub": droppedSub})
 				_, err := w.c.StoreDocuments(lctx, store.ContractAnswer, doc)
 				return err
