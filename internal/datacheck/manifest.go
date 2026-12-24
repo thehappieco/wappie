@@ -39,7 +39,7 @@ type Manifest struct {
 	// is a value. Both keys are always present, empty when none is absent.
 	AbsentFields map[string][]string `json:"absent_fields"`
 	// Excluded names the tables that carry a number's data and are left out
-	// on purpose, with the reason.
+	// on purpose, with the reason; heldFlags only where it has rows.
 	Excluded   map[string]string     `json:"excluded"`
 	Workspaces map[string]*Workspace `json:"workspaces"`
 	// ReaderState is mcp_reader_state, keyed reader:name (scope all only).
@@ -161,6 +161,10 @@ type Device struct {
 	ArchiveKeys map[string]ArchiveKey `json:"archive_keys"`
 	// Grants is keyed user:epoch.
 	Grants map[string]Grant `json:"grants"`
+	// Held are the grants an open hold keeps (contract_held_grants, 0057),
+	// keyed hold:epoch. Left out when there are none, so a manifest without
+	// any is the one taken before 0057.
+	Held map[string]Grant `json:"held,omitempty"`
 }
 
 // MessageStats are the messages of one number.

@@ -383,7 +383,7 @@ policy and is not charged Wappie storage. See [storage](storage.md).
 Retain a matching previous private artifact and database/object backups before
 rollout. Database migrations are forward-only, except for the documented
 down-steps, such as the [remote MCP one](#remote-mcp-connector),
-[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055) and [0056's](#rolling-back-below-0056); verify old binary compatibility
+[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056) and [0057's](#rolling-back-below-0057); verify old binary compatibility
 before reverting an executable. Do not restore an older archive over newer
 messages. Restore backups into separate storage when testing rollback. Never
 run two runtimes against the same WhatsApp session. No archive migration or
@@ -825,7 +825,8 @@ summary to stderr. Per workspace and per number (`devices.id`) it holds:
 - content keys per epoch; every archive key (epoch, suite, fingerprint,
   `retired_at`); every grant of every epoch, retired keys and deleted
   numbers included, as the hash of its sealed key and the fingerprint of the
-  archive key at its (number, epoch);
+  archive key at its (number, epoch); and, the same way under `held`, every
+  grant an open hold keeps (0057), left out where there is none;
 - the device fields the database re-derives (`updated_at`, the pause and
   logout causes and times, `current_epoch`, the deletion dates). A field
   the schema lacks is left out of every number's `fields` (never shown as
@@ -841,7 +842,8 @@ summary to stderr. Per workspace and per number (`devices.id`) it holds:
   the hash of its credential id, `{}` when there is none (a revoked passkey
   is left out; an account linked to the platform has none of the three
   after 0049); never the wraps themselves. And the read check's keyless and orphan numbers by id (over
-  every live number, not only those a connection holds).
+  every live number, not only those a connection holds; one whose key an
+  open hold keeps is no orphan).
 
 Besides: `schema_migrations`; `mcp_reader_state` (generation and blob
 hash); the deletion ledger and the token stop record (default
@@ -850,7 +852,8 @@ hash); the deletion ledger and the token stop record (default
 path is an error, not an absent file; `-require-files` makes an absent one
 fail the run, exit 3, with no output kept, as a kit should when the files
 were to be copied); and the tables left out on purpose (`mcp_outbound`,
-`device_notices`, `mcp_send_chats`, `ai_usage_daily`), with the reason.
+`device_notices`, `mcp_send_chats`, `ai_usage_daily`, and
+`contract_held_permissions` where it has rows), with the reason.
 
 **Which binary.** Take both manifests of a change with the same binary.
 The manifest's `format` is `wappie-datacheck/2`; `compare` still reads a
@@ -1092,11 +1095,57 @@ rotation happened after the platform's backup, Wappie holds a secret the
 platform no longer has: `contract check` exits `3`, and the owner
 reinstalls it (`contract-secret reset`, then the install).
 
+### Rolling back below 0057
+
+A binary older than 0057 (what `enforce` needs of the schema: the holds, who
+suspended an account, the services kept for their keys) refuses a database
+at version 57, so its down-step comes first. 0057 changes nothing by itself:
+the mode stays what it was. In this order:
+
+1. Take a snapshot: it is what keeps the records the down-step loses. If
+   the contract is at `enforce`, tell the platform, then `whatserverd
+   contract mode observe`.
+2. Stop `wappie-billing`, then the server.
+3. The down-step in the header of `0057_contract_enforce.sql`, after
+   checking the file's sha256 against the release's (`migration57_sha256`
+   in a hosted `RELEASE.json`), as the owner of the tables, in its one
+   transaction. It refuses, and a refusal changes nothing, with:
+   - `a migration after 0057 is applied; run its down-step first`;
+   - `the contract is at enforce: run whatserverd contract mode observe
+     first`;
+   - `a removal is held: release or lift every hold first (whatserverd
+     contract holds)`: what a hold keeps may be a number's only key;
+   - `an account is suspended by a document: lift it or mark it as the
+     operator's first`, and `a team is suspended by a document: lift it or
+     mark it as the operator's first`: an older binary cannot lift either;
+   - `a confirmed closing is under way: finish or cancel it first`: an
+     older binary would purge its numbers with no approval;
+   - `a command is between its judgement and its finish: let the leader
+     answer it first`.
+
+   It says what it drops (`dropping N closed holds, N closing records, N
+   kept services, N service inviters, N operator acts, N person notices, N
+   app notices, N transfer records with no actor; N numbers paused for no
+   reader become a person's pause`). It comes before 0056's down-step, whose
+   guard refuses while 57 is applied.
+4. Switch back to the older binaries and start them.
+
+What it loses: the records it counts, how far each document was applied, the
+last answer for each account, the dry run an operator read, why each API key
+was revoked, and that a recovery ended an assistant (`credentials_revoked`);
+the key and the assistant stay revoked. A service kept for its keys stays,
+its API keys revoked, and a number paused because nobody could read it stays
+paused, since the same time.
+0057 applied again marks every suspended account as the operator's, and
+knows who invited a service only while its invitation is kept (30 days).
+
 ### Rolling back below 0056
 
 A binary older than 0056 (the assistants' share of the settings part,
 R4/R5: the `integrations` and `mcp` sections and their `ai.*` and `mcp.*`
-kinds) refuses a database at version 56, so its down-step comes first.
+kinds) refuses a database at version 56, so its down-step comes first,
+after 0057's ([Rolling back below 0057](#rolling-back-below-0057)) where 57
+is applied.
 After a kit's step 12 it is never run on live data alone: it is a class b
 window of its own. In this order:
 

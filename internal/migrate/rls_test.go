@@ -49,7 +49,7 @@ func TestMigrationsDoNotWriteThroughRowLevelSecurity(t *testing.T) {
 		"messages", "chats", "contacts", "media", "receipts", "events",
 		"content_keys", "devices", "users", "device_archive_keys",
 		"device_key_grants", "tenant_archive_keys", "tenant_key_grants",
-		"user_passkeys",
+		"user_passkeys", "contract_held_grants", "contract_held_permissions",
 	}
 
 	// Already applied everywhere, so it cannot be edited, and it turns out not
@@ -243,15 +243,18 @@ func TestContractTablesRLS(t *testing.T) {
 		t.Errorf("item_mails: row-level security %v, forced %v", enabled, forced)
 	}
 	// 0051's three, 0052's settings tables, 0053's entitlements and usage
-	// tables, 0054's trial key and link checks and 0055's Cloud state and
-	// documents: none carries row-level security (0053's to 0055's
-	// headers).
+	// tables, 0054's trial key and link checks, 0055's Cloud state and
+	// documents and 0057's holds, services, acts, closings and persons'
+	// notices: none carries row-level security (0053's to 0057's headers).
+	// The envelopes and flags a hold keeps do (TestHeldTablesRLS).
 	for _, table := range []string{"contract_state", "contract_accounts", "contract_workspaces",
 		"contract_settings_state", "contract_commands", "contract_command_wseq", "contract_sections", "contract_persons",
 		"contract_ent_state", "contract_ent_docs", "contract_ent_refusals", "contract_ent_brakes",
 		"contract_usage_seq", "contract_usage", "contract_usage_reports",
 		"contract_trial_key", "contract_trial_key_state", "contract_link_checks",
-		"contract_cloud_state", "contract_cloud_sections"} {
+		"contract_cloud_state", "contract_cloud_sections",
+		"contract_holds", "contract_kept_services", "contract_service_inviters", "contract_operator_acts",
+		"contract_closings", "contract_person_notices"} {
 		if enabled, forced := rls(table); enabled || forced {
 			t.Errorf("%s: row-level security %v, forced %v; it is read across workspaces", table, enabled, forced)
 		}

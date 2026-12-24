@@ -134,7 +134,12 @@ var excluded = map[string]string{
 	"device_notices": "notices designed to outlive a purge, with no foreign key to devices (0050)",
 	"mcp_send_chats": "a per-connection counter, not archive content (0044)",
 	"ai_usage_daily": "a per-device usage counter, not archive content (0045)",
+	heldFlags:        "the flags an open hold keeps beside its keys, no key material (0057)",
 }
+
+// heldFlags is excluded only in a manifest whose scope has rows of it: a
+// database with no hold gives the manifest it gave before 0057.
+const heldFlags = "contract_held_permissions"
 
 // deviceFields are the devices columns the manifest shows: those the
 // database re-derives (devices_touch, the pause and logout causes) and

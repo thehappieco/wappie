@@ -306,7 +306,9 @@ and accepts as the table before says.
 
 ## The mode
 
-`contract_state.mode` is `off` or `observe` (enforce widens 0051's CHECK).
+`contract_state.mode` is `off` or `observe`. 0057's CHECK also takes
+`enforce`, once a dry run was read; no command of this release writes it
+([Rolling back below 0057](deployment.md#rolling-back-below-0057)).
 It is the database's, so every process reads the same one; each trusts
 what it read for at most 5 seconds.
 

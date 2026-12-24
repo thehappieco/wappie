@@ -943,6 +943,38 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 	})
 
+	t.Run("the 0057 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0057_contract_enforce.sql")
+		for _, msg := range []string{
+			"a migration after 0057 is applied; run its down-step first",
+			"the contract is at enforce: run whatserverd contract mode observe first",
+			"a removal is held: release or lift every hold first (whatserverd contract holds)",
+			"an account is suspended by a document: lift it or mark it as the operator''s first",
+			"a team is suspended by a document: lift it or mark it as the operator''s first",
+			"a confirmed closing is under way: finish or cancel it first",
+			"a command is between its judgement and its finish: let the leader answer it first",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0057's down-step no longer says %q", msg)
+			}
+			says("deployment.md", strings.ReplaceAll(msg, "''", "'"))
+		}
+		notice := "dropping % closed holds, % closing records, % kept services, % service inviters, % operator acts, " +
+			"% person notices, % app notices, % transfer records with no actor; % numbers paused for no reader become a person''s pause"
+		if !strings.Contains(sql, notice) {
+			t.Errorf("0057's down-step no longer says %q", notice)
+		}
+		says("deployment.md", strings.ReplaceAll(strings.ReplaceAll(notice, "%", "N"), "''", "'"))
+		says("deployment.md", "`migration57_sha256`")
+		says("deployment.md", "`0057_contract_enforce.sql`")
+		if !strings.Contains(sql, "It runs first: 0057 down, then 0056 down") {
+			t.Error("0057's header no longer says it comes down before 0056")
+		}
+		says("deployment.md", "It comes before 0056's down-step, whose guard refuses while 57 is applied")
+		says("deployment.md", "[Rolling back below 0057](#rolling-back-below-0057)")
+		says("contract.md", "[Rolling back below 0057](deployment.md#rolling-back-below-0057)")
+	})
+
 	t.Run("the event example", func(t *testing.T) {
 		golden, err := os.ReadFile("../../internal/membership/testdata/events/deleted.json")
 		if err != nil {

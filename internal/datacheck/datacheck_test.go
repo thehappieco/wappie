@@ -753,6 +753,81 @@ func TestDeletedNumbersAreShown(t *testing.T) {
 	}
 }
 
+// TestHeldGrantsAreShown: with no hold the manifest is, to the byte, what it
+// was before 0057 knew of any. The envelopes a hold keeps are digested as
+// held, so one lost or altered is a difference, and a number whose only keys
+// they are is no orphan until they go.
+func TestHeldGrantsAreShown(t *testing.T) {
+	w := seed(t)
+	m, none, _ := w.run(t, "", false)
+	if bytes.Contains(none, []byte(`"held"`)) || bytes.Contains(none, []byte("contract_held")) {
+		t.Fatalf("a manifest without a hold names one:\n%s", none)
+	}
+	want := []string{"ai_usage_daily", "device_notices", "mcp_outbound", "mcp_send_chats"}
+	if got := slices.Sorted(maps.Keys(m.Excluded)); !slices.Equal(got, want) {
+		t.Fatalf("excluded without a hold: %v, want %v", got, want)
+	}
+
+	// Both people removed, each held with their envelope of the number.
+	holds := map[uuid.UUID]uuid.UUID{w.owner: uuid.New(), w.person: uuid.New()}
+	for user, hold := range holds {
+		for _, sql := range []string{
+			`INSERT INTO contract_holds (id, workspace_id, user_id, sub, role, opened_by, opened_generation, opened_version, strands)
+				VALUES ($1, $2, $3, uuidv7(), 'owner', 'document', uuidv7(), 1, 1)`,
+			`INSERT INTO contract_held_permissions (hold_id, tenant_id, device_id, can_read, can_send, can_manage)
+				SELECT $1, tenant_id, device_id, can_read, can_send, can_manage FROM device_permissions WHERE tenant_id = $2 AND user_id = $3`,
+			`INSERT INTO contract_held_grants (hold_id, tenant_id, device_id, epoch, sealed_dsk, granted_by, created_at)
+				SELECT $1, tenant_id, device_id, epoch, sealed_dsk, granted_by, created_at FROM device_key_grants WHERE tenant_id = $2 AND user_id = $3`,
+		} {
+			w.exec(t, w.tenant, sql, hold, w.tenant, user)
+		}
+		w.exec(t, w.tenant, `DELETE FROM device_key_grants WHERE user_id = $1`, user)
+	}
+	m, held, _ := w.run(t, "", false)
+	ws := m.Workspaces[w.tenant.String()]
+	d := ws.Devices[w.device.String()]
+	if len(d.Grants) != 0 || len(d.Held) != 2 {
+		t.Fatalf("the number: %d grants and %d held, want 0 and 2", len(d.Grants), len(d.Held))
+	}
+	sum := sha256.Sum256([]byte("grant for " + w.person.String()))
+	g, ok := d.Held[holds[w.person].String()+":1"]
+	if !ok || g.SealedDSKSHA256 != hex.EncodeToString(sum[:]) || g.Fingerprint == nil || *g.Fingerprint != d.ArchiveKeys["1"].Fingerprint ||
+		g.GrantedBy == nil || *g.GrantedBy != w.owner.String() {
+		t.Fatalf("the held grant: %+v of %v", g, d.Held)
+	}
+	if len(ws.ReadCheck.Orphan) != 0 {
+		t.Fatalf("a held number is an orphan: %v", ws.ReadCheck.Orphan)
+	}
+	if m.Excluded["contract_held_permissions"] == "" {
+		t.Fatal("the held flags are left out without a word")
+	}
+	// The other workspace's orphan is still one, and names no hold.
+	other := m.Workspaces[w.other.String()]
+	if !slices.Equal(other.ReadCheck.Orphan, []string{w.orphan.String()}) || other.Devices[w.orphan.String()].Held != nil {
+		t.Fatalf("the other workspace: %+v", other)
+	}
+	for _, s := range secrets {
+		if bytes.Contains(held, []byte(s)) {
+			t.Fatalf("the manifest shows %q", s)
+		}
+	}
+
+	path := "workspaces/" + w.tenant.String() + "/devices/" + w.device.String() + "/held/" + holds[w.person].String() + ":1/sealed_dsk_sha256"
+	w.exec(t, w.tenant, `UPDATE contract_held_grants SET sealed_dsk = 'other' WHERE hold_id = $1`, holds[w.person])
+	_, altered, _ := w.run(t, "", false)
+	if _, report := compare(t, held, altered, datacheck.Expectations{}); !strings.Contains(report, "unexpected "+path) {
+		t.Fatalf("an altered envelope went unseen:\n%s", report)
+	}
+	w.exec(t, w.tenant, `DELETE FROM contract_held_grants`)
+	m, lost, _ := w.run(t, "", false)
+	if _, report := compare(t, held, lost, datacheck.Expectations{}); !strings.Contains(report, "unexpected "+path) {
+		t.Fatalf("a lost envelope went unseen:\n%s", report)
+	}
+	if got := m.Workspaces[w.tenant.String()].ReadCheck.Orphan; !slices.Equal(got, []string{w.device.String()}) {
+		t.Fatalf("a number whose held keys are gone: orphan %v", got)
+	}
+}
+
 // TestASchemaWithoutANewColumn: a split column the schema lacks (a binary
 // newer than the schema) is listed as absent and covered by no digest,
 // and the manifest after the column appears compares as a migration; a
@@ -910,7 +985,8 @@ func TestMessagesByEpochAndKeyWraps(t *testing.T) {
 }
 
 // TestAnOlderSchema: a restored copy at schema 49, 50 or 51 (before the
-// devices fields of 0050 to 0052 and media.content_key of 0050) is read:
+// devices fields of 0050 to 0052 and media.content_key of 0050), or at 56
+// (before 0057's holds), is read:
 // the fields it lacks are listed in absent_fields and left out of every
 // number's fields, the columns in digests' absent; every other part is
 // there. The same database migrated to the newest schema then compares to
@@ -926,6 +1002,7 @@ func TestAnOlderSchema(t *testing.T) {
 		{49, slices.Concat(deletion, []string{"pause_cause"}, settings), []string{"content_key"}},
 		{50, slices.Concat([]string{"pause_cause"}, settings), nil},
 		{51, settings, nil},
+		{56, nil, nil},
 	} {
 		t.Run(fmt.Sprint(c.version), func(t *testing.T) {
 			w := seedAt(t, migrate.Through(c.version))
@@ -967,7 +1044,8 @@ func TestAnOlderSchema(t *testing.T) {
 			if err := datacheck.WriteSummary(&summary, m); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(summary.String(), fmt.Sprintf("schema: devices lacks %d fields", len(c.absent))) {
+			lacks := fmt.Sprintf("schema: devices lacks %d fields", len(c.absent))
+			if strings.Contains(summary.String(), lacks) != (len(c.absent) > 0) {
 				t.Fatalf("summary:\n%s", summary.String())
 			}
 			_, again, _ := w.run(t, "", true)
