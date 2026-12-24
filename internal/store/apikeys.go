@@ -171,6 +171,24 @@ func (a *APIKeys) IssueActingAs(ctx context.Context, tenantID, name string, scop
 // it had never been valid, by the same query that refuses a revoked one.
 func (a *APIKeys) IssueActingAsForDevices(ctx context.Context, tenantID, name string, scope KeyScope,
 	createdBy, actsAs *uuid.UUID, deviceIDs []uuid.UUID, expiresAt *time.Time) (string, error) {
+	return a.issue(ctx, tenantID, name, scope, createdBy, uuid.Nil, actsAs, deviceIDs, expiresAt)
+}
+
+// IssueInSession is IssueActingAsForDevices for a person's own request: the
+// key is issued only while session, the one that asked, is live
+// (ErrNoSession).
+func (a *APIKeys) IssueInSession(ctx context.Context, tenantID, name string, scope KeyScope,
+	createdBy, session uuid.UUID, actsAs *uuid.UUID, deviceIDs []uuid.UUID, expiresAt *time.Time) (string, error) {
+	if session == uuid.Nil {
+		return "", ErrNoSession
+	}
+	return a.issue(ctx, tenantID, name, scope, &createdBy, session, actsAs, deviceIDs, expiresAt)
+}
+
+// issue is IssueActingAsForDevices, and IssueInSession when session is set:
+// createdBy is then that session's person.
+func (a *APIKeys) issue(ctx context.Context, tenantID, name string, scope KeyScope,
+	createdBy *uuid.UUID, session uuid.UUID, actsAs *uuid.UUID, deviceIDs []uuid.UUID, expiresAt *time.Time) (string, error) {
 	if _, err := ParseKeyScope(string(scope)); err != nil {
 		return "", err
 	}
@@ -216,6 +234,15 @@ func (a *APIKeys) IssueActingAsForDevices(ctx context.Context, tenantID, name st
 		}
 		if status != "active" {
 			return ErrMembershipForbidden
+		}
+		if session != uuid.Nil {
+			tenant, err := uuid.Parse(tenantID)
+			if err != nil {
+				return err
+			}
+			if err := liveSessionTx(ctx, tx, tenant, *createdBy, session); err != nil {
+				return err
+			}
 		}
 		if createdBy != nil {
 			var role string

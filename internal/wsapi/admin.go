@@ -295,8 +295,13 @@ func (s *session) handleAPIKeyCreate(ctx context.Context, f Frame) {
 	if !s.widening(ctx, f.ReqID, TypeKeyCreate, person(who, membership.IfStale)) {
 		return
 	}
-	author := who.userID
-	key, err := s.srv.cfg.Keys.IssueActingAsForDevices(ctx, tenant, name, scope, &author, actsAs, deviceIDs, expiresAt)
+	key, err := s.srv.cfg.Keys.IssueInSession(ctx, tenant, name, scope, who.userID, who.sessionID, actsAs, deviceIDs, expiresAt)
+	if errors.Is(err, store.ErrNoSession) {
+		// Ended since the frame was let in, perhaps by the hook just above.
+		// The writer closes an ended session's socket instead of replying.
+		s.replyError(f.ReqID, ErrCodeUnauthorized, "that session has expired")
+		return
+	}
 	if errors.Is(err, store.ErrInvalidKeyDevices) {
 		s.replyError(f.ReqID, ErrCodeBadRequest, "device_ids must select distinct devices in this workspace")
 		return

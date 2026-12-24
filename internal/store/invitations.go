@@ -231,13 +231,20 @@ func (u *Users) RevokeInvitation(ctx context.Context, tenant, actor, id uuid.UUI
 // issues a fresh one of the same role and address. With refusePeople (a
 // platform account in the hosted build, DS53) a person's invitation is
 // refused with ErrManagedElsewhere before the old code is revoked, so it
-// stays as it was; a service's is regenerated.
-func (u *Users) RegenerateInvitation(ctx context.Context, tenant, actor, id uuid.UUID, refusePeople bool) (string, Invitation, error) {
+// stays as it was; a service's is regenerated. session is the actor's,
+// which must still be live (ErrNoSession).
+func (u *Users) RegenerateInvitation(ctx context.Context, tenant, actor, session, id uuid.UUID, refusePeople bool) (string, Invitation, error) {
+	if session == uuid.Nil {
+		return "", Invitation{}, ErrNoSession
+	}
 	var secret string
 	var out Invitation
 	err := pg.InTenantTx(ctx, u.pool, tenant.String(), func(tx pgx.Tx) error {
 		old, _, e := u.managerInvite(ctx, tx, tenant, actor, id)
 		if e != nil {
+			return e
+		}
+		if e = liveSessionTx(ctx, tx, tenant, actor, session); e != nil {
 			return e
 		}
 		if old.Status == "accepted" {
@@ -273,6 +280,20 @@ func canInviteHuman(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, role strin
 	return nil
 }
 func (u *Users) NewMemberInvitation(ctx context.Context, tenant, actor uuid.UUID, role, email string) (string, Invitation, error) {
+	return u.newMemberInvitation(ctx, tenant, actor, uuid.Nil, role, email)
+}
+
+// NewMemberInvitationInSession is NewMemberInvitation for the actor's own
+// request: the invitation is issued only while session, the one that asked,
+// is live (ErrNoSession).
+func (u *Users) NewMemberInvitationInSession(ctx context.Context, tenant, actor, session uuid.UUID, role, email string) (string, Invitation, error) {
+	if session == uuid.Nil {
+		return "", Invitation{}, ErrNoSession
+	}
+	return u.newMemberInvitation(ctx, tenant, actor, session, role, email)
+}
+
+func (u *Users) newMemberInvitation(ctx context.Context, tenant, actor, session uuid.UUID, role, email string) (string, Invitation, error) {
 	if role != "owner" && role != "admin" && role != "member" && role != RoleService {
 		return "", Invitation{}, ErrInvalidMembership
 	}
@@ -288,6 +309,9 @@ func (u *Users) NewMemberInvitation(ctx context.Context, tenant, actor uuid.UUID
 	err := pg.InTenantTx(ctx, u.pool, tenant.String(), func(tx pgx.Tx) error {
 		actorRole, e := lockWorkspaceManager(ctx, tx, tenant, actor)
 		if e != nil {
+			return e
+		}
+		if e = liveSessionTx(ctx, tx, tenant, actor, session); e != nil {
 			return e
 		}
 		if actorRole != "owner" && (role == "owner" || role == "admin") {
@@ -336,10 +360,27 @@ const ProvisionalServiceTTL = 30 * time.Minute
 // the account it registers gets a membership with the same deadline.
 // ExpireServiceAccounts removes it if no connection takes it in time.
 func (u *Users) NewProvisionalServiceInvitation(ctx context.Context, tenant, actor uuid.UUID) (string, Invitation, error) {
+	return u.newProvisionalServiceInvitation(ctx, tenant, actor, uuid.Nil)
+}
+
+// NewProvisionalServiceInvitationInSession is NewProvisionalServiceInvitation
+// for the actor's own request, as NewMemberInvitationInSession is
+// NewMemberInvitation's.
+func (u *Users) NewProvisionalServiceInvitationInSession(ctx context.Context, tenant, actor, session uuid.UUID) (string, Invitation, error) {
+	if session == uuid.Nil {
+		return "", Invitation{}, ErrNoSession
+	}
+	return u.newProvisionalServiceInvitation(ctx, tenant, actor, session)
+}
+
+func (u *Users) newProvisionalServiceInvitation(ctx context.Context, tenant, actor, session uuid.UUID) (string, Invitation, error) {
 	var secret string
 	var inv Invitation
 	err := pg.InTenantTx(ctx, u.pool, tenant.String(), func(tx pgx.Tx) error {
 		if _, e := lockWorkspaceManager(ctx, tx, tenant, actor); e != nil {
+			return e
+		}
+		if e := liveSessionTx(ctx, tx, tenant, actor, session); e != nil {
 			return e
 		}
 		var e error

@@ -16,18 +16,25 @@ import (
 // authenticate resolves a bearer token to a session's account. An expired,
 // revoked or unknown session is one answer: sign in again.
 func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (store.User, bool) {
+	_, user, ok := h.authenticateSession(w, r)
+	return user, ok
+}
+
+// authenticateSession is authenticate with the session, for an act that
+// makes a credential.
+func (h *Handler) authenticateSession(w http.ResponseWriter, r *http.Request) (store.Session, store.User, bool) {
 	token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	token = strings.TrimSpace(token)
 	if !found || token == "" {
 		fail(w, http.StatusUnauthorized, "unauthorized", "sign in first")
-		return store.User{}, false
+		return store.Session{}, store.User{}, false
 	}
-	_, user, err := h.Users.ActiveSession(r.Context(), token)
+	session, user, err := h.Users.ActiveSession(r.Context(), token)
 	if err != nil {
 		fail(w, http.StatusUnauthorized, "unauthorized", "that session has expired")
-		return store.User{}, false
+		return store.Session{}, store.User{}, false
 	}
-	return user, true
+	return session, user, true
 }
 
 // allow applies a rate limit, answering 429 with a Retry-After when it

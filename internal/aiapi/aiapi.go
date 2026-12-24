@@ -157,7 +157,7 @@ type addKeychainRequest struct {
 
 // addKeychain stores one of the person's items, sealed in their browser.
 func (h *Handler) addKeychain(w http.ResponseWriter, r *http.Request) {
-	user, ok := h.authenticate(w, r)
+	session, user, ok := h.authenticateSession(w, r)
 	if !ok {
 		return
 	}
@@ -184,7 +184,7 @@ func (h *Handler) addKeychain(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "bad_request", "envelope must be a sealed keychain item, at most 4096 bytes, in unpadded base64url")
 		return
 	}
-	item, err := h.AI.AddKeychainItem(r.Context(), user.TenantID, user.ID,
+	item, err := h.AI.AddKeychainItemInSession(r.Context(), user.TenantID, user.ID, session.ID,
 		store.AIKeychainItem{ID: id, Provider: req.Provider, Label: req.Label, Suffix: req.Suffix, Envelope: envelope})
 	switch {
 	case errors.Is(err, store.ErrAIKeychainFull):
@@ -192,6 +192,10 @@ func (h *Handler) addKeychain(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, store.ErrAIKeychainExists):
 		fail(w, http.StatusConflict, "keychain_exists", "an item with that id exists")
+		return
+	case errors.Is(err, store.ErrNoSession):
+		// Ended between authenticate and the write.
+		fail(w, http.StatusUnauthorized, "unauthorized", "that session has expired")
 		return
 	case errors.Is(err, store.ErrMembershipForbidden):
 		fail(w, http.StatusForbidden, "not_authorized", "you are not an active member of this workspace")

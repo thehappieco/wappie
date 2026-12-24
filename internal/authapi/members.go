@@ -21,6 +21,9 @@ func (h *Handler) memberError(w http.ResponseWriter, err error) {
 			Numbers []store.DeletedNumberRef `json:"numbers,omitempty"`
 		}{wireError{Code: "last_reader_of_deleted", Message: "this person holds the last key of a deleted number that is not purged yet; " +
 			"wait for its purge, or recover it and share its key with someone else first"}, deleted.Numbers})
+	case errors.Is(err, store.ErrNoSession):
+		// Ended between authenticate and the write.
+		fail(w, http.StatusUnauthorized, "unauthorized", "that session has expired")
 	case errors.Is(err, store.ErrPersonalWorkspace):
 		fail(w, http.StatusConflict, "personal_workspace", "create a team workspace to invite people")
 	case errors.Is(err, store.ErrInvitationsPaused):
@@ -208,7 +211,7 @@ func (h *Handler) inviteMember(w http.ResponseWriter, r *http.Request) {
 		if !h.stepUpFresh(w, r, session) {
 			return
 		}
-		invite, invitation, err := h.Users.NewProvisionalServiceInvitation(r.Context(), user.TenantID, user.ID)
+		invite, invitation, err := h.Users.NewProvisionalServiceInvitationInSession(r.Context(), user.TenantID, user.ID, session.ID)
 		if err != nil {
 			h.memberError(w, err)
 			return
@@ -229,7 +232,7 @@ func (h *Handler) inviteMember(w http.ResponseWriter, r *http.Request) {
 		membership.Party{User: user.ID, How: membership.IfStale}) {
 		return
 	}
-	invite, invitation, err := h.Users.NewMemberInvitation(r.Context(), user.TenantID, user.ID, req.Role, req.Email)
+	invite, invitation, err := h.Users.NewMemberInvitationInSession(r.Context(), user.TenantID, user.ID, session.ID, req.Role, req.Email)
 	if err != nil {
 		h.memberError(w, err)
 		return

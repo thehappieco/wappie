@@ -226,11 +226,28 @@ func (u *Users) SignupService(ctx context.Context, secret, name string, pub []by
 				return e
 			}
 		}
-		_, e = tx.Exec(ctx, `UPDATE invites SET completed_at=now(),claimed_by=$2 WHERE invite_id=$1`, digest, out.ID)
-		return e
+		var inviter *uuid.UUID
+		var invitedAt time.Time
+		if e = tx.QueryRow(ctx, `UPDATE invites SET completed_at=now(),claimed_by=$2 WHERE invite_id=$1 RETURNING created_by,created_at`,
+			digest, out.ID).Scan(&inviter, &invitedAt); e != nil || inv.Provisional {
+			return e
+		}
+		return recordServiceInviterTx(ctx, tx, inv.TenantID, out.ID, inviter, invitedAt)
 	})
 	return out, err
 }
+
+// recordServiceInviterTx keeps who invited a standing service account, for
+// good: invites says so for 30 days only (Housekeeping). inviter is nil for
+// the operator's own invitation, and at is when the invitation was made, not
+// when it was redeemed. A content consent's provisional account ends with
+// its connection and has no record.
+func recordServiceInviterTx(ctx context.Context, tx pgx.Tx, tenant, service uuid.UUID, inviter *uuid.UUID, at time.Time) error {
+	_, err := tx.Exec(ctx, `INSERT INTO contract_service_inviters (tenant_id, user_id, invited_by, invited_at, known_by)
+		VALUES ($1, $2, $3, $4, 'signup')`, tenant, service, inviter, at)
+	return err
+}
+
 func (u *Users) CreateSignupVerification(ctx context.Context, email string) (string, error) {
 	email, err := signupEmail(email)
 	if err != nil {
