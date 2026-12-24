@@ -19,7 +19,8 @@ type PersonalTransferPreview struct {
 	Eligible            bool   `json:"eligible"`
 	Reason              string `json:"reason"`
 	// ReasonCode is others_have_access when someone else still has access
-	// to the number (decision 0040), with Others saying who and why.
+	// to the number (decision 0040), with Others saying who and why, and
+	// number_held_removal while a held removal keeps keys or flags of it.
 	ReasonCode   string           `json:"reason_code,omitempty"`
 	Others       []TransferAccess `json:"others,omitempty"`
 	ArchiveBytes int64            `json:"archive_bytes"`
@@ -44,6 +45,14 @@ type TransferDenied struct {
 }
 
 func (e *TransferDenied) Error() string { return e.Reason }
+
+// ReasonNumberHeld is a transfer refused while a removal from the Team that
+// waits for the operator keeps keys or flags of the number (contract_holds):
+// a move would leave them behind. It names nobody.
+const ReasonNumberHeld = "number_held_removal"
+
+// numberHeld is the refusal's reason, for consoles that show only it.
+const numberHeld = "Uma remoção deste Team espera confirmação."
 
 const movingInventory = `tenant_id=$1 AND (
  (source IN ('chats','receipts','contacts','group_participants') AND identity::jsonb->>0=($2::uuid)::text)
@@ -78,6 +87,16 @@ func transferPreviewTx(ctx context.Context, tx pgx.Tx, source, actor, device uui
 	}
 	if !exists {
 		return out, ErrNotFound
+	}
+	// Under the workspace's row, which every hold's opening and end takes. A
+	// deleted number is not found, though a hold may name it until its purge.
+	held, err := heldNumberTx(ctx, tx, source, device)
+	if err != nil {
+		return out, err
+	}
+	if held {
+		out.Reason, out.ReasonCode = numberHeld, ReasonNumberHeld
+		return out, nil
 	}
 	if missingKeys {
 		out.Reason = "Você precisa ter acesso às chaves de todo o histórico deste número."

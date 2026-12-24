@@ -76,7 +76,10 @@ func (s *session) handleDeviceStart(ctx context.Context, f Frame) {
 	// lands meanwhile stays, and the check after the start below stops the
 	// connection it paused.
 	if dev.Paused {
-		if err = s.srv.cfg.Devices.SetPaused(ctx, tenant, ref.DeviceID, false); err != nil {
+		if err = s.srv.cfg.Devices.SetPaused(ctx, tenant, ref.DeviceID, false); errors.Is(err, store.ErrNoReader) {
+			s.replyError(f.ReqID, ErrCodeConflict, "nobody holds this number's key, so it cannot be resumed; give a person access first")
+			return
+		} else if err != nil {
 			s.replyError(f.ReqID, ErrCodeInternal, "could not resume the device")
 			return
 		}

@@ -264,6 +264,11 @@ type AttachFunc func(ctx context.Context, linked wa.Identity) (store.Attached, e
 // link with attach (nil: Devices.AttachRelink). Its error is a *Refusal;
 // the end comes through Session.Result.
 func (s *Service) Start(ctx context.Context, t Target, who Actor, attach AttachFunc) (*Session, error) {
+	// Before the closures below, which read t: a person removed or demoted
+	// while it pairs never attaches the link.
+	if who.Kind == "person" {
+		t.Seen.Actor = who.ID
+	}
 	if attach == nil {
 		attach = func(ctx context.Context, linked wa.Identity) (store.Attached, error) {
 			return s.Devices.AttachRelink(ctx, t.Tenant, t.Device, t.Seen, linked)

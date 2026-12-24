@@ -201,9 +201,10 @@ export interface DeviceNotice {
   last_raised_at?: string
   pauses: number
   several_actors: boolean
-  /** The person who acted, or a key's creator. */
+  /** The person who acted, or a key's creator; absent when the app acted. */
   raised_by_name?: string
-  raised_by_kind: 'person' | 'key'
+  /** app: Wappie itself, with nobody to name. */
+  raised_by_kind: 'person' | 'key' | 'app'
   /**
    * For number_deleted: until when an owner can recover it; for
    * number_stranded: its purge, absent once the number is recovered.
@@ -487,7 +488,11 @@ export interface TransferAccess {
   created_by_name?: string
 }
 
-export type TransferReasonCode = 'others_have_access'
+/**
+ * number_held_removal: a removal from the team that waits for the operator
+ * keeps keys of the number; reason says so, and there are no others.
+ */
+export type TransferReasonCode = 'others_have_access' | 'number_held_removal'
 
 /** device.transfer.preview's reply, and device.transferred's. */
 export interface DeviceTransferPreview {

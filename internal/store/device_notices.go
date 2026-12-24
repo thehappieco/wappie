@@ -195,8 +195,9 @@ func (d *Devices) Pause(ctx context.Context, tenant, device uuid.UUID, by PauseA
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Already paused: nobody is told, but the stop still counts, so
 			// a failed transfer's undo leaves the number paused, and it is
-			// now a person's pause, which a snapshot reports as theirs.
-			tag, err := tx.Exec(ctx, `UPDATE devices SET pause_cause = 'person', pause_seq = pause_seq + 1 WHERE id = $1`, device)
+			// now a person's pause, which a snapshot reports as theirs. A
+			// pause for no reader stays Wappie's (PauseForNoReader).
+			tag, err := tx.Exec(ctx, `UPDATE devices SET pause_cause = `+stoppedCauseSQL("'person'")+`, pause_seq = pause_seq + 1 WHERE id = $1`, device)
 			if err != nil {
 				return err
 			}

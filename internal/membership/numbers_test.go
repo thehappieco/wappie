@@ -71,6 +71,9 @@ func numbersRead(t *testing.T) (store.ContractNumbers, map[string]uuid.UUID) {
 		{ID: id("by a key with no sub"), Status: "offline", Known: true, Paused: true, PauseCause: "person", PausedAt: &at,
 			PausedByKind: kc.ActorKey, Epoch: 1},
 		{ID: id("moved"), Status: "offline", Known: true, Paused: true, PauseCause: "move", PausedAt: &at, PausedByKind: kc.ActorApp, Epoch: 1},
+		{ID: id("no reader"), Status: "offline", Known: true, Paused: true, PauseCause: "no_reader", PausedAt: &at, PausedByKind: kc.ActorApp, Epoch: 1},
+		{ID: id("no reader, a key held"), Status: "offline", Known: true, Paused: true, PauseCause: "no_reader", PausedAt: &at,
+			PausedByKind: kc.ActorApp, Epoch: 1, KeyHeld: true},
 		{ID: id("told nobody"), Status: "online", Known: true, Paused: true, PauseCause: "person", Epoch: 1},
 		{ID: id("a time, no actor"), Status: "online", Known: true, Paused: true, PauseCause: "person", PausedAt: &at, Epoch: 1},
 		{ID: id("no time"), Status: "online", Known: true, Paused: true, PauseCause: "person", PausedByKind: kc.ActorPerson, PausedBySub: &sub},
@@ -156,7 +159,7 @@ func TestNumbersDocMatchesTheKit(t *testing.T) {
 			t.Errorf("%s: connection %s, want %s", name, got, want)
 		}
 	}
-	for name, want := range map[string]string{"by a person": kc.ActorPerson, "by a key": kc.ActorKey, "moved": kc.ActorApp,
+	for name, want := range map[string]string{"by a person": kc.ActorPerson, "by a key": kc.ActorKey, "moved": kc.ActorApp, "no reader": kc.ActorApp,
 		"by a key with no sub": kc.ActorKey, "deleted": kc.ActorApp} {
 		p := row(name).PausedBy
 		if p == nil || p.Kind != want || p.At.IsZero() || (p.Sub != nil) != (name == "by a person" || name == "by a key") {
@@ -168,9 +171,15 @@ func TestNumbersDocMatchesTheKit(t *testing.T) {
 			t.Errorf("%s: paused_by %+v, want null", name, row(name).PausedBy)
 		}
 	}
-	for name, want := range map[string]bool{"by a person": true, "moved": true, "told nobody": true, "deleted": false, "online": false} {
+	for name, want := range map[string]bool{"by a person": true, "moved": true, "told nobody": true, "no reader": false,
+		"no reader, a key held": true, "deleted": false, "online": false} {
 		if got := row(name).CanResume; got != want {
 			t.Errorf("%s: can_resume %v, want %v", name, got, want)
+		}
+	}
+	for _, name := range []string{"no reader", "no reader, a key held"} {
+		if can := row(name).CanRelink; can == nil || *can {
+			t.Errorf("%s: can_relink %v, want false", name, can)
 		}
 	}
 	for name, want := range map[string]bool{"phone": true, "banned": true, "deleted": true, "pairing row": true, "online": false,

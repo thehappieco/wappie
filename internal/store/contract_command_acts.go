@@ -428,7 +428,8 @@ func (c *Contract) RunSyncStop(ctx context.Context, run ContractRun, item uuid.U
 // it. A paused one counts the stop and becomes the person's pause, telling
 // nobody. When the stop paused it or changed its cause, a statement of its
 // own names the actor (DS7: the trigger cleared it for a new pause); a
-// second stop with the same cause keeps the first pause's actor.
+// second stop with the same cause keeps the first pause's actor. A pause
+// for no reader keeps its cause, and stays Wappie's.
 func consolePauseTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid.UUID, was bool, cause string) (Paused, error) {
 	var out Paused
 	name := func() error {
@@ -436,10 +437,10 @@ func consolePauseTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid.U
 		return err
 	}
 	if was {
-		if _, err := tx.Exec(ctx, `UPDATE devices SET pause_cause = 'person', pause_seq = pause_seq + 1 WHERE id = $1`, device); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE devices SET pause_cause = `+stoppedCauseSQL("'person'")+`, pause_seq = pause_seq + 1 WHERE id = $1`, device); err != nil {
 			return out, err
 		}
-		if cause != PauseByPerson {
+		if cause != PauseByPerson && cause != PauseForNoReader {
 			return out, name()
 		}
 		return out, nil
@@ -517,7 +518,8 @@ func consolePauseTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid.U
 // RunSyncResume is item.sync_resume (the frame is device.start on a paused
 // number): the number live and the actor's RulePause; not paused, or one
 // that cannot run (its identity not known, logged out or banned:
-// can_resume was false, the relink is its way) is state_changed. A move's
+// can_resume was false, the relink is its way) is state_changed, and so is
+// one paused for no reader while no person holds its key. A move's
 // pause is lifted as any other, as the frame lifts it. The pause is lifted
 // and its open notices marked resumed in the same transaction, as the
 // relink's attach marks them (DS17), and the number is returned for the
@@ -541,6 +543,11 @@ func (c *Contract) RunSyncResume(ctx context.Context, run ContractRun, item uuid
 		case !roles.Allows(RulePause):
 			return refusedWith(kc.CodeNotAuthorized), nil
 		case !dev.Paused, !dev.Identity.Known(), dev.Status == wa.StatusLoggedOut, dev.Status == wa.StatusBanned:
+			return refusedWith(kc.CodeStateChanged), nil
+		}
+		if none, err := noReaderTx(ctx, tx, dev.ID, dev.PauseCause); err != nil {
+			return actWrite{}, err
+		} else if none {
 			return refusedWith(kc.CodeStateChanged), nil
 		}
 		if _, err := tx.Exec(ctx, `UPDATE devices SET paused = false WHERE id = $1 AND paused`, item); err != nil {

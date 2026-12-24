@@ -145,7 +145,10 @@ func numberRow(n store.ContractNumber, items []store.ContractNumber, looks Numbe
 		row.Capture = "paused"
 		row.PausedBy = pausedBy(n)
 	}
-	row.CanResume = n.Paused && !n.Deleted && n.Known && !loggedOut && !banned
+	// One paused for no reader is resumed once a person holds its key, by
+	// the resume's own rule (store.ErrNoReader).
+	row.CanResume = n.Paused && !n.Deleted && n.Known && !loggedOut && !banned &&
+		(n.PauseCause != store.PauseForNoReader || n.KeyHeld)
 	if n.Epoch > 0 {
 		epoch := int64(n.Epoch)
 		row.KeyEpoch = &epoch
