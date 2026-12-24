@@ -74,9 +74,6 @@ type Members struct {
 	// ModeCache is how long the contract's state read is trusted (5 s
 	// when zero; a negative one reads it every time).
 	ModeCache time.Duration
-	// Enforce makes RequireFresh's verdicts refusals. Release B never sets
-	// it (the plan's DB4): observe only logs them.
-	Enforce bool
 	// Trial is how K_app is opened (trialkey.go); its zero opens none.
 	Trial TrialKeyConfig
 	// LinkTimings are the link check's (linkcheck.go); tests shorten them.
@@ -85,8 +82,10 @@ type Members struct {
 	mu    sync.Mutex
 	state store.ContractState
 	read  time.Time
-	// calls is the freshness hook's budget of GETs (budget.go).
-	calls *callBudget
+	// calls is the freshness hook's budget of GETs (budget.go), and flights
+	// are the GETs its acts share, by sub (fresh.go).
+	calls   *callBudget
+	flights map[uuid.UUID]*flight
 	// pacing gives the leader's calls their turns (Pace).
 	pacing pacer
 	// trial is K_app as this process last opened it.

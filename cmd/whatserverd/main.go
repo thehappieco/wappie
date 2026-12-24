@@ -630,7 +630,7 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 		// their reply goes.
 		ExportLedger: a.exportLedger,
 		// Every act README 7.1 gates asks the contract's freshness first;
-		// release B only logs the verdicts.
+		// below enforce the verdicts are only logged.
 		Membership: a.members,
 		// A pairing's item.linked, placed_at and link check, and a move's
 		// check (E0 slice 19).

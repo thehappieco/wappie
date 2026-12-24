@@ -660,6 +660,34 @@ func TestSendReferenceAnswersTheRecord(t *testing.T) {
 	}
 }
 
+// RecordedSend is what StartSend would answer for a reference already
+// recorded, and nil for any other, another connection's included.
+func TestRecordedSend(t *testing.T) {
+	f := newSendFixture(t)
+	ctx := context.Background()
+	conn, key, _ := f.sendingConsent(ctx, t, f.owner, withSelf)
+	other, _, _ := f.sendingConsent(ctx, t, f.owner, withSelf)
+	ref := newRef()
+	if prior, err := f.conns.RecordedSend(ctx, conn, ref); err != nil || prior != nil {
+		t.Fatalf("before = %+v %v", prior, err)
+	}
+	started, _, err := f.selfSend(ctx, conn, key, ref, roomy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prior, err := f.conns.RecordedSend(ctx, conn, ref); err != nil || prior == nil || prior.ID != started.ID || prior.Status != store.OutboundSending {
+		t.Fatalf("recorded = %+v %v", prior, err)
+	}
+	if prior, err := f.conns.RecordedSend(ctx, other, ref); err != nil || prior != nil {
+		t.Fatalf("another connection's = %+v %v", prior, err)
+	}
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	if prior, err := f.conns.RecordedSend(gone, conn, ref); err == nil {
+		t.Fatalf("unread = %+v", prior)
+	}
+}
+
 // A person confirms a draft once. Who may, and when.
 func TestClaimDraft(t *testing.T) {
 	f := newSendFixture(t)

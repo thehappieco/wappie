@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 )
 
@@ -334,6 +335,13 @@ func (h *Handler) enclaveSend(w http.ResponseWriter, r *http.Request, caller *At
 		h.refuseSend(w, r.Context(), conn, refusal, store.ErrSendNotAllowed)
 		return
 	}
+	// A connection's send is the consenting person's, by their freshness
+	// (freshness.go). At enforce it waits for the verdict here, before the
+	// ledger.
+	binding := h.Membership != nil && h.Membership.Binding(r.Context())
+	if binding && !h.freshToSend(r.Context(), w, conn, refusal, req.ClientRef) {
+		return
+	}
 	started, prior, err := h.Connections.StartSend(r.Context(), conn, key,
 		store.NewSend{Kind: req.Kind, Device: device, ClientRef: req.ClientRef, TextOK: textOK}, h.sendLimits())
 	if err != nil {
@@ -344,11 +352,12 @@ func (h *Handler) enclaveSend(w http.ResponseWriter, r *http.Request, caller *At
 		h.recordedSend(w, *prior)
 		return
 	}
-	// A connection's send is the consenting person's, by their freshness:
-	// checked in the background on the stored freshness only, so the send
-	// never waits on it, once a minute per connection and number
-	// (freshness.go).
-	h.freshAtSend(r.Context(), conn.ID, conn.TenantID, device, conn.CreatedBy)
+	// Below enforce it is checked in the background on the stored freshness
+	// only, so the send never waits on it, once a minute per connection and
+	// number.
+	if !binding {
+		h.freshAtSend(r.Context(), conn.ID, conn.TenantID, device, conn.CreatedBy)
+	}
 
 	// The send and its record run to their end whoever hangs up: a reader
 	// that loses the answer calls it uncertain and never repeats it.
@@ -962,6 +971,10 @@ func (h *Handler) consolePause(w http.ResponseWriter, r *http.Request) {
 		return
 	case req.Paused == nil:
 		fail(w, http.StatusBadRequest, "bad_request", "paused must be true or false")
+		return
+	}
+	// Sending on again is asked of the freshness hook; a pause never.
+	if !*req.Paused && !h.freshTeam(r.Context(), w, actSendResume, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale}) {
 		return
 	}
 	if err := h.Connections.SetSendPaused(r.Context(), user.TenantID, user.ID, id, *req.Paused); err != nil {

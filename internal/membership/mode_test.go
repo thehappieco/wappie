@@ -20,6 +20,25 @@ func (w *world) enforce(t *testing.T) {
 	w.members.ModeCache = -1
 }
 
+// observe puts the contract back at observe, by SQL.
+func (w *world) observe(t *testing.T) {
+	t.Helper()
+	w.exec(context.Background(), t, `UPDATE contract_state SET mode = 'observe', mode_changed_at = clock_timestamp(),
+		events_from = coalesce(events_from, clock_timestamp()), events_paused_at = NULL`)
+}
+
+// later moves the GETs that acts shared back by d, as if they had ended
+// that long ago (staleRetry).
+func (w *world) later(d time.Duration) {
+	w.members.mu.Lock()
+	defer w.members.mu.Unlock()
+	for _, f := range w.members.flights {
+		if !f.at.IsZero() {
+			f.at = f.at.Add(-d)
+		}
+	}
+}
+
 // The mode as a process knows it: the database's while it can be read, the
 // last one read when it cannot, however old, and with none ever read the
 // contract counts as on and enforcing, so no gate opens.

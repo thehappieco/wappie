@@ -353,7 +353,7 @@ func flagsParams(raw json.RawMessage) (before, after []string, err error) {
 
 // fresh is R4 for cmd, by actor on target (uuid.Nil for none), outside
 // any write transaction (the plan's 3.1): whether the hook refused it
-// (only with Enforce), or a read it needs that failed. A drop that keeps
+// (only at enforce), or a read it needs that failed. A drop that keeps
 // read, or a target who neither reads nor holds the key, asks nothing; a
 // number that is none of Wappie's is left to the act (not_found).
 func (sw *settingsWork) fresh(ctx context.Context, cmd store.ContractCommand, actor, target uuid.UUID) (bool, error) {

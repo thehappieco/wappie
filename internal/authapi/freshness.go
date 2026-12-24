@@ -16,8 +16,8 @@ import (
 // Read (the minute rule for the number's remaining key holders), and a
 // standing service account, at its invitation and at its registration (the
 // issuer IfStale). Each widens access, so it is gated in a personal
-// workspace too (RequireWidening). Release B only logs the verdicts (DB4);
-// with the enforce flag a refusal is 503 memberships_unconfirmed and nothing
+// workspace too (RequireWidening). Below enforce the verdicts are only
+// logged; at enforce a refusal is 503 memberships_unconfirmed and nothing
 // changes. A read the hook needs that fails answers 500 and changes
 // nothing: the act is never let through unchecked.
 
@@ -31,15 +31,21 @@ func (h *Handler) fresh(ctx context.Context, w http.ResponseWriter, act string, 
 	return freshAnswer(w, err)
 }
 
-// freshAnswer answers a hook's refusal, which only the enforce flag makes.
+// freshAnswer answers a hook's refusal, which only enforce makes.
 func freshAnswer(w http.ResponseWriter, err error) bool {
 	if err == nil {
 		return true
 	}
+	membershipsUnconfirmed(w)
+	return false
+}
+
+// membershipsUnconfirmed answers what the platform must confirm first and
+// has not.
+func membershipsUnconfirmed(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "60")
 	fail(w, http.StatusServiceUnavailable, "memberships_unconfirmed",
-		"could not confirm the memberships with The Happie Co; nothing changed, try again in a minute")
-	return false
+		"could not confirm your memberships with The Happie Co; try again in a minute")
 }
 
 // The acts' names in the hook's logs.

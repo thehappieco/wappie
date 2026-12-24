@@ -70,6 +70,8 @@ func (r *routeRecorder) RequireMover(context.Context, uuid.UUID, uuid.UUID) (mem
 	panic("no route moves a number")
 }
 
+func (r *routeRecorder) Binding(context.Context) bool { panic("no route has a hot path") }
+
 // since are the calls after the first n.
 func (r *routeRecorder) since(n int) []routeCall {
 	r.mu.Lock()
@@ -239,14 +241,14 @@ func TestFreshnessHook(t *testing.T) {
 	}
 	rec.none(t, n, "a person's or a provisional invitation")
 
-	// The enforce flag: each refused, 503, and nothing changes.
+	// Refused, as at enforce: each, 503, and nothing changes.
 	rec.mu.Lock()
 	rec.refuse = membership.ErrMembershipsUnconfirmed
 	rec.mu.Unlock()
 	refused := func(what string, code int, body map[string]string) {
 		t.Helper()
 		if code != http.StatusServiceUnavailable || body["code"] != "memberships_unconfirmed" {
-			t.Fatalf("%s under the enforce flag: %d %v", what, code, body)
+			t.Fatalf("%s refused: %d %v", what, code, body)
 		}
 	}
 	var body map[string]string

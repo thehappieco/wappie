@@ -725,6 +725,23 @@ func outboundByRefTx(ctx context.Context, tx pgx.Tx, connection, ref string) (*O
 	return &o, nil
 }
 
+// RecordedSend is what a connection recorded under a send's reference, or
+// nil: what StartSend would answer as prior, read before it for a send that
+// must first wait (the freshness hook at enforce). It locks nothing, so
+// StartSend decides again.
+func (m *MCPConnections) RecordedSend(ctx context.Context, conn SendConnection, ref string) (*Outbound, error) {
+	var prior *Outbound
+	err := pg.InTenantTx(ctx, m.pool, conn.TenantID.String(), func(tx pgx.Tx) error {
+		var err error
+		prior, err = outboundByRefTx(ctx, tx, conn.ID, ref)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("store: read a recorded send: %w", err)
+	}
+	return prior, nil
+}
+
 // OutboundCursor is where a page of the ledger ends: the last row's time
 // and id, newest first.
 type OutboundCursor struct {

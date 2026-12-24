@@ -535,15 +535,19 @@ transaction):
 | `RequireBackups` | an act that narrows who holds a number's key, in a recorded team | the minute rule: a remaining key holder counts as a backup only on a document that is active, lists the team, and is fresh within a minute as stored or comes from a GET; holders left and none confirmed is a would-refuse (`no_confirmed_backup`) |
 | `RequireMover` | a move out of a team | the mover's document from a fresh GET, listing them as the team's owner with an owner count of 1 (decision 0043) |
 
+Each reads the mode once, first, so a switch never splits an act: at `off` it
+checks nothing, and a mode this process never read counts as `enforce`.
+
 | Act (its name in the logs) | Hook | Parties |
 |---|---|---|
 | `device.delete`, `device.recover`, `device.purge` | `RequireFresh` | the owner, `IfStale` (`device.purge` is an owner's purge at once, [devices](devices.md#purging-at-once)) |
 | `device.stop` by a person | `RequireFresh` | the person, `IfStale` (an API key's stop is never gated) |
+| `device.start` of a paused number by a person | `RequireFresh` | the person, `IfStale` (a sync now and an API key's resume are never gated); the number is read again after it |
 | `pair` | `RequireFresh` | the person `IfStale`, each other account the pairing's grants give the key to `Always` (a key's pairing is never gated) |
-| `device.transfer.preview` | `RequireFresh` | the mover, `Stored` |
+| `device.transfer.preview` | `RequireFresh` | the mover, `Stored`; at `enforce`, `IfStale` |
 | `device.transfer` | `RequireMover` | the mover, once the preview finds the move possible |
-| a person's sends and group administration (every frame that needs Send but `calls.list`, and `group.create`, `group.participants.update`, `group.leave`, `group.join`) | `RequireFresh` | the person, `Stored`, in the background |
-| `mcp.send` | `RequireFresh` | the consenting person, `Stored`, in the background |
+| a person's sends and group administration (every frame that needs Send but `calls.list`, and `group.create`, `group.participants.update`, `group.leave`, `group.join`) | `RequireFresh` | the person, `Stored`, in the background; at `enforce`, `IfStale` before the act, but `call.reject`, `call.hangup` and `call.media` are not gated and `chat.presence` stays `Stored` |
+| `mcp.send` | `RequireFresh` | the consenting person, `Stored`, in the background; at `enforce`, `IfStale` before the ledger, a reference already recorded answering its record first |
 | `grant.add` | `RequireWidening` | the actor `IfStale`, a person recipient `Always` |
 | `apikeys.create` | `RequireWidening` | the actor, `IfStale` |
 | `permission.raise` | `RequireWidening` | the actor and the recipient, `IfStale`, when a flag goes from false to true |
@@ -553,15 +557,16 @@ transaction):
 | `grant.revoke`, `permission.withhold_read` | `RequireBackups` | the number's other key holders |
 | the console's `item.sync_stop`, `item.sync_resume`, `item.relink` | `RequireFresh` | the actor, `IfStale` (the relink as the socket's relink asks `freshPairing`) |
 | the console's `item.flags_raise` | `RequireWidening` | the actor and the target, `IfStale` (a target not active locally is `not_found` before it) |
-| the console's `mcp.send_resume` | `RequireFresh` | the actor, `IfStale` |
-| the console's `mcp.switch_on` | `RequireWidening` | the actor, `IfStale` (it widens what assistants read) |
+| `mcp.send_resume`, the platform console's and Wappie's own | `RequireFresh` | the actor, `IfStale` (a pause is never gated) |
+| `mcp.switch_on`, the platform console's, and Wappie's own change that turns a switch on | `RequireWidening` | the actor, `IfStale` (it widens what assistants read) |
 | the console's `item.flags_drop` of read, `item.access_remove` | `RequireBackups` | the number's other key holders, when the target reads the number or holds its key |
 
 - **Parties.** Only a member of the workspace who is a person counts: a
   service identity, a membership with a deadline or a connection's account
   is left out before any read or call. A party with no sub, a stale
-  `Stored` party, a party whose GET got no document, and a document that is
-  not active make the verdict a refusal.
+  `Stored` party, a party whose GET got no document, and a document, stored
+  or a GET's, that is not active or does not list the team make the verdict
+  a refusal.
 - **Calls.** An act's GETs run at once, at most 4 in flight, within one
   5-second bound, and each first takes a token from the process's budget
   (10 a second, bursts of 20) and its workspace's (5 a second, bursts of
@@ -570,25 +575,38 @@ transaction):
   calls a second, 40 in a second that starts with the budget full, under
   the platform's 50 for all of an app's calls, sign-ins and the feed
   included.
-- **The hot paths** never wait: a send's or a group act's check runs in
-  the background on the stored freshness, at most once a minute per
-  session, act and number (per connection and number for `mcp.send`). Two
-  bounds, each per process, keep them few: at most 16 at once for the
-  socket's sends and group acts, and 16 at once for `mcp.send`; the rest
-  are skipped. They make no contract call.
+- **At enforce the acts of one stale person share their GET** (`IfStale`):
+  those at once wait for the one in flight, so twenty sends cost one call;
+  and after a GET that got no document they are refused for the same reason
+  for 10 seconds, with no call. An `Always` party neither shares a GET nor
+  skips one. A `throttled` GET is not remembered, nor one that ran out of
+  time after it waited for its token.
+- **The hot paths**, below enforce, never wait: a send's or a group act's
+  check runs in the background on the stored freshness, at most once a
+  minute per session, act and number (per connection and number for
+  `mcp.send`). Two bounds, each per process, keep them few: at most 16 at
+  once for the socket's sends and group acts, and 16 at once for `mcp.send`;
+  the rest are skipped. They make no contract call. At enforce each waits
+  for its verdict instead: a fresh person's costs no call.
 - **The step-up's GET.** After a step-up at id., a stale person's document
   is asked for, so an act right after it finds them fresh; its failure
   changes nothing.
 - **At observe nothing is refused** (the owner's decision, 2026-10-14): a
   verdict is logged WARN "freshness: would refuse" (act, workspace, user,
   sub, reason: `no_sub`, `account_disabled`, `account_closed`,
-  `refused:<code>`, `unverified`, `unavailable`, `throttled`, `not_stored`,
-  or `no_confirmed_backup` with each holder's), a `Stored` party's
-  staleness INFO "freshness: stale at act", a mover's verdict WARN
-  "transfer: would refuse" (`no_document`, `not_a_member`, `role_<role>`,
-  `owners_<n>`), and the act goes on, a failure to read included. Enforce
-  answers a refusal with `memberships_unconfirmed` (503 over HTTP, with
-  `Retry-After: 60`; the socket's error code) and changes nothing.
+  `not_a_member`, `refused:<code>`, `unverified`, `unavailable`,
+  `throttled`, `not_stored`, or `no_confirmed_backup` with each holder's), a
+  `Stored` party's staleness INFO "freshness: stale at act", a mover's
+  verdict WARN "transfer: would refuse" (`no_document`, `not_a_member`,
+  `role_<role>`, `owners_<n>`), and the act goes on, a failure to read
+  included.
+- **At enforce a refusal** changes nothing and is answered
+  `memberships_unconfirmed` (503 over HTTP, with `Retry-After: 60`; the
+  socket's error code). A connection's signed send answers 409
+  `memberships_unconfirmed`, which the reader reads as not sent: it has no
+  ledger row and spends no limit. A mover the document lists as an admin or
+  a member is answered `owner_only`, and one who is not the only owner
+  `conflict`.
 - The local sole-owner check of a move, and every other refusal of
   Wappie's own, decide as before ([moving a number](device-personal-transfer.md)).
 
@@ -2058,9 +2076,11 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | call timeout | 15 seconds | the kit's bound on every other call |
 | feed grace | 15 seconds | the kit's bound on a long-poll, past its wait |
 | peer checks | 1 minute | a socket that failed its peer checks gets no request |
-| hot path | 1 minute | a send's or a group act's background check, at most once per session, act and number (per connection and number for `mcp.send`) |
+| hot path | 1 minute | below enforce, a send's or a group act's background check, at most once per session, act and number (per connection and number for `mcp.send`) |
 | hot path bound | 5 seconds | one such background check, which reads the stored freshness only |
 | mode cache | 5 seconds | how long a process trusts the mode it read; past it, only while the read fails |
+| stale retry | 10 seconds | at enforce, a stale person's acts after a GET that got no document, refused with no call |
+| shared GET | 30 seconds | at enforce, a GET a stale person's acts share, its document's storing included |
 | pace | 100 milliseconds | between two of the leader's calls, whichever they are: the round's PUTs, the sweep's DELETEs and the senders' calls take turns |
 | orphan | 15 minutes | a subscription of a sub Wappie does not hold, before the sweep |
 | sweep | 5 minutes | how often the sweep runs |
