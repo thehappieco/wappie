@@ -57,12 +57,12 @@ const sessionBridgePath = "/session-bridge.html"
 const sessionBridgeHost = "api.wappie.thehappie.co"
 const sessionBridgeURL = "https://" + sessionBridgeHost + sessionBridgePath
 
-// The session bridge has no application UI. Only these two hosted clients
+// The session bridge has no application UI. Only the hosted client
 // may embed it; its messages are independently authenticated by the bridge.
 const sessionBridgePolicy = "default-src 'self'; " +
 	"script-src 'self'; worker-src 'self'; connect-src 'self'; " +
 	"frame-src 'none'; " +
-	"frame-ancestors https://app.wappie.thehappie.co https://console.wappie.thehappie.co; " +
+	"frame-ancestors https://app.wappie.thehappie.co; " +
 	"base-uri 'none'; object-src 'none'; form-action 'none'"
 
 // Handler serves a built single-page client out of a directory.
@@ -159,9 +159,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.files.ServeHTTP(w, r)
 		return
 	}
-	if clean == "/index.html" && h.redirectConsoleDocument(w, r) {
-		return
-	}
 
 	if clean != "/" && hasAsset(h.dir, clean) {
 		h.headers(w, clean, r.Host, r.URL.Query().Get("server_origin"))
@@ -180,10 +177,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if clean != "/" && path.Ext(clean) != "" {
 		h.headers(w, clean, r.Host, r.URL.Query().Get("server_origin"))
 		http.NotFound(w, r)
-		return
-	}
-	// Never redirect requests for static assets.
-	if clean != "/assets" && !strings.HasPrefix(clean, "/assets/") && h.redirectConsoleDocument(w, r) {
 		return
 	}
 
@@ -230,19 +223,6 @@ func NoSuchRoute(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusNotFound)
 	//nolint:errcheck // the client hung up; there is nothing left to say to it
 	_, _ = io.WriteString(w, noSuchRoute)
-}
-
-// The console remains a public entry point, but its document shares the app's
-// origin so browser storage survives navigation and payment returns in Safari.
-func (h *Handler) redirectConsoleDocument(w http.ResponseWriter, r *http.Request) bool {
-	if r.Host != "console.wappie.thehappie.co" {
-		return false
-	}
-	target := url.URL{Scheme: "https", Host: "app.wappie.thehappie.co", Path: "/console", RawQuery: r.URL.RawQuery}
-	h.headers(w, "/", r.Host, r.URL.Query().Get("server_origin"))
-	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
-	return true
 }
 
 // headers sets what protects a page holding the archive key.
@@ -295,7 +275,7 @@ func (h *Handler) headers(w http.ResponseWriter, clean, host, external string) {
 				policy = strings.Replace(policy, "connect-src 'self'", "connect-src 'self' "+origin+" "+strings.Replace(origin, "https://", "wss://", 1), 1)
 			}
 		}
-		if host == "app.wappie.thehappie.co" || host == "console.wappie.thehappie.co" {
+		if host == "app.wappie.thehappie.co" {
 			policy = strings.Replace(policy, "frame-src 'none';", "frame-src "+sessionBridgeURL+";", 1)
 		}
 		header.Set("Content-Security-Policy", policy)

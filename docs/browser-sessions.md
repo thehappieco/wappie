@@ -34,11 +34,9 @@ against malware, malicious extensions or a compromised browser profile.
 ## Hosted app and console
 
 The interactive application uses `https://app.wappie.thehappie.co/` for messages
-and `/console` for account/workspace management. The console's older address
-only redirects HTML navigation to that route, preserving the workspace and
-payment-return parameters. API requests keep their existing addresses. This
-puts both screens in the same first-party storage origin,
-including browsers that partition storage even between same-site subdomains.
+and `/console` for account/workspace management. This puts both screens in the
+same first-party storage origin, including browsers that partition storage even
+between same-site subdomains.
 
 Each successful login writes an origin-local IndexedDB record. An invisible
 page at `https://api.wappie.thehappie.co/session-bridge.html` additionally stores
@@ -50,8 +48,8 @@ also reads the local record first. A legacy shared-only record is copied into
 local storage when recovered, and a new browser without a generation marker
 does not contact the bridge before showing sign-in.
 Its `frame-ancestors` allowlist contains only the
-HTTPS app and console origins. Those UIs permit only this exact bridge URL in
-`frame-src`; their own documents remain unframeable. The bridge checks both the
+HTTPS app origin. The app permits only this exact bridge URL in
+`frame-src`; its own documents remain unframeable. The bridge checks both the
 actual parent window and exact message origin. Requests and replies use exact
 `postMessage` target origins and structured clone, never wildcard origins or
 secret URL parameters. Private keys and tokens do not travel through an HTTP
@@ -59,7 +57,7 @@ handoff service.
 
 A shared cookie contains only a random public browser-generation marker. It
 cannot authenticate or decrypt anything; the API does not use it for access.
-Its purpose is to invalidate an older stored login on both UI origins even if
+Its purpose is to invalidate an older stored login on the app's origin even if
 logout happens while the API and iframe are unavailable. It is restricted to
 the Wappie subdomain, Secure, SameSite=Strict and the session's maximum lifetime.
 Durable per-login tombstones also prevent late writes and pending restores
@@ -161,8 +159,8 @@ login form in a fresh Playwright Chromium or WebKit profile. It generates a
 synthetic account with real Argon2id, account-key wrapping and encrypted device
 grants; all API and WebSocket traffic is intercepted, so no production account
 or data is used. It verifies initial login, a readable device, refresh,
-app/console navigation, the console entry redirect, an external payment return,
-logout and another login. It prints only success flags and counts.
+app/console navigation, an external payment return, logout and another login.
+It prints only success flags and counts.
 
 Playwright and its browsers are optional external QA dependencies, not required
 for the normal Vitest suite. Run from `wappie-cloud/web/`, using a previously built hosted
@@ -178,8 +176,7 @@ QA_BROWSER=webkit node test/browser/session.mjs
 Use `QA_BROWSER=chromium` for Chromium; `QA_BROWSER_EXECUTABLE` optionally points
 to an installed Chrome binary. Without `QA_DIST`, the runner uses the deployed
 HTML/assets as well. With `QA_DIST`, it uses local assets and live document
-security headers; the console redirect is simulated according to the separate
-Go handler tests. The shared iframe document remains live in both modes, so
+security headers. The shared iframe document remains live in both modes, so
 the test includes its real deployed CSP and postMessage transport.
 Add `QA_PROGRESS=1` to assert immediate password/passkey progress, simulate an
 ordinary cancelled platform passkey prompt, and report stage timings. That
