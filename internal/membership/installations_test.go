@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -465,6 +466,284 @@ func TestInstallationsCloudBackMeasures(t *testing.T) {
 	}
 	if len(logs.Lines("contract: Wappie Cloud is fresh again; its installations sections are measured again")) == 0 {
 		t.Fatalf("no line of Cloud fresh again:\n%s", logs.String())
+	}
+}
+
+// otherSections are the sections beside installations that production
+// sends too, all of them the leader's own.
+var otherSections = []string{kc.SectionIntegrations, kc.SectionMCP, kc.SectionNumbers}
+
+// dueAtOnce makes the sections of ws due at one instant, and with stale
+// Wappie Cloud's heartbeat 121 s old in the same statement: the sender
+// never sees one without the others. Locked in key order, as the store's;
+// 0052's trigger wakes the sender at once.
+func (w *world) dueAtOnce(t *testing.T, ws uuid.UUID, stale bool, sections ...string) {
+	t.Helper()
+	tag, err := w.pool.Exec(context.Background(), `WITH beat AS (UPDATE contract_cloud_state
+			SET beat_at = clock_timestamp() - interval '121 seconds' WHERE $3)
+		UPDATE contract_sections s SET due_at = now() FROM (SELECT workspace_id, section FROM contract_sections
+			WHERE workspace_id = $1 AND section = ANY ($2) ORDER BY workspace_id, section FOR UPDATE) l
+		WHERE s.workspace_id = l.workspace_id AND s.section = l.section`, ws, sections, stale)
+	if err != nil || tag.RowsAffected() != int64(len(sections)) {
+		t.Fatalf("%d of %v made due: %v", tag.RowsAffected(), sections, err)
+	}
+}
+
+// settleSections waits until each of the sections of ws was accepted since
+// it was last made due, with no failure and no park: its next is the
+// hourly one.
+func (w *world) settleSections(t *testing.T, what string, ws uuid.UUID, sections ...string) {
+	t.Helper()
+	eventually(t, soon, what, func() bool {
+		var n int
+		err := w.pool.QueryRow(context.Background(), `SELECT count(*) FROM contract_sections WHERE workspace_id = $1
+			AND section = ANY ($2) AND ok_at IS NOT NULL AND due_at > clock_timestamp() + interval '10 minutes'
+			AND tries = 0 AND error IS NULL AND parked_at IS NULL`, ws, sections).Scan(&n)
+		return err == nil && n == len(sections)
+	})
+}
+
+// cloudStored is the document contract_cloud_sections holds of ws, and
+// the seq its section's row is at.
+func (w *world) cloudStored(t *testing.T, ws uuid.UUID) (doc store.CloudSection, m store.CloudMeasure, stateSeq int64) {
+	t.Helper()
+	if err := w.pool.QueryRow(context.Background(), `SELECT d.doc_seq, d.measured_at, d.truncated, d.accepts, d.data, s.state_seq
+		FROM contract_cloud_sections d JOIN contract_sections s USING (workspace_id, section)
+		WHERE d.workspace_id = $1 AND d.section = 'installations'`, ws).
+		Scan(&m.Seq, &m.MeasuredAt, &doc.Truncated, &doc.Accepts, &doc.Data, &stateSeq); err != nil {
+		t.Fatal(err)
+	}
+	return doc, m, stateSeq
+}
+
+// TestInstallationsStandInWithEverySectionDue: the leader sends every
+// section this binary renders, as production's does, and all four of a
+// workspace are due at one instant as Cloud goes stale: the stand-in goes
+// with accepts [], and the other three go too. Cloud fresh again, and not
+// measured yet, the installations section waits without holding the other
+// three back, due again meanwhile; Cloud's measurement on the leader's
+// notice brings its kinds back. Stale for longer, the four due again once
+// the leader has seen it, all four go again. Stale once more with all four
+// due, Cloud measures while the stand-in's PUT is on its way: the
+// stand-in, recorded after, leaves the newer document and its seq alone,
+// and that document goes next. Throughout, the other three say what they
+// said before, and no section goes below a seq it went at.
+func TestInstallationsStandInWithEverySectionDue(t *testing.T) {
+	w := newSnapshotWorld(t)
+	ctx := context.Background()
+	w.settingsOn(t, store.SettingsOn)
+	if _, err := w.contract.SetAssistants(ctx, store.AssistantsOn, true); err != nil {
+		t.Fatal(err)
+	}
+	every := append([]string{kc.SectionInstallations}, otherSections...)
+	cfg := cloudTimes()
+	// The sections the binary renders, not a test's own choice.
+	cfg.sections = nil
+	cfg.Assistants = mcpOn()
+	// Long beside a send: the first stale spell below ends before a look,
+	// so only the stand-in that went tells the leader of it.
+	cfg.CloudLook = time.Second
+	if picks := cfg.picks(); len(picks) != len(every) {
+		t.Fatalf("the leader sends %v, the test knows %v", picks, every)
+	}
+	w.cloudAt(t, store.CloudOn, 0)
+	m := w.measure(t, w.team, cloudDoc(t))
+	logs := &membershiptest.Logs{}
+	run(t, w.settingsLeader(w.members, logs, cfg))
+	w.settleSections(t, "the four sections settled, Cloud fresh", w.team, every...)
+	w.keptWith(t, w.team, m.Seq-1, "Cloud's document", cloudKinds)
+
+	kept := func(section string) kc.SettingsDoc {
+		t.Helper()
+		doc, ok := w.fake.Settings("wappie", w.team.String(), section)
+		if !ok {
+			t.Fatalf("the fake keeps no %s section", section)
+		}
+		return doc
+	}
+	first, last := map[string]kc.SettingsDoc{}, map[string]int64{}
+	for _, section := range otherSections {
+		first[section] = kept(section)
+		last[section] = first[section].StateSeq
+		if len(first[section].Accepts) == 0 {
+			t.Fatalf("the %s section accepts nothing: the test would not see it lose its kinds", section)
+		}
+	}
+	// same reports whether doc says what its section first said.
+	same := func(doc kc.SettingsDoc) bool {
+		was := first[doc.Section]
+		return doc.Producer == was.Producer && doc.Truncated == was.Truncated && fmt.Sprint(doc.Accepts) == fmt.Sprint(was.Accepts) &&
+			canonical(t, doc.Data) == canonical(t, was.Data)
+	}
+	// othersWent checks that the other three went again, and say what they
+	// said.
+	othersWent := func(what string) {
+		t.Helper()
+		w.settleSections(t, what, w.team, otherSections...)
+		for _, section := range otherSections {
+			doc := kept(section)
+			if doc.StateSeq <= last[section] {
+				t.Fatalf("%s: the %s section still at %d", what, section, doc.StateSeq)
+			}
+			last[section] = doc.StateSeq
+			if !same(doc) {
+				t.Fatalf("%s: the %s section accepts %v, data %s; it accepted %v, data %s", what, section, doc.Accepts, doc.Data,
+					first[section].Accepts, first[section].Data)
+			}
+		}
+	}
+
+	// Cloud stale, the four due at once.
+	w.dueAtOnce(t, w.team, true, every...)
+	stand := w.keptWith(t, w.team, m.Seq, "the stand-in, Cloud stale", []string{})
+	if canonical(t, stand.Data) != canonical(t, cloudDoc(t).Data) || !stand.MeasuredAt.Equal(m.MeasuredAt) {
+		t.Fatalf("the stand-in's data %s measured %v; Cloud's measured %v", stand.Data, stand.MeasuredAt.Time, m.MeasuredAt)
+	}
+	othersWent("the other three, Cloud stale")
+	w.settleSections(t, "the stand-in settled", w.team, kc.SectionInstallations)
+	if doc, at, _ := w.cloudStored(t, w.team); at.Seq != m.Seq || !at.MeasuredAt.Equal(m.MeasuredAt) ||
+		fmt.Sprint(doc.Accepts) != fmt.Sprint(cloudKinds) {
+		t.Fatalf("Cloud's document after the stand-in accepts %v at %+v, was at %+v", doc.Accepts, at, m)
+	}
+
+	// Cloud fresh again: the leader asks for a measurement, and until it
+	// comes the section waits, and only it.
+	conn, err := pgx.ConnectConfig(ctx, w.pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close(ctx) }) //nolint:errcheck // a test's listener
+	if _, err := conn.Exec(ctx, `LISTEN `+store.ContractSettingsChannel); err != nil {
+		t.Fatal(err)
+	}
+	w.cloudAt(t, store.CloudOn, 0)
+	asked, cancel := context.WithTimeout(ctx, soon)
+	defer cancel()
+	for {
+		n, err := conn.WaitForNotification(asked)
+		if err != nil {
+			t.Fatalf("Cloud never asked to measure: %v", err)
+		}
+		if n.Payload == store.CloudMeasurePrefix+w.team.String() {
+			break
+		}
+	}
+	w.dueAtOnce(t, w.team, false, otherSections...)
+	othersWent("the other three, the installations section waiting")
+	if doc, _ := w.installationsKept(w.team); doc.StateSeq < stand.StateSeq || len(doc.Accepts) != 0 {
+		t.Fatalf("before Cloud measured, the installations section at %d accepts %v; the stand-in was at %d", doc.StateSeq, doc.Accepts, stand.StateSeq)
+	}
+	m = w.measure(t, w.team, cloudDoc(t))
+	back := w.keptWith(t, w.team, stand.StateSeq, "Cloud's kinds back, Cloud fresh again", cloudKinds)
+	if back.StateSeq != m.Seq {
+		t.Fatalf("Cloud back at %d, measured at %d", back.StateSeq, m.Seq)
+	}
+	w.settleSections(t, "the four sections settled, Cloud back", w.team, every...)
+
+	// A stale spell the leader has seen, as production's long ones: the
+	// one above ends before its look. The other three, due again once it
+	// knows Cloud stale, go all the same.
+	const wentStale = "contract: Wappie Cloud went stale; its installations sections go with accepts []"
+	eventually(t, soon, "the leader sees Cloud fresh", func() bool {
+		return len(logs.Lines("contract: Wappie Cloud is fresh again; its installations sections are measured again")) > 0
+	})
+	seen := len(logs.Lines(wentStale))
+	w.dueAtOnce(t, w.team, true, every...)
+	eventually(t, soon, "the leader sees Cloud stale", func() bool { return len(logs.Lines(wentStale)) > seen })
+	w.dueAtOnce(t, w.team, false, every...)
+	othersWent("the other three, the leader knowing Cloud stale")
+	w.settleSections(t, "the stand-in settled, the leader knowing Cloud stale", w.team, kc.SectionInstallations)
+	stand = w.keptWith(t, w.team, m.Seq, "the stand-in, the leader knowing Cloud stale", []string{})
+	w.cloudAt(t, store.CloudOn, 0)
+	m = w.measure(t, w.team, cloudDoc(t))
+	w.keptWith(t, w.team, stand.StateSeq, "Cloud's kinds back once more", cloudKinds)
+	w.settleSections(t, "the four sections settled, Cloud back once more", w.team, every...)
+
+	// Stale again, the four due at once, and Cloud beats and measures
+	// another document with the stand-in's PUT on its way: the one sender
+	// has taken the stand-in's seq, above Cloud's document, and nothing
+	// else goes before it.
+	name := "Matriz"
+	newer := cloudDoc(t, kc.Installation{ID: "inst_1", Name: &name, Origin: "https://wappie.example.com",
+		CreatedAt: kc.T(time.Now().UTC().Truncate(time.Second))})
+	type measured struct {
+		stand int64
+		store.CloudMeasure
+		err error
+	}
+	raced := make(chan measured, 1)
+	var once sync.Once
+	w.fake.Before(contracttest.CallSettings, func(ws string) {
+		if ws != w.team.String() {
+			return
+		}
+		var r measured
+		var over bool
+		if err := w.pool.QueryRow(ctx, `SELECT s.state_seq, s.state_seq > d.doc_seq FROM contract_sections s
+			JOIN contract_cloud_sections d USING (workspace_id, section) WHERE s.workspace_id = $1 AND s.section = 'installations'`,
+			w.team).Scan(&r.stand, &over); err == nil && !over {
+			return
+		} else if err != nil {
+			r.err = err
+		}
+		once.Do(func() {
+			if r.err == nil {
+				r.err = w.contract.CloudBeat(ctx, "test")
+			}
+			if r.err == nil {
+				var ok bool
+				r.CloudMeasure, ok, r.err = w.contract.MeasureCloudSection(ctx, w.team,
+					func(context.Context, pgx.Tx, uuid.UUID) (store.CloudSection, error) { return newer, nil })
+				if r.err == nil && !ok {
+					r.err = errors.New("the workspace is not recorded")
+				}
+			}
+			raced <- r
+		})
+	})
+	w.dueAtOnce(t, w.team, true, every...)
+	var race measured
+	select {
+	case race = <-raced:
+	case <-time.After(soon):
+		t.Fatal("no stand-in went, Cloud stale again")
+	}
+	if race.err != nil || race.stand <= m.Seq || race.Seq <= race.stand {
+		t.Fatalf("Cloud's measurement %+v with the stand-in on its way at %d, Cloud's last at %d: %v", race.CloudMeasure, race.stand, m.Seq, race.err)
+	}
+	doc := w.keptWith(t, w.team, race.stand, "the document measured with the stand-in on its way", cloudKinds)
+	if doc.StateSeq != race.Seq || canonical(t, doc.Data) != canonical(t, newer.Data) {
+		t.Fatalf("the section at %d says %s; Cloud measured at %d %s", doc.StateSeq, doc.Data, race.Seq, newer.Data)
+	}
+	othersWent("the other three, Cloud measuring meanwhile")
+	w.settleSections(t, "the four sections settled at the end", w.team, every...)
+	if doc, at, seq := w.cloudStored(t, w.team); at.Seq != race.Seq || seq != race.Seq || !at.MeasuredAt.Equal(race.MeasuredAt) ||
+		fmt.Sprint(doc.Accepts) != fmt.Sprint(cloudKinds) || canonical(t, doc.Data) != canonical(t, newer.Data) {
+		t.Fatalf("Cloud's document at the end accepts %v, data %s at %+v, its section at %d; measured at %+v", doc.Accepts, doc.Data,
+			at, seq, race.CloudMeasure)
+	}
+
+	// All that went, in order: the raced stand-in among it, no section
+	// ever below a seq it went at, and each of the other three always
+	// saying what it said, not only in the document kept.
+	went, sentStand := map[string]int64{}, false
+	for _, s := range w.fake.Sections(w.team.String()) {
+		if s.StateSeq < went[s.Section] {
+			t.Fatalf("the %s section went at %d after %d", s.Section, s.StateSeq, went[s.Section])
+		}
+		went[s.Section] = s.StateSeq
+		var doc kc.SettingsDoc
+		if err := json.Unmarshal(s.Body, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if s.Section == kc.SectionInstallations {
+			sentStand = sentStand || s.StateSeq == race.stand && s.Status == http.StatusOK && doc.Accepts != nil && len(doc.Accepts) == 0
+		} else if s.StateSeq > first[s.Section].StateSeq && !same(doc) {
+			t.Fatalf("the %s section went at %d with accepts %v, data %s", s.Section, s.StateSeq, doc.Accepts, doc.Data)
+		}
+	}
+	if !sentStand {
+		t.Fatalf("the stand-in at %d never reached the platform with accepts []", race.stand)
 	}
 }
 
