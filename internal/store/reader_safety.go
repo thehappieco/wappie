@@ -218,9 +218,9 @@ var strandLockTimeout = 2 * time.Second
 // holdOwnersMailedTx is the gate for an act that asks for the override. A
 // closed gate, read first without a lock, takes none: a share lock lets
 // every later sharer past a writer that waits for it, so flagged requests
-// in a stream would starve SetMode and every other writer of
-// contract_state (a sign-in's documents, the follower's page) for as long
-// as the stream lasts. An open gate is read again under contract_state's
+// in a stream would starve the writers of contract_state's row (a sign-in's
+// documents, the follower's page) for as long as the stream lasts. SetMode
+// locks the whole table, so a stream cannot starve it. An open gate is read again under contract_state's
 // share lock, held to the commit, so a switch to off waits for the act,
 // whose row is then never written in an off period (DB10). It runs before
 // the workspace's lock, since every transaction that takes contract_state
