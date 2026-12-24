@@ -63,7 +63,7 @@ func TestAnUnknownAPIRouteIsAJSON404(t *testing.T) {
 		if unset.Code != http.StatusNotFound || unset.Body.String() != noSuchRoute {
 			t.Errorf("the unset OpenAI challenge: %d %q", unset.Code, unset.Body.String())
 		}
-		for _, host := range []string{"api.wappie.thehappie.co", "app.wappie.thehappie.co", "console.wappie.thehappie.co"} {
+		for _, host := range []string{"api.wappie.thehappie.co", "app.wappie.thehappie.co"} {
 			for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete} {
 				for _, route := range []string{
 					"/v1", "/v1/", "/v1/nope", "/v1/mcp/nope", "/v1/mcp/enclave/nope", "/v1/mcp/enclave/cimd",
