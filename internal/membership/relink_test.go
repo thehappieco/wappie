@@ -1013,6 +1013,57 @@ func TestRelinkPumpRechecks(t *testing.T) {
 	}
 }
 
+// TestRelinkActorRemoved: an admin removed from the team while their
+// console relink pairs never attaches the link, though no cancel reached
+// it: the next QR ends it, and a scan before that is refused in the
+// attach's transaction, state_changed both times.
+func TestRelinkActorRemoved(t *testing.T) {
+	w := newEventWorld(t)
+	ctx := context.Background()
+	logs := &membershiptest.Logs{}
+	w.settingsOn(t, store.SettingsOn)
+	if err := w.fake.SetRole(w.team.String(), w.secondSub.String(), kc.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	w.members.SignIn(ctx, w.secondSub)
+	rig := w.relinkRig(t, logs)
+	run(t, w.settingsLeader(w.members, logs, rig.cfg))
+	for i, scan := range []bool{false, true} {
+		w.inWorkspace(t, w.team, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO workspace_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'admin')
+				ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = 'admin'`, w.team, w.second)
+			return err
+		})
+		device, ident := w.loggedOut(t, w.team, "Loja", 60+i, w.owner)
+		w.canRelinkSent(t, w.team, device, true)
+		id := w.issueRelink(t, w.team, device, w.secondSub)
+		sp := rig.p.next(t)
+		w.resultKept(t, id, kc.OutcomeInProgress, "")
+		w.inWorkspace(t, w.team, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE tenant_id = $1 AND user_id = $2`, w.team, w.second)
+			return err
+		})
+		if scan {
+			linked := newLink(ident)
+			w.sessionFor(t, linked)
+			if err := sp.scan(linked); !errors.Is(err, store.ErrRelinkStateChanged) {
+				t.Fatalf("a scan once its person was removed = %v", err)
+			}
+		} else {
+			puts := w.fake.Count(contracttest.CallPairing)
+			sp.qr(qrCode(60+i), time.Now().Add(20*time.Second))
+			w.resultKept(t, id, kc.OutcomeRefused, kc.CodeStateChanged)
+			if n := w.fake.Count(contracttest.CallPairing); n != puts {
+				t.Fatalf("%d QRs sent once their person was removed", n-puts)
+			}
+		}
+		w.resultKept(t, id, kc.OutcomeRefused, kc.CodeStateChanged)
+		if d, err := store.NewDevices(w.pool).Get(ctx, w.team.String(), device.String()); err != nil || d.Status != wa.StatusLoggedOut {
+			t.Fatalf("the number changed: %+v %v", d.Status, err)
+		}
+	}
+}
+
 // TestRelinkEndsAtStartAndAttach: the ends the start and the attach give,
 // each a final result over the in_progress, the number as it was: a
 // pairing that cannot start (connect_failed; storage_paused for a storage

@@ -49,7 +49,8 @@ type Device struct {
 	ReceiptMode     wa.ReceiptMode
 	Paused          bool
 	// PauseCause is why a paused number is paused (PauseByPerson,
-	// PauseForMove or PauseForDeletion), and empty for a live one.
+	// PauseForMove, PauseForDeletion or PauseForNoReader), and empty for a
+	// live one.
 	PauseCause string
 	CreatedAt  time.Time
 	// LastConnectedAt is when this device last reached "online", not when it
@@ -371,12 +372,42 @@ const (
 	PauseForMove = "move"
 	// PauseForDeletion is an excluded number's.
 	PauseForDeletion = "deletion"
+	// PauseForNoReader is Wappie's own pause of a number nobody can read
+	// any more (0057): the release of a held removal writes it. A stop
+	// keeps it, and only a number whose key a person holds is resumed.
+	PauseForNoReader = "no_reader"
 )
+
+// ErrNoReader is a resume of a number Wappie paused because nobody could
+// read it, while no person holds its key.
+var ErrNoReader = errors.New("store: nobody holds this number's key")
+
+// noReaderTx reports whether a pause with cause may not be lifted: it is
+// for no reader, and still no person holds the number's key (keyHeldSQL,
+// the relink's own rule). The caller holds the number's row and read cause
+// from it, in a statement before this one.
+func noReaderTx(ctx context.Context, tx pgx.Tx, device, cause string) (bool, error) {
+	if cause != PauseForNoReader {
+		return false, nil
+	}
+	var held bool
+	err := tx.QueryRow(ctx, `SELECT `+keyHeldSQL("dv")+` FROM devices dv WHERE dv.id = $1`, device).Scan(&held)
+	return !held, err
+}
+
+// stoppedCauseSQL is the pause_cause a stop leaves on a number that is
+// paused already: cause, an SQL expression, but for a pause for no reader,
+// which stays, so a stop then a start still asks for a key holder.
+func stoppedCauseSQL(cause string) string {
+	return `CASE WHEN paused AND pause_cause = '` + PauseForNoReader + `' THEN pause_cause ELSE ` + cause + ` END`
+}
 
 // SetPaused is durable: automatic supervision and restart both respect it.
 // A pause counts in pause_seq, as every pause does, so a transfer's undo
-// leaves it standing. A pause here is a person's (PauseByPerson); a resume
-// clears the cause.
+// leaves it standing. A pause here is a person's (PauseByPerson), but one
+// for no reader keeps its cause; a resume clears the cause, and is
+// ErrNoReader for a number paused for no reader while no person holds its
+// key.
 func (d *Devices) SetPaused(ctx context.Context, tenantID, deviceID string, paused bool) error {
 	cause := ""
 	if paused {
@@ -398,7 +429,24 @@ func (d *Devices) RestorePause(ctx context.Context, tenantID, deviceID, cause st
 
 func (d *Devices) setPaused(ctx context.Context, tenantID, deviceID string, paused bool, cause string) error {
 	return pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE devices SET paused=$2, pause_cause=CASE WHEN $2 THEN $3 END,
+		if !paused {
+			// The lock the update below takes, no stronger: a resume waits
+			// for another pause, not for a message being stored.
+			var was string
+			err := tx.QueryRow(ctx, `SELECT coalesce(pause_cause, '') FROM devices WHERE id=$1 FOR NO KEY UPDATE`, deviceID).Scan(&was)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if none, err := noReaderTx(ctx, tx, deviceID, was); err != nil {
+				return err
+			} else if none {
+				return ErrNoReader
+			}
+		}
+		tag, err := tx.Exec(ctx, `UPDATE devices SET paused=$2, pause_cause=CASE WHEN $2 THEN `+stoppedCauseSQL("$3")+` END,
 			pause_seq=pause_seq+CASE WHEN $2 THEN 1 ELSE 0 END WHERE id=$1`, deviceID, paused, cause)
 		if err != nil {
 			return err

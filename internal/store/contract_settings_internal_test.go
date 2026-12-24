@@ -502,7 +502,8 @@ func TestSettingsLockOrder(t *testing.T) {
 			"a new sub's document": func() error {
 				sub := uuid.New()
 				doc := ContractDoc{Sub: sub, Generation: cur, Version: 1, Status: "active",
-					Workspaces: []ContractDocWorkspace{{ID: w.ws, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
+					Workspaces: []ContractDocWorkspace{{ID: uuid.New(), Kind: "personal", Role: "owner", Status: "open", WVersion: 1},
+						{ID: w.ws, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
 				doc.Raw, _ = json.Marshal(map[string]any{"v": 1, "sub": sub})
 				_, err := w.c.StoreDocuments(lctx, ContractAnswer, doc)
 				return err

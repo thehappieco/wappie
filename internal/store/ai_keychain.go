@@ -82,6 +82,20 @@ func (a *AI) Keychain(ctx context.Context, tenant, user uuid.UUID) ([]AIKeychain
 // items per workspace (ErrAIKeychainFull); an id already taken, by anyone,
 // is ErrAIKeychainExists.
 func (a *AI) AddKeychainItem(ctx context.Context, tenant, user uuid.UUID, item AIKeychainItem) (AIKeychainItem, error) {
+	return a.addKeychainItem(ctx, tenant, user, uuid.Nil, item)
+}
+
+// AddKeychainItemInSession is AddKeychainItem for the person's own request:
+// the item is stored only while session, the one that asked, is live
+// (ErrNoSession).
+func (a *AI) AddKeychainItemInSession(ctx context.Context, tenant, user, session uuid.UUID, item AIKeychainItem) (AIKeychainItem, error) {
+	if session == uuid.Nil {
+		return AIKeychainItem{}, ErrNoSession
+	}
+	return a.addKeychainItem(ctx, tenant, user, session, item)
+}
+
+func (a *AI) addKeychainItem(ctx context.Context, tenant, user, session uuid.UUID, item AIKeychainItem) (AIKeychainItem, error) {
 	switch {
 	case item.ID == uuid.Nil, !slices.Contains(AIProviders, item.Provider), !ValidAILabel(item.Label),
 		!ValidAISuffix(item.Suffix), !ValidAIEnvelope(item.Envelope):
@@ -92,6 +106,9 @@ func (a *AI) AddKeychainItem(ctx context.Context, tenant, user uuid.UUID, item A
 		// The workspace's row serializes two adds of one person, so the
 		// count holds.
 		if _, err := activeRoleTx(ctx, tx, tenant, user); err != nil {
+			return err
+		}
+		if err := liveSessionTx(ctx, tx, tenant, user, session); err != nil {
 			return err
 		}
 		var live int

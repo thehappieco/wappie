@@ -319,7 +319,7 @@ func (h *Handler) tokenBundle(w http.ResponseWriter, r *http.Request) {
 	if !h.fresh(ctx, w, actToken, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale}) {
 		return
 	}
-	conn, err := h.Connections.Create(ctx, user.TenantID, user.ID, in)
+	conn, err := h.Connections.CreateInSession(ctx, user.TenantID, user.ID, session.ID, in)
 	if err != nil {
 		h.connectionError(w, err)
 		return

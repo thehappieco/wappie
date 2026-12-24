@@ -23,7 +23,8 @@ import (
 var (
 	// ErrRelinkStateChanged is a number that is no longer one to link
 	// again: deleted, moved away, paused since, no longer logged out, or
-	// its workspace no longer active.
+	// its workspace no longer active, or the person who started the relink
+	// no longer an owner or admin of it.
 	ErrRelinkStateChanged = errors.New("store: the number changed during the relink")
 	// ErrRelinkWorkspaceBusy is a move that runs in the number's
 	// workspace: at the relink's start, any move of the workspace
@@ -62,7 +63,12 @@ type RelinkRow struct {
 
 // RelinkSeen is what the relink saw at its start, which the attach must
 // find again.
-type RelinkSeen struct{ PauseSeq int64 }
+type RelinkSeen struct {
+	PauseSeq int64
+	// Actor is the person who started it, who must still be an active owner
+	// or admin of the workspace; uuid.Nil asks nothing.
+	Actor uuid.UUID
+}
 
 // Attached reports what the attach did besides naming the new link.
 type Attached struct {
@@ -127,7 +133,8 @@ func (d *Devices) KeyHeld(ctx context.Context, tenant, device uuid.UUID) (bool, 
 
 // keyHeldSQL is KeyHeld's test of the devices row named dv: a person holds
 // its key at its current epoch. The numbers section reads it for each
-// logged-out row (its can_relink), as the relink's Check reads KeyHeld.
+// logged-out row (its can_relink), as the relink's Check reads KeyHeld, and
+// for each one paused for no reader (its can_resume), as a resume does.
 func keyHeldSQL(dv string) string {
 	return `EXISTS (SELECT 1 FROM device_archive_keys k
 		  JOIN device_key_grants g ON g.device_id = k.device_id AND g.epoch = k.epoch
@@ -191,8 +198,9 @@ func sameAccountUser(a, b types.JID) bool {
 
 // RelinkState is the relink's read of the number and its workspace while
 // it pairs, with no lock: ErrRelinkStateChanged unless the workspace is
-// active and the number is live, logged out and paused no more since the
-// start (pause_seq); ErrRelinkWorkspaceBusy, judged before the storage
+// active, the person who started it still an owner or admin there
+// (seen.Actor) and the number is live, logged out and paused no more since
+// the start (pause_seq); ErrRelinkWorkspaceBusy, judged before the storage
 // pause and those, while a move of this number runs whose pause the number
 // shows; ErrStoragePaused when the workspace's storage is paused. A move
 // of another number of the workspace leaves a pairing alone, even when the
@@ -287,6 +295,19 @@ func relinkStateTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, see
 	if status != "active" {
 		return ErrRelinkStateChanged
 	}
+	if seen.Actor != uuid.Nil {
+		// A removal takes the workspace's row too, so an attach that waited
+		// for one finds the membership gone.
+		var manages bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_memberships m JOIN users u ON u.id = m.user_id
+			WHERE m.tenant_id = $1 AND m.user_id = $2 AND m.role IN ('owner', 'admin') AND m.status = 'active' AND u.status = 'active'
+			  AND (m.expires_at IS NULL OR m.expires_at > clock_timestamp()))`, tenant, seen.Actor).Scan(&manages); err != nil {
+			return err
+		}
+		if !manages {
+			return ErrRelinkStateChanged
+		}
+	}
 	if storagePaused {
 		return ErrStoragePaused
 	}
@@ -319,7 +340,8 @@ func relinkStateTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, see
 
 // AttachRelink writes a new link into the number, in one transaction that
 // is a compare-and-set on what the relink saw at its start: the workspace
-// active with its storage running, the number live, still logged out, not
+// active with its storage running, the person who started the relink still
+// an owner or admin there, the number live, still logged out, not
 // paused again since (pause_seq) and not paused by a move that still runs
 // (ErrRelinkWorkspaceBusy), and the account
 // held by no other live number of the workspace. It then names the new

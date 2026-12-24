@@ -64,6 +64,9 @@ const (
 	ContractErrorDocumentInvalid = "document_invalid"
 	ContractErrorKindChanged     = "kind_changed"
 	ContractErrorRoundIncomplete = "round_incomplete"
+	// ContractErrorAnswerConflict: an answer of the stored document's
+	// version that says something else (storeAccountTx).
+	ContractErrorAnswerConflict = "answer_conflict"
 	// ContractErrorSnapshotParked: a workspace's snapshot parked, after a
 	// day of not_found or on an invalid_request; ContractErrorSnapshotInvalid:
 	// one Wappie would not send (over README 8's limits, or not valid).
@@ -180,7 +183,8 @@ func (c *Contract) CommitPage(ctx context.Context, p ContractPage) (ContractPage
 }
 
 // forgetVersionsTx forgets the stored version of each of subs, in sub
-// order (DB23), keeping each row's document and fresh_at.
+// order (DB23), as Unfollowed does, keeping each row's document and
+// fresh_at.
 func forgetVersionsTx(ctx context.Context, tx pgx.Tx, subs []uuid.UUID) error {
 	if len(subs) == 0 {
 		return nil
@@ -188,7 +192,7 @@ func forgetVersionsTx(ctx context.Context, tx pgx.Tx, subs []uuid.UUID) error {
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM contract_accounts WHERE sub = ANY ($1) ORDER BY sub FOR UPDATE`, subs); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE contract_accounts SET generation = NULL, version = NULL WHERE sub = ANY ($1)`, subs)
+	_, err := tx.Exec(ctx, `UPDATE contract_accounts SET `+forgetVersionSQL+` WHERE sub = ANY ($1)`, subs)
 	return err
 }
 
@@ -204,17 +208,19 @@ func sameGeneration(a, b *uuid.UUID) bool {
 // follower read: generation becomes gen (nil after a gone, and the first
 // answer stored adopts the next) with its confirmation, the cursor 0,
 // published_through and the round's generation unset; every account loses
-// its version and fresh_at, keeping its document and its highest
-// disabled_at, sessions_revoked_at and credentials_revoked_at; every
-// recorded workspace gets wversion 0 (a restored platform's lower wversion
-// is then applied, README 7.4 "forgets ... its stored versions"), keeping
-// its status, and a snapshot and event queue due now, with no accepted
-// snapshot (the platform may hold none of this generation), nothing
-// parked and no not_found run, and every workspace's events parked
-// not_found are sent again (the plan's 4.7 and 4.11). The command feed
-// and the entitlements feed reset in the same transaction
-// (restartCommandsTx, restartEntitlementsTx). It reports whether
-// it restarted: false when the state moved since it was read.
+// its version, fresh_at and last answer, keeping its document and its
+// highest disabled_at, sessions_revoked_at and credentials_revoked_at;
+// every recorded workspace gets wversion 0 (a restored platform's lower
+// wversion is then applied, README 7.4 "forgets ... its stored versions")
+// and no applied_wversion, keeping its status and applied_status (whose
+// suspension a closed one's is), and a snapshot and event queue due now,
+// with no accepted snapshot (the platform may hold none of this
+// generation), nothing parked and no not_found run, and every workspace's
+// events parked not_found are sent again (the plan's 4.7 and 4.11). The
+// command feed and the entitlements feed reset in the same transaction
+// (restartCommandsTx, restartEntitlementsTx). The holds and the dry run
+// read (apply_read_*) stay as they are. It reports whether it restarted:
+// false when the state moved since it was read.
 func (c *Contract) Restart(ctx context.Context, seenGeneration *uuid.UUID, seenCursor int64, gen *uuid.UUID, confirmed bool) (bool, error) {
 	done := false
 	err := retryDeadlock(ctx, func() error {
@@ -232,15 +238,15 @@ func (c *Contract) Restart(ctx context.Context, seenGeneration *uuid.UUID, seenC
 				gen, confirmed); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE contract_accounts SET generation = NULL, version = NULL, fresh_at = NULL
-				WHERE version IS NOT NULL OR fresh_at IS NOT NULL`); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE contract_accounts SET `+forgetVersionSQL+`, fresh_at = NULL
+				WHERE version IS NOT NULL OR fresh_at IS NOT NULL OR answer_at IS NOT NULL`); err != nil {
 				return err
 			}
 			// In id order (DB23), as every writer of these rows.
 			if _, err := tx.Exec(ctx, `SELECT 1 FROM contract_workspaces ORDER BY workspace_id FOR UPDATE`); err != nil {
 				return err
 			}
-			rows, err := tx.Query(ctx, `UPDATE contract_workspaces w SET wversion = 0,
+			rows, err := tx.Query(ctx, `UPDATE contract_workspaces w SET wversion = 0, applied_wversion = NULL,
 				snapshot_due_at = clock_timestamp(), snapshot_tries = 0, snapshot_ok_at = NULL,
 				events_due_at = CASE WHEN events_due_at IS NULL THEN NULL ELSE clock_timestamp() END, events_tries = 0,
 				events_not_found_since = NULL, not_found_since = NULL, parked_at = NULL
@@ -351,20 +357,36 @@ type ContractModeChange struct {
 }
 
 // ErrContractMode is a mode Wappie does not know.
-var ErrContractMode = errors.New("store: the contract's mode is off or observe")
+var ErrContractMode = errors.New("store: the contract's mode is off, observe or enforce")
 
-// SetMode switches the contract's mode in one transaction (the plan's 4.4)
-// and wakes every process's contract loop. To observe: events_from is set
-// the first time only, the off period that ends now joins events_off, and
-// the round is due again (round_generation unset). To off: the period
-// starts (events_paused_at). It waits for a sign-up in flight, which reads
-// the state FOR SHARE, so the round that follows subscribes that account.
+// ErrContractModeStep is a switch that must go through observe, or through
+// the dry run's digest.
+var ErrContractModeStep = errors.New("store: this switch of the contract's mode is not one step")
+
+// SetMode switches the contract's mode to off or observe in one
+// transaction (the plan's 4.4) and wakes every process's contract loop.
+// From off to observe: events_from is set the first time only, the off
+// period that ends now joins events_off, and the round is due again
+// (round_generation unset). From observe to off: the period starts
+// (events_paused_at). It waits for a sign-up in flight, which reads the
+// state FOR SHARE, so the round that follows subscribes that account.
+//
+// From enforce to observe, the way back, only the mode moves: events,
+// settings and the round go on as they were. A switch from enforce to off,
+// and any to enforce, is ErrContractModeStep, with nothing written.
 func (c *Contract) SetMode(ctx context.Context, mode string) (ContractModeChange, error) {
-	if mode != ContractOff && mode != ContractObserve {
+	switch mode {
+	case ContractOff, ContractObserve:
+	case ContractEnforce:
+		return ContractModeChange{}, ErrContractModeStep
+	default:
 		return ContractModeChange{}, ErrContractMode
 	}
 	var out ContractModeChange
 	err := pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := lockModeTx(ctx, tx); err != nil {
+			return err
+		}
 		state, err := lockStateTx(ctx, tx)
 		if err != nil {
 			return err
@@ -373,16 +395,21 @@ func (c *Contract) SetMode(ctx context.Context, mode string) (ContractModeChange
 		if state.Mode == mode {
 			return nil
 		}
-		out.Changed = true
 		var paused *time.Time
-		if mode == ContractObserve {
+		switch {
+		case state.Enforcing() && mode == ContractOff:
+			return ErrContractModeStep
+		case state.Enforcing():
+			_, err = tx.Exec(ctx, `UPDATE contract_state SET mode = 'observe', mode_changed_at = clock_timestamp(),
+				updated_at = clock_timestamp()`)
+		case mode == ContractObserve:
 			paused = state.EventsPausedAt
 			_, err = tx.Exec(ctx, `UPDATE contract_state SET mode = 'observe', mode_changed_at = clock_timestamp(),
 				events_from = coalesce(events_from, clock_timestamp()),
 				events_off = CASE WHEN events_paused_at IS NULL THEN events_off
 				                  ELSE events_off + tstzmultirange(tstzrange(events_paused_at, clock_timestamp())) END,
 				events_paused_at = NULL, round_generation = NULL, updated_at = clock_timestamp()`)
-		} else {
+		default:
 			_, err = tx.Exec(ctx, `UPDATE contract_state SET mode = $1, mode_changed_at = clock_timestamp(),
 				events_paused_at = CASE WHEN events_from IS NULL THEN NULL ELSE clock_timestamp() END,
 				updated_at = clock_timestamp()`, mode)
@@ -393,6 +420,7 @@ func (c *Contract) SetMode(ctx context.Context, mode string) (ContractModeChange
 		if err != nil {
 			return err
 		}
+		out.Changed = true
 		if paused != nil {
 			if out.ToSend, out.HeldBack, err = offPeriodCountsTx(ctx, tx, *paused); err != nil {
 				return err
@@ -401,7 +429,20 @@ func (c *Contract) SetMode(ctx context.Context, mode string) (ContractModeChange
 		_, err = tx.Exec(ctx, `SELECT pg_notify($1, 'mode')`, ContractModeChannel)
 		return err
 	})
-	return out, err
+	if err != nil {
+		return ContractModeChange{}, err
+	}
+	return out, nil
+}
+
+// lockModeTx is a switch of mode's first statement, before lockStateTx. The
+// row's lock alone could wait for ever: each apply takes the row FOR SHARE,
+// and later sharers pass a waiting writer. A table's lock queues in order,
+// so new sharers wait behind the switch, which gets its turn once those in
+// flight end. Plain reads go on.
+func lockModeTx(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `LOCK TABLE contract_state IN EXCLUSIVE MODE`)
+	return err
 }
 
 // offPeriodCountsTx counts, after a switch to observe that ended the off

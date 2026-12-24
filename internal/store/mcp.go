@@ -277,7 +277,23 @@ type CreateMCPConnection struct {
 // the consent, and is refused. Only an owner or admin may consent, and the
 // check reads policy-protected tables, so the whole thing runs in a tenant
 // transaction like every other permission change.
+//
+// Create asks for no session. A person's own request goes through
+// CreateInSession.
 func (m *MCPConnections) Create(ctx context.Context, tenant, actor uuid.UUID, in CreateMCPConnection) (MCPConnection, error) {
+	return m.create(ctx, tenant, actor, uuid.Nil, in)
+}
+
+// CreateInSession is Create for the person's own request: the consent is
+// recorded only while session, the one that asked, is live (ErrNoSession).
+func (m *MCPConnections) CreateInSession(ctx context.Context, tenant, actor, session uuid.UUID, in CreateMCPConnection) (MCPConnection, error) {
+	if session == uuid.Nil {
+		return MCPConnection{}, ErrNoSession
+	}
+	return m.create(ctx, tenant, actor, session, in)
+}
+
+func (m *MCPConnections) create(ctx context.Context, tenant, actor, session uuid.UUID, in CreateMCPConnection) (MCPConnection, error) {
 	in.RequestID = strings.TrimSpace(in.RequestID)
 	in.KeyPrefix = strings.TrimSpace(in.KeyPrefix)
 	in.ClientName = strings.TrimSpace(in.ClientName)
@@ -356,6 +372,9 @@ func (m *MCPConnections) Create(ctx context.Context, tenant, actor uuid.UUID, in
 	}
 	err := pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
 		if _, err := lockWorkspaceManager(ctx, tx, tenant, actor); err != nil {
+			return err
+		}
+		if err := liveSessionTx(ctx, tx, tenant, actor, session); err != nil {
 			return err
 		}
 		// Lock the key so a concurrent revocation or a second consent on the

@@ -61,6 +61,57 @@ func strandedDevicesTx(ctx context.Context, tx pgx.Tx, tenant, target uuid.UUID,
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }
 
+// humanStrandedTx is every number, in id order, on which user holds a key
+// at an epoch not retired that no other person holds with Read: what the
+// loss of user's grants would leave with no person able to read it. It is
+// stricter than strandedDevicesTx in two ways. A backup is an active person
+// in a membership with no deadline, never a service account, a connection's
+// included. And user counts whatever the status of their account and
+// membership, a service account too. gone are people not to count as
+// backups, for a plan that has already taken them; nil counts everyone. A
+// deleted number not purged yet counts, as in sole_key_holders: nothing
+// here joins devices.
+func humanStrandedTx(ctx context.Context, tx pgx.Tx, tenant, user uuid.UUID, gone []uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT g.device_id
+		FROM device_key_grants g
+		JOIN device_archive_keys k ON k.device_id = g.device_id AND k.epoch = g.epoch AND k.retired_at IS NULL
+		WHERE g.tenant_id = $1 AND g.user_id = $2
+		  AND NOT EXISTS (
+			SELECT 1 FROM device_key_grants h
+			JOIN workspace_memberships m ON m.tenant_id = h.tenant_id AND m.user_id = h.user_id
+				AND m.status = 'active' AND m.expires_at IS NULL AND m.role <> 'service'
+			JOIN users u ON u.id = m.user_id AND u.status = 'active' AND u.role <> 'service'
+			JOIN device_permissions p ON p.tenant_id = h.tenant_id AND p.device_id = h.device_id
+				AND p.user_id = h.user_id AND p.can_read
+			WHERE h.tenant_id = g.tenant_id AND h.device_id = g.device_id AND h.epoch = g.epoch
+			  AND h.user_id <> g.user_id AND h.user_id <> ALL (coalesce($3::uuid[], '{}'))
+			  AND NOT EXISTS (SELECT 1 FROM mcp_connections c WHERE c.service_user_id = h.user_id))
+		ORDER BY g.device_id`, tenant, user, gone)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
+// everyGrantKeepsAHumanHolderTx reports whether an active person holds, with
+// Read, every key that account holds at an epoch not retired: whether a
+// service account can go without a number losing its last person. An account
+// with no such key has none to keep.
+func everyGrantKeepsAHumanHolderTx(ctx context.Context, tx pgx.Tx, tenant, account uuid.UUID) (bool, error) {
+	stranded, err := humanStrandedTx(ctx, tx, tenant, account, nil)
+	return err == nil && len(stranded) == 0, err
+}
+
+// otherActiveOwnerTx reports whether the workspace has an active owner who
+// is none of except. nil excepts nobody.
+func otherActiveOwnerTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, except []uuid.UUID) (bool, error) {
+	var other bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workspace_memberships m JOIN users u ON u.id=m.user_id
+		WHERE m.tenant_id=$1 AND m.user_id <> ALL (coalesce($2::uuid[], '{}'))
+		  AND m.role='owner' AND m.status='active' AND u.status='active')`, tenant, except).Scan(&other)
+	return other, err
+}
+
 // DeletedNumberRef names a deleted number to an owner: its raw label inputs,
 // which the console turns into a name, and its purge date.
 type DeletedNumberRef struct {
@@ -167,9 +218,9 @@ var strandLockTimeout = 2 * time.Second
 // holdOwnersMailedTx is the gate for an act that asks for the override. A
 // closed gate, read first without a lock, takes none: a share lock lets
 // every later sharer past a writer that waits for it, so flagged requests
-// in a stream would starve SetMode and every other writer of
-// contract_state (a sign-in's documents, the follower's page) for as long
-// as the stream lasts. An open gate is read again under contract_state's
+// in a stream would starve the writers of contract_state's row (a sign-in's
+// documents, the follower's page) for as long as the stream lasts. SetMode
+// locks the whole table, so a stream cannot starve it. An open gate is read again under contract_state's
 // share lock, held to the commit, so a switch to off waits for the act,
 // whose row is then never written in an off period (DB10). It runs before
 // the workspace's lock, since every transaction that takes contract_state

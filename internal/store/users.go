@@ -795,6 +795,9 @@ func (u *Users) startSession(ctx context.Context, user User, userAgent string, s
 		if err := lockPasskeyRegistration(ctx, tx, user.ID); err != nil {
 			return err
 		}
+		if err := activeAccountTx(ctx, tx, user.ID); err != nil {
+			return err
+		}
 		// A new sign-in proves the person now (NULL is now() below), or at
 		// the identity provider's auth_time, capped at now, or not at all
 		// (-infinity); a workspace switch inherits the proof of its source,
@@ -856,6 +859,45 @@ func (u *Users) startSession(ctx context.Context, user User, userAgent string, s
 		return "", Session{}, fmt.Errorf("store: start session: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(raw), s, nil
+}
+
+// activeAccountTx is ErrNoSession unless the account is active, read again
+// under a shared lock on its row: a suspension updates that row, so it either
+// comes first and is seen, or waits and then ends the session this
+// transaction starts. The row can be locked from its home workspace only,
+// which the transaction takes on from here.
+func activeAccountTx(ctx context.Context, tx pgx.Tx, user uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', tenant_id::text, true) FROM user_logins WHERE user_id = $1`, user); err != nil {
+		return err
+	}
+	var status string
+	err := tx.QueryRow(ctx, `SELECT status FROM users WHERE id = $1 FOR SHARE`, user).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && status != "active" {
+		return ErrNoSession
+	}
+	return err
+}
+
+// liveSessionTx is ErrNoSession unless session is live for user in tenant.
+// Every act that makes a credential asks it inside its own transaction, once
+// it holds the workspace's row: the session may have ended since the request
+// was let in. What ends sessions while it holds the workspace's row, as an
+// apply does, has either committed and is seen here, or waits for the
+// credential. The session's row is read without a lock: the account's link
+// (LinkLegacy) holds the person's row and then ends their sessions, and the
+// credential's created_by waits for that same row. A nil session is an act
+// that has none, the operator's, and is not checked.
+func liveSessionTx(ctx context.Context, tx pgx.Tx, tenant, user, session uuid.UUID) error {
+	if session == uuid.Nil {
+		return nil
+	}
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM sessions WHERE id=$1 AND user_id=$2 AND tenant_id=$3
+		AND revoked_at IS NULL AND expires_at>clock_timestamp()`, session, user, tenant).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNoSession
+	}
+	return err
 }
 
 // Session resolves a token. Expired and revoked sessions are not found.

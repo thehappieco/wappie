@@ -41,7 +41,12 @@ the only ones:
    is recorded for good in `contract_workspaces`, with its kind (`personal`
    or `team`), which never changes. A document whose workspace kind
    differs from the record or from Wappie's own workspace of that id is not
-   stored (ERROR "contract: workspace kind changed").
+   stored (ERROR "contract: workspace kind changed"). Neither is one of an
+   active or disabled account that does not have its one personal workspace
+   first (spec 6.2; ERROR "contract: a document cannot be stored", `reason`
+   `personal_missing`): the last good one stays. A
+   `personal_missing` is the platform's fault: tell it at once, with the
+   line's `sub` and `version`.
 3. **Person invitations into a recorded team are paused**
    ([below](#person-invitations-into-platform-teams)).
 
@@ -310,7 +315,10 @@ and accepts as the table before says.
 `enforce`, once a dry run was read; no command of this release writes it
 ([Rolling back below 0057](deployment.md#rolling-back-below-0057)).
 It is the database's, so every process reads the same one; each trusts
-what it read for at most 5 seconds.
+what it read for at most 5 seconds. When the next read fails (WARN
+"contract: could not read the contract's state"), the last mode the process
+read counts, however old; a process that never read one treats the contract
+as on.
 
 ```
 whatserverd contract mode off|observe
@@ -367,7 +375,13 @@ a file not loaded yet, or `missing`).
   on, at `/v1/auth/platform/session` and after a link; a new account's at
   `/v1/auth/platform/account`, once the contract has been observed. Never
   for an unlinked sign-in that only gets a ticket. Each is bounded to
-  5 seconds. Its document is stored and makes the sub fresh. A returning
+  5 seconds. Its document is stored and makes the sub fresh. Every such
+  answer, a GET's too, is also compared with the stored document, and the
+  row keeps when it came, its version and whether it agrees
+  (`contract_accounts.answer_*`): one of the same version with another
+  status or other workspaces is an ERROR ("contract: an answer differs from
+  the stored document of its version"), and one of a lower version a WARN
+  ("contract: an answer is older than the stored document"). A returning
   sign-in never waits on the platform: a document that is not `active`, or
   no document while the last trusted `published_through` is over an hour
   old, is logged WARN "contract: sign-in would refuse" (`reason`
@@ -447,8 +461,8 @@ wait of 25 seconds, from the stored cursor.
   comes first.
 - **A new generation or a signed `gone`** (spec 7.4) restarts the stored
   state: the generation (unset after `gone`), the cursor 0,
-  `published_through` and the round unset, every sub's version and
-  freshness forgotten (its document and highest revocation times kept),
+  `published_through` and the round unset, every sub's version, freshness
+  and last answer forgotten (its document and highest revocation times kept),
   every workspace's `wversion` 0, its snapshot and queue due now with no
   accepted snapshot, every park released. Then the round PUTs every sub
   again while the feed is read from 0, side by side (WARN "contract: the
@@ -596,13 +610,18 @@ missing snapshot as unknown protection.
 - **State and reason**, the first that holds: `deleted` (with `purge_at`,
   its `purge_after`); `sync_paused` with `needs_reauth` (logged out, until
   it is [linked again](devices.md#linking-a-number-again)),
-  `error` (banned, or a workspace that is not active), `quota` (the
+  `error` (banned, or a workspace that is not active), `team_closed` in
+  that `error`'s place for a team Wappie suspended because the platform
+  closed it (`contract_workspaces.applied_status`), `no_reader` (Wappie's
+  own pause of a number nobody can read, `devices.pause_cause`
+  `no_reader`), `quota` (the
   workspace's storage refuses capture: its stop recorded, 105% of its limit,
   or its 72 hours of grace spent), `by_person` (a person's or a key's stop,
   or an owner's recovery, `devices.pause_cause` `person`), or `error` for
   any other pause (Wappie's own, around a move); else `active`. A paused
-  number is never `active`. A number nobody can read is `active`: Wappie
-  does not pause capture for it.
+  number is never `active`. A number nobody can read is `active` until
+  Wappie pauses it, which only the release of a held removal does. Nothing
+  writes `applied_status` or that pause yet.
 - **People**, by sub (a person with no platform link is never listed):
   everyone with a permission row or a key at an epoch not retired. `can` is
   their stored flags (`read`, `send`, `manage`); `reads` is Read, a key at
@@ -756,7 +775,7 @@ Each recorded platform workspace's `numbers` section
 | `items[].connection` | `pairing`, `online`, `offline`; `logged_out_phone` or `logged_out_deletion` by `devices.logout_cause` (DS6); `banned`; a deleted number `logged_out_deletion`, or `banned` |
 | `items[].capture` | `paused` when the number is paused or deleted, else `on` |
 | `items[].paused_by` | `{kind, sub, at}` from `devices.paused_at`, `paused_by_kind` and the sub of `paused_by_user`; `null` whenever the time or the actor is not known (DS7) |
-| `items[].can_resume` | paused, not deleted, its identity known, not logged out or banned |
+| `items[].can_resume` | paused, not deleted, its identity known, not logged out or banned; paused for no reader, only once a person holds its key at its epoch |
 | `items[].read_only` | logged out, banned or deleted, or no identity stored (it connected for a pairing that never linked, or, rarely, Wappie failed to save the identity of one that did: no session Wappie could start from what it stored, so its sync now is `not_linked`, and a pause of it could not be lifted from the console; DS12) |
 | `items[].key_epoch` | the number's epoch, `null` for 0 |
 | `items[].recovery_open` | deleted, its purge ahead and not started |
@@ -1196,11 +1215,11 @@ check that fails answering it with the seq it was judged on (DS5, DS15):
 | Kind | Local rule (Wappie's screens) | Document's role | Refusals of its own | Runs as |
 |---|---|---|---|---|
 | `item.rename` | Manage (owner, admin, or the Manage flag) | owner or admin; member only with the Manage flag | `state_changed` (`before` is not the label the snapshot publishes), `label_changed` with `{"cleaned": null}` (a label Wappie sets aside, as typed or as cleaned: a placeholder, an id, the number's own digits; nothing stored; kit v0.11.0, which supersedes DS10's `not_authorized`), `label_changed` (with the cleaned label) | `device.rename`, which stores a label set aside where the console's rename refuses it (DS10); the snapshot is due too |
-| `item.sync_stop` | owner or admin by role | owner or admin | none: a paused number counts as done | `device.stop`: readers told, the event written, the pairing cancelled, the number stopped, its status broadcast, the notices pushed; `paused_by` names the actor |
-| `item.sync_resume` | owner or admin by role | owner or admin | `state_changed` (not paused, or a number that cannot run: no identity, logged out, banned) | `device.start` on a paused number, a move's pause included; its pause notices marked resumed in the lifting transaction; a start that fails, or runs past the start bound, keeps the pause lifted, and the supervisor starts the number (DS9) |
+| `item.sync_stop` | owner or admin by role | owner or admin | none: a paused number counts as done | `device.stop`: readers told, the event written, the pairing cancelled, the number stopped, its status broadcast, the notices pushed; `paused_by` names the actor. A number paused for no reader stays so, the app's pause, and the stop is `ran` |
+| `item.sync_resume` | owner or admin by role | owner or admin | `state_changed` (not paused, a number that cannot run: no identity, logged out, banned; or one paused for no reader while no person holds its key) | `device.start` on a paused number, a move's pause included; its pause notices marked resumed in the lifting transaction; a start that fails, or runs past the start bound, keeps the pause lifted, and the supervisor starts the number (DS9) |
 | `item.registration_delete` | owner or admin | owner or admin | `state_changed` (it linked) | `device.delete` of a registration: its pairing cancelled and stopped first, the row deleted |
 | `item.sync_now` | Read, for a person, as the socket's own sync now asks it (a key keeps Manage) | any role | `item_busy` while this process pairs the number (a relink, the console's or Wappie's own; judged before the role and the rest, with the seconds left in WhatsApp's window), `paused`, `storage_paused`, `not_linked`, `read_only`, `connect_failed` (a start past the start bound too), `rate_limited` within the failed start wait (no start) | `device.start` on a number not paused (DS13): an owner or admin who does not read the number may not |
-| `item.relink` | owner or admin by role | owner or admin | in this order, every one before any QR: `not_found` (a deleted number not recovered), `item_busy` (this process pairs it; before the role), `workspace_busy` (a move out of the workspace runs, `retry_after` 10 s; before the role, DS56), `not_authorized`, `expired` (past its `expires_at` by Wappie's clock, no `state_seq`), `state_changed` (not logged out), `item_busy` (a hold that is not stale), `read_only` (no full identity), `no_reader`, `number_held`, `workspace_busy` (a move since the check), `state_changed` (a pause later than `based_on.state_seq`, or since the check); after the pairing starts, `workspace_busy` (a move started meanwhile, or a move of the number whose pause it shows while it runs, before the storage pause, DS56), `other_account`, `link_timeout`, `connect_failed`, `number_held`, `storage_paused`, `state_changed` (a stop, a deletion, a move that moved it away or a pause meanwhile); never `app_only`. A finished move's pause is lifted as a person's | Wappie's own relink (`relink.Service`, the socket's pair frame with `relink`), with no step-up (the platform asks a sign-in at most 10 minutes old): `in_progress` at once, each QR to the pairing route, then `ran` in the attach's transaction (the number and snapshot due, capture on, the pause lifted, offline until its client connects, no `linked` event) or the end's code over the `in_progress` (DS54 to DS60) |
+| `item.relink` | owner or admin by role | owner or admin | in this order, every one before any QR: `not_found` (a deleted number not recovered), `item_busy` (this process pairs it; before the role), `workspace_busy` (a move out of the workspace runs, `retry_after` 10 s; before the role, DS56), `not_authorized`, `expired` (past its `expires_at` by Wappie's clock, no `state_seq`), `state_changed` (not logged out), `item_busy` (a hold that is not stale), `read_only` (no full identity), `no_reader`, `number_held`, `workspace_busy` (a move since the check), `state_changed` (a pause later than `based_on.state_seq`, or since the check); after the pairing starts, `workspace_busy` (a move started meanwhile, or a move of the number whose pause it shows while it runs, before the storage pause, DS56), `other_account`, `link_timeout`, `connect_failed`, `number_held`, `storage_paused`, `state_changed` (a stop, a deletion, a move that moved it away, a pause, or the actor no longer an active owner or admin meanwhile); never `app_only`. A finished move's pause is lifted as a person's | Wappie's own relink (`relink.Service`, the socket's pair frame with `relink`), with no step-up (the platform asks a sign-in at most 10 minutes old): `in_progress` at once, each QR to the pairing route, then `ran` in the attach's transaction (the number and snapshot due, capture on, the pause lifted, offline until its client connects, no `linked` event) or the end's code over the `in_progress` (DS54 to DS60) |
 | `item.flags_raise` | owner or admin by role; an owner's flags only an owner's (Q58) | owner or admin; an owner's flags only an owner's | `state_changed` (`before` is not the stored flags, compared as a set; or the number was deleted since), `not_found` (the number gone or another workspace's; the target not an active member here) | `PUT …/permissions` with flags added: the flags written, never a key; `grant_needed` is never answered (send and manage need no seal, and the kit refuses a raise of read); the snapshot is due too |
 | `item.flags_drop` | as the raise | as the raise | `last_reader` (the number, a deleted one included, would be left with no reader) | the flags `before` has and `after` has not are taken from the stored ones, so one raised since stays; a drop of read deletes every grant of the person on the number at every epoch, even when the flag was already gone; when Read goes or no flag is left (a drop of send or manage that takes the last one, with Read gone already, too: it deletes no grant), it ends whole (`access_lost`) every MCP connection of the person, metadata or content, and every AI integration they created that held the number, one holding other numbers too, and tells their readers after the commit (DS47, the platform's 0061); it runs on a deleted number of the workspace (DS21); a person with no membership row at all is `ran`, a suspended one's flags and grants go all the same (DS22) |
 | `item.access_remove` | as the raise | as the raise | `last_reader` | every flag false with the row kept, so a key shared later gives no read or send; every grant of the person on the number deleted, a key holder's without read too; the person's own MCP connections and AI integrations that held the number end whole, as a drop of read's (DS47); the number and the membership as the drop's (DS20) |
@@ -1862,8 +1881,8 @@ clean until its bounds pass:
 - `a contract ERROR in the last day: <class> at <time>`: one the leader
   recorded with an ERROR line (the `wappie` user cannot read the system
   journal). Its classes: `feed_silent`, `published_through_ahead`,
-  `document_invalid`, `kind_changed`, `round_incomplete`, `snapshot_parked`,
-  `snapshot_invalid`, `event_parked`, `events_refused`,
+  `document_invalid`, `kind_changed`, `answer_conflict`, `round_incomplete`,
+  `snapshot_parked`, `snapshot_invalid`, `event_parked`, `events_refused`,
   `event_actor_unknown`, and the settings part's `command_invalid`,
   `command_stuck`, `command_reset_loop`, `section_invalid`, `section_parked`,
   `result_parked`, `person_invalid`, and the entitlements part's
@@ -1950,7 +1969,8 @@ loaded; the contract is unavailable", "contract: secrets reload failed; the
 secrets loaded before stay in use", "contract: no feed page for a long time",
 "contract: published_through ahead of the clock; the last trusted one is
 kept", "contract: a document cannot be stored", "contract: workspace kind
-changed", "contract: held subs still have no document of this generation;
+changed", "contract: an answer differs from the stored document of its
+version", "contract: held subs still have no document of this generation;
 their PUTs fail", "contract: a workspace's snapshot is parked", "contract: a
 workspace's snapshot is not sent: Wappie would not send it", and the
 events' ([contract events](contract-events.md#outcomes-parks-and-releases)).
@@ -2040,7 +2060,7 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | peer checks | 1 minute | a socket that failed its peer checks gets no request |
 | hot path | 1 minute | a send's or a group act's background check, at most once per session, act and number (per connection and number for `mcp.send`) |
 | hot path bound | 5 seconds | one such background check, which reads the stored freshness only |
-| mode cache | 5 seconds | how long a process trusts the mode it read |
+| mode cache | 5 seconds | how long a process trusts the mode it read; past it, only while the read fails |
 | pace | 100 milliseconds | between two of the leader's calls, whichever they are: the round's PUTs, the sweep's DELETEs and the senders' calls take turns |
 | orphan | 15 minutes | a subscription of a sub Wappie does not hold, before the sweep |
 | sweep | 5 minutes | how often the sweep runs |

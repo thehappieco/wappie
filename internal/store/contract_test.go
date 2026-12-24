@@ -134,9 +134,9 @@ func TestContractState(t *testing.T) {
 	pool := pgtest.Fresh(t, migrate.Run)
 	ctx := context.Background()
 	c := store.NewContract(pool)
-	// The contract is on in every mode but off, the modes a later release
-	// adds included: none of them gates as off.
-	for mode, on := range map[string]bool{store.ContractOff: false, store.ContractObserve: true, "enforce": true} {
+	// The contract is on in every mode but off, one a later release adds
+	// included: none of them gates as off.
+	for mode, on := range map[string]bool{store.ContractOff: false, store.ContractObserve: true, store.ContractEnforce: true, "later": true} {
 		if (store.ContractState{Mode: mode}).On() != on {
 			t.Errorf("mode %s: on %v", mode, !on)
 		}

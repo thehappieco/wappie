@@ -89,7 +89,8 @@ type ContractNumber struct {
 	// not known), what its can_relink and HoldsAccount judge it by.
 	PN, LID string
 	// KeyHeld is Devices.KeyHeld's answer, read only for a live number
-	// logged out (false for any other): its can_relink.
+	// logged out, its can_relink, or paused for no reader, its can_resume
+	// (false for any other).
 	KeyHeld bool
 	// MoveRunning: a move out of the workspace ran when the section was
 	// measured (MoveHoldKey), the same for every row: its can_relink.
@@ -225,7 +226,7 @@ func numbersItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, out *Co
 			d.last_connected_at, d.paused_at, coalesce(d.paused_by_kind, ''),
 			CASE WHEN d.paused_by_kind IN ('person', 'key') THEN pi.sub END, d.current_epoch,
 			coalesce(d.pn, ''), coalesce(d.lid, ''),
-			CASE WHEN d.deleted_at IS NULL AND d.status = 'logged_out' THEN `+keyHeldSQL("d")+` ELSE false END
+			CASE WHEN d.deleted_at IS NULL AND (d.status = 'logged_out' OR d.pause_cause = 'no_reader') THEN `+keyHeldSQL("d")+` ELSE false END
 		FROM devices d LEFT JOIN platform_identities pi ON pi.user_id = d.paused_by_user
 		WHERE d.tenant_id = $1 AND (d.lid IS NOT NULL OR d.pn IS NOT NULL OR d.last_connected_at IS NOT NULL)
 		ORDER BY d.id LIMIT $2`, workspace, NumbersMaxItems+1)

@@ -90,6 +90,9 @@ func (r *Runner) Relink(ctx context.Context, run Run, item uuid.UUID, cmd Relink
 	case err != nil:
 		return store.ContractAct{}, err
 	}
+	// The attach and the recheck below read target.Seen: the actor must
+	// still be an owner or admin when they run.
+	target.Seen.Actor = run.User
 	act, err = r.Store.StartRelinkCommand(ctx, run.contract(), item, target.Seen, cmd.BasedOnSeq)
 	if err != nil || act.Result.Outcome != store.CommandInProgress {
 		return act, err

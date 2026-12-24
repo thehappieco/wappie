@@ -575,7 +575,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Kind == store.KindAI {
-		h.createAI(w, r, user, req)
+		h.createAI(w, r, session, user, req)
 		return
 	}
 	in, ok := checkCreate(w, req)
@@ -714,7 +714,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	if !h.fresh(ctx, w, actConnect, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale}) {
 		return
 	}
-	conn, err := h.Connections.Create(ctx, user.TenantID, user.ID, in)
+	conn, err := h.Connections.CreateInSession(ctx, user.TenantID, user.ID, session.ID, in)
 	if err != nil {
 		h.connectionError(w, err)
 		return
@@ -1136,6 +1136,9 @@ func (h *Handler) cimd(w http.ResponseWriter, r *http.Request) {
 // console knows.
 func (h *Handler) connectionError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, store.ErrNoSession):
+		// Ended between authenticate and the write.
+		fail(w, http.StatusUnauthorized, "unauthorized", "that session has expired")
 	case errors.Is(err, store.ErrMembershipForbidden):
 		fail(w, http.StatusForbidden, "not_authorized", "this action requires a workspace owner or an authorized administrator")
 	case errors.Is(err, store.ErrTooManyMCPConnections):

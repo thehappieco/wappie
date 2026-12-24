@@ -48,23 +48,25 @@ func newEnforceWorld(t *testing.T, pool *pgxpool.Pool) enforceWorld {
 	users := store.NewUsers(pool)
 	service := func(name string, provisional bool) uuid.UUID {
 		t.Helper()
-		var secret string
 		var inv store.Invitation
 		var err error
 		if provisional {
-			secret, inv, err = users.NewProvisionalServiceInvitation(ctx, w.tenant, w.owner)
+			_, inv, err = users.NewProvisionalServiceInvitation(ctx, w.tenant, w.owner)
 		} else {
-			secret, inv, err = users.NewMemberInvitation(ctx, w.tenant, w.owner, store.RoleService, "")
+			_, inv, err = users.NewMemberInvitation(ctx, w.tenant, w.owner, store.RoleService, "")
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		u, err := users.SignupService(ctx, secret, name, make([]byte, 32))
+		// As the release before 0057 signed a service up: SignupService now
+		// writes the inviter's own table too, which this schema has not.
+		u, err := users.CreateService(ctx, w.tenant, name, make([]byte, 32))
 		if err != nil {
 			t.Fatal(err)
 		}
 		var at time.Time
-		if err := pool.QueryRow(ctx, `SELECT created_at FROM invites WHERE id = $1`, inv.ID).Scan(&at); err != nil {
+		if err := pool.QueryRow(ctx, `UPDATE invites SET completed_at = now(), claimed_by = $2 WHERE id = $1 RETURNING created_at`,
+			inv.ID, u.ID).Scan(&at); err != nil {
 			t.Fatal(err)
 		}
 		w.invitedAt[u.ID] = at

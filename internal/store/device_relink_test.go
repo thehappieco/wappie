@@ -524,6 +524,84 @@ func TestRelinkRecheck(t *testing.T) {
 	}
 }
 
+// TestRelinkAsksItsPerson: a relink that names who started it goes on only
+// while they are an active owner or admin of the workspace: at each look
+// while it pairs, and at the attach, whose answer is the same when it
+// waited for the removal. One that names nobody asks nothing.
+func TestRelinkAsksItsPerson(t *testing.T) {
+	const remove = `DELETE FROM workspace_memberships WHERE user_id = $1`
+	for name, change := range map[string]string{
+		"removed":                  remove,
+		"no longer an admin":       `UPDATE workspace_memberships SET role = 'member' WHERE user_id = $1`,
+		"their membership stopped": `UPDATE workspace_memberships SET status = 'disabled' WHERE user_id = $1`,
+		"their membership expired": `UPDATE workspace_memberships SET expires_at = now() - interval '1 minute' WHERE user_id = $1`,
+		"their account stopped":    `UPDATE users SET status = 'disabled' WHERE id = $1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			w := newDelWorld(t)
+			sessionStore(t, w.pool)
+			admin := w.person(t, "admin", "admin")
+			device, id := w.loggedOutNumber(t, "Loja", "155501000801", "100000000000801")
+			linked := newLink(id)
+			w.putSession(t, linked.PN.String())
+			seen := w.seen(t, device)
+			nobody := seen
+			seen.Actor = admin
+			if err := w.devices.RelinkRecheck(ctx, w.tenant, device, seen, id); err != nil {
+				t.Fatalf("an admin's relink = %v", err)
+			}
+			w.execOne(t, change, admin)
+			if err := w.devices.RelinkState(ctx, w.tenant, device, seen); !errors.Is(err, store.ErrRelinkStateChanged) {
+				t.Fatalf("RelinkState = %v", err)
+			}
+			if err := w.devices.RelinkRecheck(ctx, w.tenant, device, seen, id); !errors.Is(err, store.ErrRelinkStateChanged) {
+				t.Fatalf("RelinkRecheck = %v", err)
+			}
+			if _, err := w.devices.AttachRelink(ctx, w.tenant, device, seen, linked); !errors.Is(err, store.ErrRelinkStateChanged) {
+				t.Fatalf("AttachRelink = %v", err)
+			}
+			if d, err := w.devices.Get(ctx, w.tenant.String(), device.String()); err != nil || d.Status != wa.StatusLoggedOut || d.Identity.PN != id.PN {
+				t.Fatalf("a refused attach changed the number: %+v %v", d, err)
+			}
+			if _, err := w.devices.AttachRelink(ctx, w.tenant, device, nobody, linked); err != nil {
+				t.Fatalf("a relink that names nobody = %v", err)
+			}
+		})
+	}
+
+	t.Run("removed while the attach waits", func(t *testing.T) {
+		ctx := context.Background()
+		w := newDelWorld(t)
+		sessionStore(t, w.pool)
+		admin := w.person(t, "admin", "admin")
+		device, id := w.loggedOutNumber(t, "Loja", "155501000802", "100000000000802")
+		linked := newLink(id)
+		w.putSession(t, linked.PN.String())
+		seen := w.seen(t, device)
+		seen.Actor = admin
+		removal, pid := w.blockWorkspace(t)
+		if _, err := removal.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, w.tenant.String()); err != nil {
+			t.Fatal(err)
+		}
+		if tag, err := removal.Exec(ctx, remove, admin); err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("the removal: %v %v", tag, err)
+		}
+		attached := make(chan error, 1)
+		go func() {
+			_, err := w.devices.AttachRelink(ctx, w.tenant, device, seen, linked)
+			attached <- err
+		}()
+		waitBlocked(t, w, pid, 1)
+		if err := removal.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-attached; !errors.Is(err, store.ErrRelinkStateChanged) {
+			t.Fatalf("the attach = %v", err)
+		}
+	})
+}
+
 // A stop keeps a logged-out or banned status: the number stays one to link
 // again, not one that reads as merely offline.
 func TestMarkPausedOfflineKeepsTerminal(t *testing.T) {

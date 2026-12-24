@@ -172,6 +172,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 				"contract: published_through ahead of the clock; the last trusted one is kept",
 				"contract: a document cannot be stored",
 				"contract: workspace kind changed",
+				"contract: could not read the contract's state",
 				"contract: the platform's generation changed: every sub is subscribed again and the feed read from 0",
 				"contract observe: matches",
 				"contract observe: differences",
@@ -599,7 +600,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 		says("deployment.md", "contract never observed but a secret is installed")
 		for _, class := range []string{store.ContractErrorFeedSilent, store.ContractErrorPublishedAhead, store.ContractErrorDocumentInvalid,
-			store.ContractErrorKindChanged, store.ContractErrorRoundIncomplete, store.ContractErrorSnapshotParked,
+			store.ContractErrorKindChanged, store.ContractErrorAnswerConflict, store.ContractErrorRoundIncomplete, store.ContractErrorSnapshotParked,
 			store.ContractErrorSnapshotInvalid, store.ContractErrorEventParked, store.ContractErrorEventsRefused, store.ContractErrorEventActor,
 			store.ContractErrorCommandInvalid, store.ContractErrorCommandStuck, store.ContractErrorSectionInvalid,
 			store.ContractErrorSectionParked, store.ContractErrorResultParked, store.ContractErrorEntFeedSilent,
