@@ -1481,7 +1481,53 @@ invitation there would add someone the platform does not know.
   ([rolling back below 0051](deployment.md#rolling-back-below-0051)).
 - Personal workspaces and teams no document names are unchanged.
 - `contract status` prints the pending person invitations of each team
-  here, `open` or `paused (a platform team)`.
+  here, `open` or `paused (a platform team)`: how each stands below
+  `enforce`. At `enforce` every one of them is refused, whatever it prints.
+- At `enforce` the answer is `managed_elsewhere` instead, in every
+  workspace ([below](#members-names-and-workspaces-at-enforce)).
+
+## Members, names and workspaces at enforce
+
+With the mode at `enforce` the platform decides who is in a workspace it
+names, their roles and its name, so these acts answer
+`409 managed_elsewhere` ("The Happie Co's console manages this workspace's
+name, people and invitations; make this change there"). Nothing is written,
+no code is spent and no step-up is asked. At `off` and `observe` none of
+this binds.
+
+- **In a workspace a document names** (a `contract_workspaces` row, team or
+  personal), for every account: a person's role or status
+  (`PUT /v1/auth/workspaces/members/{id}`, one that changes nothing
+  included), a person's removal, either with `strand_deleted` whoever it
+  names, and the workspace's name and avatar
+  (`PUT /v1/auth/workspaces/current`). The members list answers with no
+  `strand_override`. In a workspace no document names these work as before,
+  for clean-up.
+- **In every workspace, named or not:** issuing, regenerating or revealing
+  a person's invitation, accepting one, an invited sign-up, and creating a
+  workspace (`POST /v1/auth/workspaces`). A pending code stays unspent and
+  can still be revoked.
+- **The operator's commands:** `whatserverd invite` for a person ("invite:
+  people join through The Happie Co's console (a service invitation still
+  works: -role service)") and `whatserverd bootstrap` ("bootstrap:
+  workspaces come from The Happie Co while the contract is at enforce;
+  create it there"), which also refuses when it cannot read the mode.
+- **Service accounts stay Wappie's:** they are invited, registered,
+  disabled and removed as before. So are numbers and their permissions, and
+  a person's own profile.
+- **`GET /v1/auth/workspaces`** says `"managed": true` for each workspace
+  the first point covers. The member is absent otherwise, in every other
+  mode too.
+- **The mode is read under the workspace's lock**, so a change that races
+  the switch is either refused or committed before the first pass over that
+  workspace, which corrects the members, their roles and a team's name. The
+  documents carry no avatar and no personal workspace's name to apply, so
+  one of those saved in that moment stays.
+
+Back at `observe` all of it works again, but person invitations into
+recorded teams, which are `invitations_paused` as before. In the hosted
+build a platform account's own new workspaces and person invitations answer
+`managed_elsewhere` in every mode (DS53 in [decisions](decisions.md)).
 
 ## The owners' acts
 
@@ -1491,8 +1537,10 @@ events above (spec 9.1):
 - **The strand override** ([workspaces](workspaces.md#phase-2-membership-management-and-live-revocation)):
   an owner may remove or disable the last key holder of a deleted number
   anyway (`strand_deleted`), only where the platform mails the other
-  owners: while the contract is on, in a recorded team that is not closed.
-  Anywhere else the flag changes nothing. Each number stranded writes an
+  owners: at `observe`, in a recorded team that is not closed. At `enforce`
+  it is `managed_elsewhere` in every recorded workspace
+  ([above](#members-names-and-workspaces-at-enforce)). Anywhere else the
+  flag changes nothing. Each number stranded writes an
   `item.stranded` event and the other owners' `number_stranded` notice.
 - **A move to Personal** stays the team's only owner's, when nobody else
   has access to the number (decision 0043). Its `item.moved_out` mails the
@@ -2052,11 +2100,6 @@ Nothing below ships in this release:
   one held until the platform's generation is confirmed), a disable
   (suspend, keys kept), a session or credential revocation, a team's closure
   and rename, an account's closing;
-- `409 managed_elsewhere` for member changes, accept-invite and the
-  last-owner checks in platform teams, in place of `invitations_paused`.
-  A platform account's workspace creation and person invitations already
-  answer it in the hosted build (DS53 in [decisions](decisions.md)), in
-  every mode;
 - the freshness refusals made binding, the hot paths given a synchronous
   GET, and the mover's owner count of 1 checked beside the local one;
 - the reconciliation of the pilot's team and the retirement of the teams no

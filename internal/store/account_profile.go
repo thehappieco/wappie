@@ -89,6 +89,11 @@ func (u *Users) UpdateProfile(ctx context.Context, id uuid.UUID, name, avatar st
 	})
 	return out, err
 }
+
+// CreateWorkspace makes a team with user as its owner. At enforce every
+// workspace comes from the platform (ErrManagedElsewhere), for any account;
+// there is no row to lock, so one made as the contract switches is a team
+// no document names.
 func (u *Users) CreateWorkspace(ctx context.Context, user User, name, avatar string) (Workspace, error) {
 	name = strings.TrimSpace(name)
 	if !validProfileName(name, true) {
@@ -117,6 +122,13 @@ func (u *Users) CreateWorkspace(ctx context.Context, user User, name, avatar str
 		}
 		if !active {
 			return ErrMembershipForbidden
+		}
+		managed, e := peopleManagedTx(ctx, tx)
+		if e != nil {
+			return e
+		}
+		if managed {
+			return ErrManagedElsewhere
 		}
 		if e = tx.QueryRow(ctx, `INSERT INTO tenants(name,avatar,kind) VALUES($1,$2,'team') RETURNING id,created_at`, name, avatar).Scan(&out.ID, &out.CreatedAt); e != nil {
 			return e

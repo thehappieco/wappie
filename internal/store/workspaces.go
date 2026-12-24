@@ -22,6 +22,10 @@ type Workspace struct {
 	// Present on directory responses only. This counts visible devices rather
 	// than subscriptions or implicit permission to read their archives.
 	DeviceCount *int64 `json:"device_count,omitempty"`
+	// Managed, on directory responses only, says that the platform decides
+	// this workspace's members, roles and name (managedTx): true at enforce,
+	// absent otherwise.
+	Managed bool `json:"managed,omitempty"`
 }
 
 // Workspaces returns only this identity's active memberships. Suspended spaces
@@ -54,7 +58,8 @@ func (u *Users) workspaces(ctx context.Context, userID uuid.UUID, withCounts boo
 	if _, err = tx.Exec(ctx, `SELECT set_config('app.user_id', $1, true)`, userID.String()); err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(ctx, `SELECT t.id, t.name, t.avatar, m.role, t.status, m.created_at, t.kind
+	rows, err := tx.Query(ctx, `SELECT t.id, t.name, t.avatar, m.role, t.status, m.created_at, t.kind,
+		(`+managedFrom+`t.id`+managedTo+`)
 		FROM workspace_memberships m JOIN tenants t ON t.id = m.tenant_id
 		WHERE m.user_id = $1 AND m.status = 'active' ORDER BY m.created_at, t.id`, userID)
 	if err != nil {
@@ -63,7 +68,7 @@ func (u *Users) workspaces(ctx context.Context, userID uuid.UUID, withCounts boo
 	out := []Workspace{}
 	for rows.Next() {
 		var w Workspace
-		if err := rows.Scan(&w.ID, &w.Name, &w.Avatar, &w.Role, &w.Status, &w.CreatedAt, &w.Kind); err != nil {
+		if err := rows.Scan(&w.ID, &w.Name, &w.Avatar, &w.Role, &w.Status, &w.CreatedAt, &w.Kind, &w.Managed); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -104,7 +109,8 @@ func (u *Users) workspaces(ctx context.Context, userID uuid.UUID, withCounts boo
 
 // AcceptWorkspaceInvite joins an existing identity to a space without creating
 // keys or granting access to any device. Validation, insertion and consumption
-// are atomic; an invalid recipient or a duplicate membership does not spend it.
+// are atomic; an invalid recipient or a duplicate membership does not spend it,
+// nor does a refusal of person invitations (invitationsPausedTx).
 func (u *Users) AcceptWorkspaceInvite(ctx context.Context, user User, secret string) (uuid.UUID, error) {
 	if user.Role == RoleService {
 		return uuid.Nil, ErrInviteInvalid

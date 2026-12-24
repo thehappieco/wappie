@@ -244,6 +244,9 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 				"settings: off with it",
 				"invite: this team's people join through The Happie Co; person invitations are paused here " +
 					"until Wappie applies the platform's members (a service invitation still works: -role service)",
+				"The Happie Co's console manages this workspace's name, people and invitations; make this change there",
+				"invite: people join through The Happie Co's console (a service invitation still works: -role service)",
+				"bootstrap: workspaces come from The Happie Co while the contract is at enforce; create it there",
 			},
 			"contract-events.md": {
 				"contract: an event's actor has no platform sub; it is sent with actor null",
@@ -264,7 +267,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			},
 			"accounts-workspaces.md": {
 				"people join this team through The Happie Co; person invitations are paused here until Wappie applies the platform's members",
-				"The Happie Co's console manages this account's workspaces and members; create workspaces and invite people there",
+				"The Happie Co's console manages this workspace's name, people and invitations; make this change there",
 			},
 		} {
 			for _, line := range lines {

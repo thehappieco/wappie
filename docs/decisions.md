@@ -3322,8 +3322,8 @@ The rule, in core:
   account is the platform's and nothing changes. It does not depend on the
   contract's mode.
 - `POST /v1/auth/workspaces` answers `409 managed_elsewhere` ("The Happie
-  Co's console manages this account's workspaces and members; create
-  workspaces and invite people there") before anything is read or written.
+  Co's console manages this workspace's name, people and invitations; make
+  this change there") before anything is read or written.
 - `POST /v1/auth/workspaces/invites` for a person (owner, admin or member)
   answers the same, and so does `POST .../invites/{id}/regenerate` of a
   person's invitation, which would issue a new code; the old code is not

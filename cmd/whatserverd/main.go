@@ -1360,7 +1360,8 @@ func issueKey(args []string) error {
 	return nil
 }
 
-// bootstrap creates a tenant and prints an API key.
+// bootstrap creates a tenant and prints an API key. Refused with the
+// contract at enforce, or when its state cannot be read.
 func bootstrap(args []string) error {
 	fs := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
 	name := fs.String("tenant", "", "tenant name (required)")
@@ -1382,6 +1383,17 @@ func bootstrap(args []string) error {
 		return err
 	}
 	defer closeAll()
+
+	// At enforce workspaces come from the platform. There is no row to lock:
+	// a tenant made as the contract switches is one no document names, which
+	// "whatserverd tenants" shows.
+	contract, err := store.NewContract(a.pools.API).State(ctx)
+	if err != nil {
+		return fmt.Errorf("bootstrap: read the contract's state: %w", err)
+	}
+	if contract.Enforcing() {
+		return errors.New("bootstrap: workspaces come from The Happie Co while the contract is at enforce; create it there")
+	}
 
 	// Names are not unique — two real companies may share one — but creating a
 	// second tenant with the same name is almost always a mistake reaching for

@@ -131,8 +131,19 @@ func (h *Handler) updateMember(w http.ResponseWriter, r *http.Request) {
 // step-up. The store checks the live role again under the workspace's
 // lock, and lets the override through only where the platform will mail
 // the other owners; elsewhere it answers last_reader_of_deleted, as
-// without the flag.
+// without the flag. Where the platform manages the members nobody is asked
+// for a step-up: managed_elsewhere comes first, and the store decides that
+// again under the lock too.
 func (h *Handler) strandOverride(w http.ResponseWriter, r *http.Request, session store.Session, user store.User) bool {
+	managed, err := h.Users.MembersManaged(r.Context(), user.TenantID)
+	if err != nil {
+		h.memberError(w, err)
+		return false
+	}
+	if managed {
+		managedElsewhere(w)
+		return false
+	}
 	if user.Role != "owner" {
 		h.memberError(w, store.ErrOwnerOnly)
 		return false
