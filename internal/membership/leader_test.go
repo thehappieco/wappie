@@ -909,17 +909,18 @@ func TestObserveChangesNothing(t *testing.T) {
 	// Wappie's own: the two teams with the platform's ids; the person an
 	// admin of the first, a disabled member of the second; an unlinked
 	// colleague in the first; a number of the first the person reads, with
-	// a key; and, from an hour ago (before the revocation times below) and
-	// from ten minutes ago (after them), a session, a key, an MCP
-	// connection, an AI connection and a standing service account each.
+	// a key; and, from an hour ago (before the revocation times below) in
+	// the first and from ten minutes ago (after them) in the second, a
+	// session, a key, an MCP connection, an AI connection and a standing
+	// service account each. What the older session made in its own team
+	// since would count too.
 	w.localTeam(t, two, "Equipe Dois", member{user, "admin", "active"})
 	w.localTeam(t, three, "Equipe Tres", member{user, "member", "disabled"})
 	colleague := w.localPerson(t)
 	w.localTeam(t, two, "", member{colleague, "member", "active"})
 	w.reader(t, two, user)
-	for _, at := range []time.Time{dbNow(t, w.pool, "-1 hour"), dbNow(t, w.pool, "-10 minutes")} {
-		w.credentials(t, two, user, at)
-	}
+	w.credentials(t, two, user, dbNow(t, w.pool, "-1 hour"))
+	w.credentials(t, three, user, dbNow(t, w.pool, "-10 minutes"))
 	before := w.dump(t)
 
 	logs := &membershiptest.Logs{}
@@ -1086,6 +1087,8 @@ func (w *world) credentials(t *testing.T, tenant, user uuid.UUID, at time.Time) 
 	}
 	w.exec(ctx, t, `INSERT INTO invites (invite_id, tenant_id, role, created_by, expires_at, claimed_by, claimed_at, completed_at, created_at)
 		VALUES ($1, $2, 'service', $3, $4::timestamptz + interval '1 day', $5, $4, $4, $4)`, random(t, 32), tenant, user, at, service)
+	w.exec(ctx, t, `INSERT INTO contract_service_inviters (tenant_id, user_id, invited_by, invited_at, known_by) VALUES ($1, $2, $3, $4, 'signup')`,
+		tenant, service, user, at)
 }
 
 type member struct {

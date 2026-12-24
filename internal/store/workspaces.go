@@ -136,7 +136,7 @@ func (u *Users) AcceptWorkspaceInvite(ctx context.Context, user User, secret str
 		}
 		tag, e := tx.Exec(ctx, `INSERT INTO workspace_memberships(tenant_id,user_id,role) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, tenant, user.ID, inv.Role)
 		if e != nil {
-			return e
+			return membershipHeld(e)
 		}
 		if tag.RowsAffected() == 0 {
 			return ErrInviteInvalid

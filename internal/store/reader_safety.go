@@ -46,13 +46,36 @@ func requireRemainingReader(ctx context.Context, tx pgx.Tx, tenant, target uuid.
 	return nil
 }
 
+// lastHoldersSQL is every (device_id, user_id) of workspace $1 whose key is
+// the number's last recoverable one: the database's sole_key_holders
+// (0051), the rule the contract's snapshot lists as protected, and those a
+// kept service account alone backs. The snapshot counts such an account
+// (other_backups), but nobody can open anything with it: it has no API key
+// and gets none.
+const lastHoldersSQL = `(SELECT device_id, user_id FROM sole_key_holders($1)
+	UNION SELECT g.device_id, g.user_id
+	  FROM contract_kept_services s
+	  JOIN device_key_grants sg ON sg.tenant_id = s.tenant_id AND sg.user_id = s.user_id
+	  JOIN device_key_grants g ON g.tenant_id = sg.tenant_id AND g.device_id = sg.device_id AND g.epoch = sg.epoch AND g.user_id <> sg.user_id
+	  JOIN device_archive_keys k ON k.device_id = g.device_id AND k.epoch = g.epoch AND k.retired_at IS NULL
+	  JOIN workspace_memberships m ON m.tenant_id = g.tenant_id AND m.user_id = g.user_id AND m.status = 'active' AND m.expires_at IS NULL
+	 WHERE s.tenant_id = $1
+	   AND NOT EXISTS (SELECT 1 FROM mcp_connections c WHERE c.service_user_id = g.user_id)
+	   AND NOT EXISTS (
+		SELECT 1 FROM device_key_grants b
+		  JOIN workspace_memberships bm ON bm.tenant_id = b.tenant_id AND bm.user_id = b.user_id AND bm.status = 'active' AND bm.expires_at IS NULL
+		  JOIN users bu ON bu.id = bm.user_id AND bu.status = 'active'
+		  JOIN device_permissions bp ON bp.tenant_id = b.tenant_id AND bp.device_id = b.device_id AND bp.user_id = b.user_id AND bp.can_read
+		 WHERE b.tenant_id = g.tenant_id AND b.device_id = g.device_id AND b.epoch = g.epoch AND b.user_id <> g.user_id
+		   AND NOT EXISTS (SELECT 1 FROM mcp_connections c WHERE c.service_user_id = b.user_id)
+		   AND NOT EXISTS (SELECT 1 FROM contract_kept_services bs WHERE bs.tenant_id = b.tenant_id AND bs.user_id = b.user_id)))`
+
 // strandedDevicesTx is every number whose last recoverable envelope target
-// holds, by requireRemainingReader's predicate, which is the database's
-// sole_key_holders (0051): the same rule the contract's snapshot lists as
-// protected. It never joins devices, so a deleted number keeps protecting
-// its last key holder until its purge, as a live one does.
+// holds, by requireRemainingReader's predicate (lastHoldersSQL). It never
+// joins devices, so a deleted number keeps protecting its last key holder
+// until its purge, as a live one does.
 func strandedDevicesTx(ctx context.Context, tx pgx.Tx, tenant, target uuid.UUID, device *uuid.UUID) ([]uuid.UUID, error) {
-	rows, err := tx.Query(ctx, `SELECT device_id FROM sole_key_holders($1)
+	rows, err := tx.Query(ctx, `SELECT device_id FROM `+lastHoldersSQL+` h
 		WHERE user_id = $2 AND ($3::uuid IS NULL OR device_id = $3)
 		ORDER BY device_id`, tenant, target, device)
 	if err != nil {
@@ -133,8 +156,9 @@ func (e *ErrLastReaderOfDeleted) Error() string {
 	return "store: this person holds the last key of a deleted number that is not purged yet"
 }
 
-// strandCheckTx refuses removing or disabling target when that would strand
-// a number: ErrLastDeviceReader when any of them is live, as 0032 always
+// strandCheckTx refuses removing or disabling target when it is a kept
+// service account (ErrServiceKept), or when that would strand a number:
+// ErrLastDeviceReader when any of them is live, as 0032 always
 // did, and ErrLastReaderOfDeleted, naming them for an owner, when they are
 // all deleted. With override, an owner's strand override that the gate
 // lets through (UpdateMemberStrandDeleted, RemoveMemberStrandDeleted),
@@ -142,6 +166,9 @@ func (e *ErrLastReaderOfDeleted) Error() string {
 // strandTx to record, and the act goes on. A live number is never
 // overridden.
 func strandCheckTx(ctx context.Context, tx pgx.Tx, tenant, target uuid.UUID, actorRole string, override bool) ([]DeletedNumberRef, error) {
+	if err := refuseKeptTx(ctx, tx, tenant, target); err != nil {
+		return nil, err
+	}
 	doomed, err := strandedDevicesTx(ctx, tx, tenant, target, nil)
 	if err != nil || len(doomed) == 0 {
 		return nil, err

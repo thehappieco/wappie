@@ -302,6 +302,10 @@ func (s *session) handleAPIKeyCreate(ctx context.Context, f Frame) {
 		s.replyError(f.ReqID, ErrCodeUnauthorized, "that session has expired")
 		return
 	}
+	if errors.Is(err, store.ErrServiceKept) {
+		s.replyError(f.ReqID, ErrCodeConflict, serviceKept)
+		return
+	}
 	if errors.Is(err, store.ErrInvalidKeyDevices) {
 		s.replyError(f.ReqID, ErrCodeBadRequest, "device_ids must select distinct devices in this workspace")
 		return
@@ -482,6 +486,10 @@ func (s *session) handleGrantAdd(ctx context.Context, f Frame) {
 			s.replyError(f.ReqID, ErrCodeNotFound, "this number is no longer in this workspace")
 			return
 		}
+		if errors.Is(err, store.ErrServiceKept) {
+			s.replyError(f.ReqID, ErrCodeConflict, serviceKept)
+			return
+		}
 		if errors.Is(err, store.ErrConnectionAccountGrant) {
 			// An assistant connection's own account: only what it was
 			// consented to (DS48).
@@ -497,6 +505,10 @@ func (s *session) handleGrantAdd(ctx context.Context, f Frame) {
 		"device", dev.ID, "to", req.UserID, "by", who.email, "epoch", epoch)
 	s.replyReaders(ctx, f.ReqID, tenantUUID, deviceUUID, dev.ID)
 }
+
+// serviceKept answers a new key, a grant or a revoke for a service account
+// kept only for its keys, which the server's operator alone ends.
+const serviceKept = "this service account is kept only for the keys of its numbers; ask the server's operator to end it"
 
 // archiveKeyChanged is grant.add's conflict for a grant sealed with a key
 // the number no longer has.
@@ -539,6 +551,10 @@ func (s *session) handleGrantRevoke(ctx context.Context, f Frame) {
 	if err != nil {
 		if errors.Is(err, store.ErrLastDeviceReader) {
 			s.replyError(f.ReqID, ErrCodeLastDeviceReader, "give another active member read access to this number before removing its last reader")
+			return
+		}
+		if errors.Is(err, store.ErrServiceKept) {
+			s.replyError(f.ReqID, ErrCodeConflict, serviceKept)
 			return
 		}
 		// The role read again under the workspace's lock (DS48): an admin

@@ -162,7 +162,7 @@ func (u *Users) Members(ctx context.Context, tenant, actor uuid.UUID) ([]Member,
 
 // memberStrandsTx is, for each member of the workspace whose removal or
 // disable strandCheckTx would refuse with ErrLastReaderOfDeleted, the
-// deleted numbers it names: one sole_key_holders read, classified with
+// deleted numbers it names: one read of lastHoldersSQL, classified with
 // the quarantine scope open as strandCheckTx classifies one member's. A
 // member who would strand a live number, or one this workspace cannot see
 // (failing closed, as there), is left out: that act is
@@ -173,7 +173,7 @@ func memberStrandsTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) (map[uuid
 	err := withQuarantine(ctx, tx, func() error {
 		rows, err := tx.Query(ctx, `SELECT h.user_id, h.device_id, d.id IS NOT NULL AND d.deleted_at IS NOT NULL,
 			coalesce(d.label, ''), coalesce(d.push_name, ''), coalesce(d.pn, ''), d.purge_after
-			FROM sole_key_holders($1) h LEFT JOIN devices d ON d.id = h.device_id
+			FROM `+lastHoldersSQL+` h LEFT JOIN devices d ON d.id = h.device_id
 			ORDER BY h.user_id, h.device_id`, tenant)
 		if err != nil {
 			return err

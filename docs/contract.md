@@ -501,7 +501,7 @@ difference as a group `d1`, `d2`, … of ids, roles, statuses and counts.
 | `team_closed` | the platform's team is closed and Wappie's is not |
 | `name` | the platform's team has another name (never logged) |
 | `sessions_would_end` | live sessions that began before the document's `sessions_revoked_at` |
-| `credentials_would_stop` | API keys, connections and standing service accounts created before its `credentials_revoked_at` |
+| `credentials_would_stop` | what enforce ends at its `credentials_revoked_at`: API keys, connections, saved AI keys, pending invitations and standing service accounts made before it, or after it by a session that began before it |
 | `unnamed_tenant` | (`contract diff` only) a team here that no document names |
 
 ```
@@ -2094,14 +2094,171 @@ SHARE`, behind a purge's `FOR UPDATE`), then its `item_events` rows in
 
 ## What enforce adds
 
-Nothing below ships in this release:
+The engine that applies the documents is in the code (`internal/store`,
+DS61 in [decisions](decisions.md)), and nothing calls it yet: no pass
+runs it, no command switches to enforce, and every apply refuses in any
+other mode with nothing written.
 
-- applying the documents: memberships and roles, a removal (a stranding
-  one held until the platform's generation is confirmed), a disable
-  (suspend, keys kept), a session or credential revocation, a team's closure
-  and rename, an account's closing;
-- the freshness refusals made binding, the hot paths given a synchronous
-  GET, and the mover's owner count of 1 checked beside the local one;
+### Applying the documents
+
+What a stored document of the current generation says of one person is
+made so in one transaction per account:
+
+- a team it lists that Wappie lacks is created, with the platform's id and
+  name; the person is in each listed team with the document's role, active.
+  A demotion ends their sessions there and expires the invitations they
+  made, the last owner's too;
+- their membership in a recorded workspace it does not list goes, with
+  every effect of a removal and their saved AI keys there; for a closed
+  account, in every team. Never their personal workspace, a service
+  account's place or a membership with a deadline;
+- a team's name follows the document at the highest `wversion`, and its
+  closure suspends it; open again it is active only if the contract
+  suspended it. A personal workspace is never renamed. The document that
+  raised a team's `wversion` may be replaced before it is applied: while
+  the documents that list the team are all older, `applied_wversion` stays
+  at theirs and the team stays pending, so the name is not lost.
+
+Nothing is applied from an absence: no document, one of another
+generation, or one that does not name exactly one personal workspace,
+first, changes nobody. No freshness is asked: a stored removal applies
+however old it is.
+
+A document applies whole but for what must wait, which
+`contract_accounts.apply_held` names and the next pass takes again:
+
+| `apply_held` | What waits |
+|---|---|
+| `workspace_moving` | the change in a workspace a number is moving out of |
+| `workspace_busy` | the change in a workspace whose row another transaction keeps |
+| `return_unsettled` | the return of a held person in a generation that is not settled |
+| `no_tenant` | a listed team with no workspace here yet |
+| `enable_unproven` | an account the document makes active without the disable Wappie saw |
+| `personal_mismatch` | the personal workspace, when the document names another than the local one |
+
+An apply holds the contract's state while it runs, and storing a document
+waits for it, so its waits are short: 500 milliseconds for a workspace's
+row, then it does without that workspace; 2 seconds for any other lock and
+10 seconds in all, then it writes nothing and the next pass tries again. An
+operator's command waits 5 seconds for a lock.
+
+### Suspension, recovery and closing
+
+- **`status` other than `active`** disables the person as the contract's
+  (`users.disabled_by`). Every session, API key, assistant, AI connection
+  and pending invitation of theirs ends, in every workspace. Memberships,
+  flags and key envelopes stay: they still count as a holder of their
+  numbers, and nothing is held for a suspension.
+- **`active`** enables the person only if the contract disabled them, and
+  only when the document carries the latest `disabled_at` Wappie saw or a
+  later one: one of a platform restored to before the disable has none, and
+  waits (`enable_unproven`). Nothing that ended comes back. An operator's
+  own disable is never lifted. A disable and an enable between two passes
+  still end what the person began or made before that disable.
+- **`sessions_revoked_at`** ends each session whose family began before it,
+  and nothing else.
+- **`credentials_revoked_at`** (a recovery) ends, beside that, what the
+  person made before it: API keys, assistants, AI connections (reason
+  `credentials_revoked`), saved AI keys, pending invitations, and the
+  standing service accounts they invited. Something made after it counts
+  too when a session of theirs from before it was alive in that workspace
+  then: such a session goes on making things until the recovery is applied.
+  Who invited a service account is kept for as long as the account
+  (`contract_service_inviters`), and not only while its invitation is.
+- **`closed`** suspends the person, takes them out of every team and
+  records the closing once (`contract_closings`). Nothing else happens to
+  it in this release: their personal workspace, its numbers and the person
+  stay. Any other status deletes the record.
+
+In a workspace the pass had to leave (`workspace_busy`,
+`workspace_moving`), sessions and API keys end all the same, a
+connection's key included; only a key whose row another transaction holds
+at that moment, as a move does with those of its person, waits too. The
+rest waits, and the revocation time is not marked applied until all of it
+is done.
+
+A person removed by the console keeps their saved AI keys there. When a
+document puts them back, those made before the latest
+`credentials_revoked_at` end with the return, as a recovery's.
+
+**A service account a recovery stops** loses every API key acting as it.
+It is then removed, unless it holds the key of a number and epoch, a
+deleted number's too, that no active person holds with Read. Such a one is
+**kept**: a member with its key envelopes and Read alone, no key and no way
+to get one, and no new number (`contract_kept_services`). It counts in the
+item's `other_backups`, but not for Wappie's own refusals: nobody opens
+anything with it, so the last person beside it is the number's last reader
+(`last_device_reader`). Nothing removes it by itself, and the console
+cannot either: a removal, a disable, a revoked key and any change of its
+flags answer 409 `service_kept` (`conflict` on the socket). An operator
+ends it, and is refused while a key it keeps has no active person. A row
+that says one has it proves nothing, so a person first opens an old message
+of each number.
+
+**The recovery's notice.** What a recovery ended is stored for its person,
+in counts only (`contract_person_notices`, kind `credentials_revoked`):
+sessions, API keys (the stopped service accounts' included), assistants,
+AI connections, saved AI keys, service accounts removed and kept, and
+invitations. A recovery that ended nothing stores none. One not seen yet
+takes the next one's counts, and its version rises. It is **stored and not
+sent**: the person's document does not carry it, or say it is missing.
+Housekeeping deletes it 30 days after it was seen.
+
+**Orphans.** A sweep revokes the API keys acting as a service account with
+no membership in the workspace (`orphan_service`), and deletes the key
+envelopes and empties the saved AI keys it still has there, one workspace
+at a time. It never touches a person, nor an account that nothing shows to
+be a service. The envelopes of a number, deleted or not, that no active
+person holds with Read stay, and each sweep reports how many numbers they
+are (`orphan_last_key`), for an operator.
+
+An operator can lift a suspension, whoever made it, or make a document's
+their own so that no document lifts it; the same of a closed team. At
+enforce a lift is refused while the document still asks for the
+suspension.
+
+### Held removals
+
+A removal is never refused for what it leaves behind. The person goes at
+once, and their key envelopes and flags in the workspace are kept aside,
+sealed, in a hold (`contract_holds`), when:
+
+- a number, live or deleted, would be left with no person able to read it
+  (`strands`): a service account's key is no person's;
+- the team would have no active owner (`last_owner`);
+- the generation is not settled (`unsettled`): not confirmed, or its dry
+  run not read by an operator. An operator's own removal never is.
+
+A held person is not a member, reader, key holder or backup anywhere, and
+no other way in works while the hold is open. The numbers go on capturing.
+For each number stranded, `item.stranded` is recorded with the removal,
+once, by the app, with no cause; the team's other active owners get a
+`number_stranded` notice of a deleted one. A hold's end sends nothing.
+
+A hold ends as:
+
+- `returned`: a settled document lists the person again, or an operator
+  lifts it. Every envelope and flag is back as it was. At enforce a lift
+  needs the document to list the person, and gives its role; at `observe`
+  and `off` it gives back the role they had;
+- `released`: an operator deletes the keys for good. It needs a confirmed
+  generation (at enforce, a settled one), a signed answer of the platform
+  newer than the hold and at most 5 minutes old that is the stored document
+  and leaves the person out, and the right count of the numbers that become
+  unreadable. A live number nobody can read any more, and whose current key
+  no other open hold keeps, stops, with the cause `no_reader`;
+- `gone`: no key was left to keep. The pass ends such a hold by itself once
+  the generation is settled, but never the last owner's.
+
+Nothing deletes a held key by itself, but its number's purge: another
+person's row for the key proves nothing. An ended hold's row, ids and
+counts only, is deleted after 13 months. Each command that changed
+something records who ran it (`contract_operator_acts`).
+
+### Not in this release
+
+- a closed account's confirmation, and the purge of its personal workspace;
+- the recovery's notice in the person's document;
 - the reconciliation of the pilot's team and the retirement of the teams no
   document names.
 

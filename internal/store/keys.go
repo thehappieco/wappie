@@ -403,7 +403,8 @@ func (k *Keys) PutGrant(ctx context.Context, g Grant, grantedBy *uuid.UUID) erro
 }
 
 // CheckGrant runs PutGrant's checks of user on device and writes nothing:
-// ErrNotFound for an account that is not an active, unexpired member, and
+// ErrNotFound for an account that is not an active, unexpired member,
+// ErrServiceKept for a service account kept only for its keys, and
 // ErrConnectionAccountGrant for a live connection's own account on a
 // number its consent does not cover. device-key asks it of every account
 // before it makes the number's key, so a refusal leaves no key that
@@ -434,13 +435,20 @@ func (k *Keys) ArchiveKeyFingerprintAt(ctx context.Context, tenant, device uuid.
 
 // grantableTx is PutGrant's checks of user on device.
 func grantableTx(ctx context.Context, tx pgx.Tx, tenant, device, user uuid.UUID) error {
-	var member uuid.UUID
-	if err := tx.QueryRow(ctx, `SELECT m.user_id FROM workspace_memberships m JOIN users u ON u.id=m.user_id
-		WHERE m.tenant_id=$1 AND m.user_id=$2 AND m.status='active' AND u.status='active' AND (m.expires_at IS NULL OR m.expires_at > now()) FOR SHARE OF m`, tenant, user).Scan(&member); err != nil {
+	var role string
+	if err := tx.QueryRow(ctx, `SELECT m.role FROM workspace_memberships m JOIN users u ON u.id=m.user_id
+		WHERE m.tenant_id=$1 AND m.user_id=$2 AND m.status='active' AND u.status='active' AND (m.expires_at IS NULL OR m.expires_at > now()) FOR SHARE OF m`, tenant, user).Scan(&role); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		return err
+	}
+	if role == RoleService {
+		if kept, err := keptServiceTx(ctx, tx, tenant, user); err != nil {
+			return err
+		} else if kept {
+			return ErrServiceKept
+		}
 	}
 	return connectionAccountTakesTx(ctx, tx, tenant, user, device)
 }
@@ -550,7 +558,8 @@ func (k *Keys) RevokeGrant(ctx context.Context, tenant, actor, device, user uuid
 //     connection, which the revoke would otherwise narrow.
 //
 // A revoke that finds no grant, or deletes a dormant one (no Read flag) of
-// a person, ends nothing; a refusal (ErrLastDeviceReader) changes nothing.
+// a person, ends nothing; a refusal (ErrLastDeviceReader, or ErrServiceKept
+// for a kept service account) changes nothing.
 func (k *Keys) RevokeGrantEnded(ctx context.Context, tenant, actor, device, user uuid.UUID) ([]EndedConnection, error) {
 	var ended []EndedConnection
 	err := pg.InTenantTx(ctx, k.pool, tenant.String(), func(tx pgx.Tx) error {
@@ -566,6 +575,9 @@ func (k *Keys) RevokeGrantEnded(ctx context.Context, tenant, actor, device, user
 			if owner {
 				return ErrOwnerTarget
 			}
+		}
+		if err := refuseKeptTx(ctx, tx, tenant, user); err != nil {
+			return err
 		}
 		if err := requireRemainingReader(ctx, tx, tenant, user, &device); err != nil {
 			return err

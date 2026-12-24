@@ -151,7 +151,8 @@ func (u *Users) SetDevicePermission(ctx context.Context, tenant, actor uuid.UUID
 // live connection's own account it ends that connection when it takes the
 // account's Read or a grant, and refuses any other change on a number the
 // connection's consent does not cover (ErrConnectionAccountGrant;
-// setDevicePermissionTx, DS48).
+// setDevicePermissionTx, DS48). A kept service account's never change
+// (ErrServiceKept).
 func (u *Users) SetDevicePermissionEnded(ctx context.Context, tenant, actor uuid.UUID, p DevicePermission) ([]EndedConnection, error) {
 	var ended []EndedConnection
 	err := pg.InTenantTx(ctx, u.pool, tenant.String(), func(tx pgx.Tx) error {
@@ -175,6 +176,9 @@ func (u *Users) SetDevicePermissionEnded(ctx context.Context, tenant, actor uuid
 			if owner {
 				return ErrOwnerTarget
 			}
+		}
+		if err := refuseKeptTx(ctx, tx, tenant, p.UserID); err != nil {
+			return err
 		}
 		// Read revocation removes the envelope too. Re-enabling requires an
 		// explicit client-side grant by somebody who still holds the archive key.

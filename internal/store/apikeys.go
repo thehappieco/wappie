@@ -283,7 +283,7 @@ func (a *APIKeys) issue(ctx context.Context, tenantID, name string, scope KeySco
 		var keyID uuid.UUID
 		if err := tx.QueryRow(ctx, `INSERT INTO api_keys (tenant_id, prefix, key_hash, name, created_by, scope, acts_as, devices_restricted, expires_at)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, tenantID, prefix, hash, name, createdBy, string(scope), actsAs, deviceIDs != nil, expiresAt).Scan(&keyID); err != nil {
-			return err
+			return serviceKept(err)
 		}
 		if deviceIDs != nil {
 			_, err := tx.Exec(ctx, `INSERT INTO api_key_devices(api_key_id,device_id) SELECT $1,unnest($2::uuid[])`, keyID, deviceIDs)

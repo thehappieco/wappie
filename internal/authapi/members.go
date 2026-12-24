@@ -10,6 +10,10 @@ import (
 	"whatserver2/internal/store"
 )
 
+// serviceKeptMessage answers a change of a service account kept only for
+// its keys, which the server's operator alone ends.
+const serviceKeptMessage = "this service account is kept only for the keys of its numbers; ask the server's operator to end it"
+
 func (h *Handler) memberError(w http.ResponseWriter, err error) {
 	var deleted *store.ErrLastReaderOfDeleted
 	switch {
@@ -50,6 +54,8 @@ func (h *Handler) memberError(w http.ResponseWriter, err error) {
 		fail(w, http.StatusConflict, "last_owner", "the workspace must retain an active owner")
 	case errors.Is(err, store.ErrLastDeviceReader):
 		fail(w, http.StatusConflict, "last_device_reader", "give another active member read access to this number before removing its last reader")
+	case errors.Is(err, store.ErrServiceKept):
+		fail(w, http.StatusConflict, "service_kept", serviceKeptMessage)
 	case errors.Is(err, store.ErrInvalidMembership):
 		fail(w, http.StatusBadRequest, "bad_request", "invalid role, status or invitation address")
 	case errors.Is(err, store.ErrNotFound):
