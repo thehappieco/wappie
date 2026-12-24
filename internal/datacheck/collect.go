@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -85,8 +86,9 @@ func Collect(ctx context.Context, tx pgx.Tx, opts Options) (*Manifest, error) {
 	}
 	m := &Manifest{
 		Format: Format, Scope: "all", Schema: map[string]Migration{}, Digests: map[string]DigestSpec{},
-		Excluded: excluded, Workspaces: map[string]*Workspace{}, Files: map[string]File{},
+		Excluded: maps.Clone(excluded), Workspaces: map[string]*Workspace{}, Files: map[string]File{},
 	}
+	delete(m.Excluded, heldFlags)
 	if opts.Workspace != "" {
 		id, err := uuid.Parse(opts.Workspace)
 		if err != nil {
@@ -123,13 +125,28 @@ func Collect(ctx context.Context, tx pgx.Tx, opts Options) (*Manifest, error) {
 		}
 		slices.Sort(m.AbsentFields[table])
 	}
+	held, err := columnsOf(ctx, tx, "contract_held_grants")
+	if err != nil {
+		return nil, err
+	}
+	holds := len(held) > 0
 	ids, err := collectWorkspaces(ctx, tx, m, present(workspaceFields, absent["tenants"]))
 	if err != nil {
 		return nil, err
 	}
 	for _, id := range ids {
-		if err := collectWorkspace(ctx, tx, id, m.Workspaces[id], absent); err != nil {
+		if err := collectWorkspace(ctx, tx, id, m.Workspaces[id], absent, holds); err != nil {
 			return nil, fmt.Errorf("datacheck: workspace %s: %w", id, err)
+		}
+		if !holds || m.Excluded[heldFlags] != "" {
+			continue
+		}
+		var flags bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM contract_held_permissions WHERE tenant_id = $1)`, id).Scan(&flags); err != nil {
+			return nil, fmt.Errorf("datacheck: workspace %s: held flags: %w", id, err)
+		}
+		if flags {
+			m.Excluded[heldFlags] = excluded[heldFlags]
 		}
 	}
 	if m.Scope == "all" {
@@ -287,8 +304,9 @@ func collectWorkspaces(ctx context.Context, tx pgx.Tx, m *Manifest, fields []str
 // row-level security setting names it too, and the devices rows are read
 // with the deleted numbers awaiting their purge visible
 // (store.ReadExcludedTx), so the server's role (subject to RLS) and the
-// backup identity (which bypasses it) read the same rows.
-func collectWorkspace(ctx context.Context, tx pgx.Tx, id string, w *Workspace, absent map[string]map[string]bool) error {
+// backup identity (which bypasses it) read the same rows. A schema before
+// 0057 has no holds.
+func collectWorkspace(ctx context.Context, tx pgx.Tx, id string, w *Workspace, absent map[string]map[string]bool, holds bool) error {
 	if _, err := tx.Exec(ctx, `SELECT set_config($1, $2, true)`, pg.TenantGUC, id); err != nil {
 		return fmt.Errorf("scope: %w", err)
 	}
@@ -299,11 +317,14 @@ func collectWorkspace(ctx context.Context, tx pgx.Tx, id string, w *Workspace, a
 		return collectTables(ctx, tx, id, w, absent)
 	}
 	readCheckStep := func(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
-		return collectReadCheck(ctx, tx, id, w, !absent["devices"]["deleted_at"])
+		return collectReadCheck(ctx, tx, id, w, !absent["devices"]["deleted_at"], holds)
 	}
 	steps := []func(context.Context, pgx.Tx, string, *Workspace) error{
 		devicesStep, collectMessageStats, collectMessageEpochs, collectChatOrder, tablesStep, collectMedia,
 		collectContentKeys, collectArchiveKeys, collectGrants, collectUsers, collectPasskeys, collectStorage, readCheckStep,
+	}
+	if holds {
+		steps = append(steps, collectHeldGrants)
 	}
 	for _, step := range steps {
 		if err := step(ctx, tx, id, w); err != nil {
@@ -724,27 +745,47 @@ func collectArchiveKeys(ctx context.Context, tx pgx.Tx, id string, w *Workspace)
 // numbers included, joined to the fingerprint of the key at its (device,
 // epoch). It does not use GrantsFor's join on the current epoch.
 func collectGrants(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
-	rows, err := tx.Query(ctx, `SELECT g.device_id::text, g.user_id::text, g.epoch, encode(sha256(g.sealed_dsk), 'hex'),
+	return readGrants(ctx, tx, "device_key_grants", "user_id", id, func(dev, key string, g Grant) {
+		w.device(dev).Grants[key] = g
+	})
+}
+
+// collectHeldGrants reads the grants the open holds keep the same way: they
+// may be a number's only keys, so a backup that lost them must show.
+func collectHeldGrants(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
+	return readGrants(ctx, tx, "contract_held_grants", "hold_id", id, func(dev, key string, g Grant) {
+		d := w.device(dev)
+		if d.Held == nil {
+			d.Held = map[string]Grant{}
+		}
+		d.Held[key] = g
+	})
+}
+
+// readGrants gives put each row of table, keyed holder:epoch. Both names are
+// constants of the two callers above.
+func readGrants(ctx context.Context, tx pgx.Tx, table, holder, id string, put func(dev, key string, g Grant)) error {
+	rows, err := tx.Query(ctx, `SELECT g.device_id::text, g.`+holder+`::text, g.epoch, encode(sha256(g.sealed_dsk), 'hex'),
 		k.public_key, g.granted_by::text
-		FROM device_key_grants g LEFT JOIN device_archive_keys k ON k.device_id = g.device_id AND k.epoch = g.epoch
+		FROM `+table+` g LEFT JOIN device_archive_keys k ON k.device_id = g.device_id AND k.epoch = g.epoch
 		WHERE g.tenant_id = $1`, id)
 	if err != nil {
-		return fmt.Errorf("grants: %w", err)
+		return fmt.Errorf("%s: %w", table, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var dev, user string
+		var dev, who string
 		var epoch int32
 		var g Grant
 		var pub []byte
-		if err := rows.Scan(&dev, &user, &epoch, &g.SealedDSKSHA256, &pub, &g.GrantedBy); err != nil {
-			return fmt.Errorf("grants: %w", err)
+		if err := rows.Scan(&dev, &who, &epoch, &g.SealedDSKSHA256, &pub, &g.GrantedBy); err != nil {
+			return fmt.Errorf("%s: %w", table, err)
 		}
 		if pub != nil {
 			fp := store.ArchiveKeyFingerprint(pub)
 			g.Fingerprint = &fp
 		}
-		w.device(dev).Grants[user+":"+strconv.Itoa(int(epoch))] = g
+		put(dev, who+":"+strconv.Itoa(int(epoch)), g)
 	}
 	return rows.Err()
 }
@@ -850,19 +891,23 @@ func collectStorage(ctx context.Context, tx pgx.Tx, id string, w *Workspace) err
 // collectReadCheck counts the start's read check's numbers (DS48,
 // store.EndConnectionsWithoutRead) over every live number, not only those
 // a connection holds: keyless has no archive key (epoch 0); orphan has one
-// and no grant to anyone but a connection's or a consent's account. A schema
-// before 0050 has no deleted numbers (deletions), so every number is live.
-func collectReadCheck(ctx context.Context, tx pgx.Tx, id string, w *Workspace, deletions bool) error {
-	live := ""
+// and no grant to anyone but a connection's or a consent's account, nor one
+// an open hold keeps. A schema before 0050 has no deleted numbers
+// (deletions), so every number is live; one before 0057 has no holds.
+func collectReadCheck(ctx context.Context, tx pgx.Tx, id string, w *Workspace, deletions, holds bool) error {
+	live, kept := "", ""
 	if deletions {
 		live = " AND d.deleted_at IS NULL"
+	}
+	if holds {
+		kept = " AND NOT EXISTS (SELECT 1 FROM contract_held_grants h WHERE h.tenant_id = $1 AND h.device_id = d.id)"
 	}
 	rows, err := tx.Query(ctx, `SELECT d.id::text, d.current_epoch = 0 FROM devices d
 		WHERE d.tenant_id = $1`+live+` AND (d.current_epoch = 0 OR NOT EXISTS (
 			SELECT 1 FROM device_key_grants g WHERE g.tenant_id = $1 AND g.device_id = d.id
 			AND NOT EXISTS (SELECT 1 FROM mcp_connections c WHERE c.tenant_id = $1 AND c.service_user_id = g.user_id)
 			AND NOT EXISTS (SELECT 1 FROM workspace_memberships m WHERE m.tenant_id = $1 AND m.user_id = g.user_id
-				AND m.expires_at IS NOT NULL)))
+				AND m.expires_at IS NOT NULL))`+kept+`)
 		ORDER BY 1`, id)
 	if err != nil {
 		return fmt.Errorf("read check: %w", err)
