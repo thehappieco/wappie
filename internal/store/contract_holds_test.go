@@ -416,6 +416,16 @@ func TestHeldSavedKeysMeetARecovery(t *testing.T) {
 					t.Fatalf("the lift: %+v %v", e, err)
 				}
 			},
+			// The later recovery is not applied at observe: the one applied
+			// still ends what is from before it.
+			"a lift, a later recovery stored": func(t *testing.T, w *heldWorld, h store.Hold, _ *time.Time) {
+				w.exec(t, `UPDATE contract_state SET mode = 'observe'`)
+				later := w.at(t, "-1 minute")
+				w.put(t, w.p, docSpec{creds: &later})
+				if e, err := w.c.LiftHold(context.Background(), h.ID, "ana"); err != nil || e.SavedKeys != 1 {
+					t.Fatalf("the lift: %+v %v", e, err)
+				}
+			},
 		} {
 			t.Run(fmt.Sprintf("%s, together %v", name, together), func(t *testing.T) {
 				w := newHeldWorld(t)

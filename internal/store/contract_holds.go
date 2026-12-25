@@ -453,13 +453,13 @@ func (h heldAccount) readmit(ctx context.Context, tx pgx.Tx, role, operator stri
 
 // savedKeysEndTx are the person's saved AI keys in the workspace that end
 // with the hold: all of them when they are gone for good, and on a return
-// those of a recovery applied while they were out, which looked only where
-// they were. One not applied yet ends them itself. tx is scoped to the
-// workspace.
+// those from before the last recovery applied, which looked only where they
+// were then. A later one, stored and not applied yet, ends the rest itself.
+// tx is scoped to the workspace.
 func (h heldAccount) savedKeysEndTx(ctx context.Context, tx pgx.Tx, as HoldEnd) ([]uuid.UUID, error) {
 	var before *time.Time
 	if as == HoldReturned {
-		if before = h.acct.credentialsAt; before == nil || risen(before, h.acct.appliedCredentialsAt) {
+		if before = h.acct.appliedCredentialsAt; before == nil {
 			return nil, nil
 		}
 	}

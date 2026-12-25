@@ -129,7 +129,7 @@ func TestMigration0058(t *testing.T) {
 	}
 }
 
-// Between the two down-steps no command works, so what stops 0057's is
+// Between the two down-steps no `contract` command works, so what stops 0057's is
 // cleared before 0058's, or after 0058 is applied again, as
 // docs/deployment.md says.
 func TestRollbackStoppedAt57(t *testing.T) {
@@ -152,10 +152,10 @@ func TestRollbackStoppedAt57(t *testing.T) {
 		t.Fatalf("0057's down-step: %v", err)
 	}
 	if err := requireCurrent(ctx, pool, through58); err == nil {
-		t.Fatal("a command of the release works at 57: the docs say none does")
+		t.Fatal("a contract command of the release works at 57: the docs say none does")
 	}
 	if err := run(ctx, pool, lg, through58); err != nil {
-		t.Fatalf("the release's server at 57: %v", err)
+		t.Fatalf("a command that migrates, at 57: %v", err)
 	}
 	if err := requireCurrent(ctx, pool, through58); err != nil {
 		t.Fatalf("a command after it: %v", err)

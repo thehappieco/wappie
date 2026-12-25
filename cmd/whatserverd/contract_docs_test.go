@@ -1107,10 +1107,10 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			t.Error("0058's header no longer says to clear what stops 0057's down-step first")
 		}
 		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0058"); !strings.Contains(section, "first clear, with 0058 still applied, everything") ||
-			!strings.Contains(section, "start this release's server once, which applies 0058 again") {
+			!strings.Contains(section, "run `whatserverd tenants` of this release, which applies 0058 again and changes nothing else") {
 			t.Error("the way back below 0058 no longer says what to clear first, or the way out")
 		}
-		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0057"); !strings.Contains(section, "Before 0058's down-step, since no command works after it") {
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0057"); !strings.Contains(section, "Before 0058's down-step, since no `contract` command works after it") {
 			t.Error("the way back below 0057 no longer says that its commands come before 0058's down-step")
 		}
 		says("contract.md", "[Rolling back below 0058](deployment.md#rolling-back-below-0058)")

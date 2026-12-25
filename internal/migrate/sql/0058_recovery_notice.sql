@@ -61,12 +61,12 @@
 -- It runs first: 0058 down, then 0057 down (whose guard refuses while 58 is
 -- applied), and so on.
 --
--- No binary works at 57, and the commands that clear what stops 0057's
--- down-step need 58. So to go below 57 too, clear before this one everything
+-- The `contract` commands, which clear what stops 0057's down-step, refuse a
+-- schema at 57. So to go below 57 too, clear before this one everything
 -- 0057's refuses for: the mode at observe, no open hold, no account or team
--- suspended by a document. If 0057's refuses after this one ran, start this
--- release's server once, which applies 0058 again, clear the cause and begin
--- again.
+-- suspended by a document. If 0057's refuses after this one ran, run
+-- `whatserverd tenants` of this release, which applies 0058 again and changes
+-- nothing else, clear the cause and begin again.
 
 ALTER TABLE contract_settings_state
     ADD COLUMN recovery_notice text NOT NULL DEFAULT 'off' CHECK (recovery_notice IN ('off', 'on')),
