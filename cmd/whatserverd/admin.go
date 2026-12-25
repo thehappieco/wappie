@@ -126,8 +126,9 @@ func resetArchive(args []string) error {
 	defer closeAll()
 
 	// The objects are listed before the rows go, because afterwards there is
-	// nothing left to ask. Every object of the tenant is fair game: the
-	// prefix is the tenant's, and no row of any tenant will name it again.
+	// nothing left to ask. They are the objects its rows name, never its
+	// prefix, where a number that moved away still has its own; and
+	// DeleteObject keeps one that another workspace claims.
 	objects, err := store.ObjectKeysForTenant(ctx, a.pools.API, tenant)
 	if err != nil {
 		return err
@@ -151,8 +152,9 @@ objects      %d removed from storage, %d failed
 connections  %d ended, access_lost (wappie-api tells their readers)
 
 An object that failed to delete is ciphertext whose keys no longer exist:
-useless to anyone, but still occupying space. Run again to retry, or empty the
-tenant's prefix in the bucket yourself.
+useless to anyone, but still occupying space. The server's hourly pass retries
+it. Do not empty the tenant's prefix in the bucket: a number that moved to
+another workspace keeps its files there.
 `, tenant, counts.Messages, counts.Chats, counts.Contacts, counts.Media, counts.Devices,
 		removed, failed, counts.Connections)
 

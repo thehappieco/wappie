@@ -263,13 +263,23 @@ type ObjectSet struct {
 	NoMediaRow   int64 `json:"no_media_row"`
 	// OutsidePrefix are database keys not under their workspace's prefix.
 	OutsidePrefix int64 `json:"outside_prefix"`
+	// NamedElsewhere are those of NotInDatabase that a workspace a number
+	// moved to names, and OutsideRecorded those of OutsidePrefix under the
+	// prefix of a workspace a number came from: the two sides of a move
+	// device_transfers records, which leaves the objects where they are.
+	// Neither is a problem. Left out where there is none, so a database
+	// with no move gives the manifest it gave before.
+	NamedElsewhere  int64 `json:"named_elsewhere,omitempty"`
+	OutsideRecorded int64 `json:"outside_recorded,omitempty"`
 }
 
 // Problems is the number of findings that mean the bucket and the database
-// disagree, or an object's bytes are not what its key says.
+// disagree, or an object's bytes are not what its key says. The objects of a
+// recorded move are none.
 func (o *ObjectSet) Problems() int64 {
 	if o == nil {
 		return 0
 	}
-	return o.HashMismatch + o.NotInDatabase + o.Missing + o.SizeMismatch + o.NoStorageRow + o.OutsidePrefix
+	return o.HashMismatch + o.NotInDatabase - o.NamedElsewhere + o.Missing + o.SizeMismatch + o.NoStorageRow +
+		o.OutsidePrefix - o.OutsideRecorded
 }

@@ -932,22 +932,27 @@ declares only the new versions and the new columns' own digests.
 **Objects.** `-objects` lists every object under the scope's prefix (the
 whole bucket, or `WORKSPACE_ID/` with `-workspace`), reads each one and
 hashes its bytes, in bounded memory: the listing streams a page at a time,
-each object streams through the hash, and the database's keys stream
-through a cursor in the same snapshot, merged in key order. A
-content-addressed key (`WORKSPACE/ab/abcd…`) must hash to its own name;
-`unhashed/` keys are counted as unchecked. The listing is cross-checked both
-ways with `storage_objects` and `media.object_key`: objects no row names,
-keys a row names that the bucket lacks, sizes that differ, media keys with
-no storage row. The manifest gets per-workspace counts, bytes, those
-findings and a listing digest; `-sums FILE` gets `<sha256>  <key>` lines,
-the format of `backup.sh`'s `SHA256SUMS`, and `-sizes FILE` `<size>  <key>`
-lines, both in key order. `-strict` exits 3 when the object check finds a
-problem. The objects are read one at a time: at the pilot's last size
-(about 33 GB) expect the run to take as long as reading that much from
-MinIO. A listing or a read that fails is tried again after 1 s, 5 s, 30 s
-and 2 min (the listing resumes after the last key it gave, a read starts
-the object over), so a transient error or a MinIO restart does not end
-the run; a missing object is not retried.
+each object streams through the hash, and the database's keys stream through
+a cursor in the same snapshot, merged in key order. A content-addressed key
+(`WORKSPACE/ab/abcd…`) must hash to its own name; `unhashed/` keys are
+counted as unchecked. The listing is cross-checked both ways with
+`storage_objects` and `media.object_key`: objects no row names, keys a row
+names that the bucket lacks, sizes that differ, media keys with no storage
+row. A moved number's objects stay under the prefix of the workspace it
+left. Where `device_transfers` records the move, they are checked like any
+other and are no problem, counted as `named_elsewhere` (part of
+`not_in_database`) there and as `outside_recorded` (part of
+`outside_prefix`) where the number is now ([object
+prefixes](object-prefixes.md)). The manifest gets per-workspace counts,
+bytes, those findings and a listing digest; `-sums FILE` gets `<sha256>
+<key>` lines, the format of `backup.sh`'s `SHA256SUMS`, and `-sizes FILE`
+`<size> <key>` lines, both in key order. `-strict` exits 3 when the object
+check finds a problem. The objects are read one at a time: at the pilot's
+last size (about 33 GB) expect the run to take as long as reading that much
+from MinIO. A listing or a read that fails is tried again after 1 s, 5 s, 30
+s and 2 min (the listing resumes after the last key it gave, a read starts
+the object over), so a transient error or a MinIO restart does not end the
+run; a missing object is not retried.
 
 **Comparing.** `datacheck compare BEFORE AFTER` prints every field that
 differs, `unexpected` or `declared`, and exits 3 if any is unexpected
