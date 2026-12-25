@@ -1056,6 +1056,7 @@ whatserverd contract check [--other|--only-current|--only-other]
 whatserverd contract status [--check]
 whatserverd contract diff [--tenant T]
 whatserverd contract mode off|observe
+whatserverd contract mode enforce -digest HEX -by NAME
 whatserverd contract settings off|read [--platform-told]
 whatserverd contract settings status [--check]
 whatserverd contract apply -dry-run [-sub S]
@@ -1093,6 +1094,9 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
   "contract mode observe: not ready: …", nothing changed) until the
   running server has a transport and a loaded secret; `contract mode off`
   stops it at once ([the mode](contract.md#the-mode)).
+- `contract mode enforce` makes the documents binding, by the digest of the
+  dry run that was read, and `contract mode observe` is its way back, which
+  needs only the database ([below](#turning-enforce-on-and-the-way-back)).
 - `contract settings read` makes the leader send the numbers sections and
   follow the command feed, answering every command `kind_not_accepted`;
   `off` stops both. Each needs the contract on (exit `3`), and the first
@@ -1149,6 +1153,39 @@ workspace, and without a transport or a secret every sign-up is refused
 workspaces of Wappie's choosing. Removing the settings is safe only while
 the contract was never observed (`events_from` unset).
 
+### Turning enforce on, and the way back
+
+The switch lets the documents remove people, end their sessions and keys and
+suspend teams, within seconds. Take a snapshot first, and compare with the
+platform before each switch, the first or a later one. As
+[the contract commands](#contract-commands) run:
+
+1. `whatserverd contract status --check` finds nothing, and mail is
+   configured: a removal that is held alerts by mail.
+2. `whatserverd contract ask`, until it exits `0`.
+3. `whatserverd contract apply -dry-run`. Read every line. The hosted
+   installation switches only at `0 actions, 0 held, 0 findings`: whatever
+   else is there is put right first, here or at the platform, and the dry run
+   read again. The command does not ask for that.
+4. `whatserverd contract mode enforce -digest HEX -by NAME`, with that dry
+   run's digest. Exit `3` changed nothing, and says why
+   ([the reasons](contract.md#the-switch-to-enforce-and-the-way-back)).
+5. Wait for `whatserverd contract status` to print `applies pending: 0`, then
+   set `WS_CONTRACT_EXPECTED_MODE=enforce` in `runtime.env`. The server reads
+   it at its next start; no restart is needed for it.
+6. `whatserverd contract status --check` finds nothing.
+
+**The way back:** `whatserverd contract mode observe`, with the release's own
+binary and `runtime.env` and before any binary changes, since an older one
+refuses the schema. It works with the server stopped, and with no socket, no
+secret and no platform. `busy; run it again` changed nothing: run it until it
+is done. Then set `WS_CONTRACT_EXPECTED_MODE=observe`, or the
+next start and `--check` report it, and tell the platform, which stops
+invitations and names each removal: make each here with `whatserverd contract
+member remove`. What enforce did stays: `whatserverd contract holds` lists
+the held removals, and `holds lift`, `account lift` and `team lift` undo what
+was wrong ([by hand](contract.md#by-hand)).
+
 ### Restoring with the contract
 
 A restore of Wappie's database brings back the contract's state as it was
@@ -1178,7 +1215,8 @@ between the replay and the first request:
    pending: 0`, or as many as its `parts held`, and `whatserverd contract
    apply -dry-run` then says `0 actions`: what a held part still delays is an
    action there. At `observe`, read that dry run and switch to `enforce`
-   again by its digest, under the same gate as the first time. If the gate
+   again by its digest (`whatserverd contract mode enforce`), under the same
+   gate as the first time. If the gate
    refuses, remove by hand each person of a `member_lost` line (`whatserverd
    contract member remove`), and keep nginx closed while an
    `account_suspended`, `sessions_ended` or `credentials_stopped` line

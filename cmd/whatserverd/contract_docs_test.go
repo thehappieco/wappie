@@ -312,6 +312,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			{"whatserverd contract status [--check]", "status [--check]"},
 			{"whatserverd contract diff [--tenant T]", "diff [--tenant T]"},
 			{"whatserverd contract mode off|observe", "mode off|observe"},
+			{"whatserverd contract mode enforce -digest HEX -by NAME", "mode enforce -digest HEX -by NAME"},
 			{"whatserverd contract settings off|read|on [--platform-told]", "settings off|read|on|status"},
 			{"whatserverd contract settings status [--check]", "settings off|read|on|status"},
 			{"whatserverd contract entitlements off|observe [--platform-told]", "entitlements off|observe|usage|hold|release|status"},
@@ -361,22 +362,18 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		if err := contractStatusCommand([]string{"--check", "extra"}, io.Discard); !errors.As(err, new(usageError)) {
 			t.Errorf("contract status --check extra: %v", err)
 		}
-		if store.ContractOff != "off" || store.ContractObserve != "observe" {
-			t.Errorf("the modes are %q and %q", store.ContractOff, store.ContractObserve)
+		if store.ContractOff != "off" || store.ContractObserve != "observe" || store.ContractEnforce != "enforce" {
+			t.Errorf("the modes are %q, %q and %q", store.ContractOff, store.ContractObserve, store.ContractEnforce)
 		}
 		if err := contractModeCommand([]string{"sideways"}, &bytes.Buffer{}); !errors.As(err, new(usageError)) {
 			t.Errorf("contract mode sideways: %v", err)
 		}
-		// Each operator's command is one contract knows, and no word of any
-		// reaches enforce.
+		// Each operator's command is one contract knows.
 		for name := range contractOperations {
 			if err := contractCommand([]string{name, "extra"}, io.Discard); exitStatus(err) != exitUsage || errors.As(err, new(usageError)) {
 				t.Errorf("contract %s extra: %v", name, err)
 			}
 			says("contract.md", "whatserverd contract "+name)
-		}
-		if err := contractModeCommand([]string{"enforce"}, io.Discard); !errors.As(err, new(usageError)) {
-			t.Errorf("contract mode enforce: %v", err)
 		}
 		if askWait != 2*time.Minute || releaseAnswerWait != 30*time.Second {
 			t.Errorf("an ask waits %s, a release %s", askWait, releaseAnswerWait)
@@ -450,6 +447,43 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			codeSays(`"kms: ` + step + `: %w"`)
 			says("contract.md", "`kms: "+step+"`")
 		}
+	})
+
+	t.Run("the switch to enforce, and the way back", func(t *testing.T) {
+		const heading = "### The switch to enforce, and the way back"
+		rows := tableRows(t, "../../docs/contract.md", heading)
+		delete(rows, "Reason")
+		reasons := map[string]string{store.EnforceMode: "observe", store.EnforceUnconfirmed: "", store.EnforceRoundNotDone: "",
+			store.EnforceFeedStale: "10 minutes", store.EnforceFeedError: "", store.EnforceRoundError: "", store.EnforcePersonMissing: "",
+			store.EnforcePersonStale: "1 hour", store.EnforcePersonBehind: "", store.EnforceErrorSinceAsk: ""}
+		for reason, says := range reasons {
+			if row := rows["`"+reason+"`"]; len(row) == 0 || !strings.Contains(row[0], says) {
+				t.Errorf("the reasons' table says %q of %s, want %q", row, reason, says)
+			}
+		}
+		if len(rows) != len(reasons) {
+			t.Errorf("the reasons' table has %d rows, want %d", len(rows), len(reasons))
+		}
+		says("contract.md", "without either, or with one that is not a digest, exit `"+fmt.Sprint(exitUsage)+"`")
+		says("contract.md", "A refusal exits `"+fmt.Sprint(exitRefused)+"` with nothing changed")
+		for _, line := range []string{"contract mode: at enforce, go back to observe first: whatserverd contract mode observe; nothing changed",
+			"refusals lift within 5 seconds; nothing more is applied", "busy; try again in a minute",
+			"contract mode: busy; run it again; nothing changed",
+			"tell the platform: it stops invitations and names each removal, made here by command"} {
+			codeSays(line)
+			says("contract.md", line)
+		}
+		const stays = "what enforce already did stays: %d accounts disabled, %d workspaces suspended, %d removals held (whatserverd contract holds)"
+		codeSays(stays)
+		says("contract.md", strings.ReplaceAll(stays, "%d", "N"))
+		says("contract.md", "contract mode: enforce -> observe")
+		for _, line := range []string{"whatserverd contract mode enforce -digest HEX -by NAME", "`0 actions, 0 held, 0 findings`",
+			"set `WS_CONTRACT_EXPECTED_MODE=enforce`", "Then set `WS_CONTRACT_EXPECTED_MODE=observe`"} {
+			says("deployment.md", line)
+		}
+		says("contract.md", "](#the-switch-to-enforce-and-the-way-back)")
+		says("deployment.md", "](contract.md#the-switch-to-enforce-and-the-way-back)")
+		says("deployment.md", "](#turning-enforce-on-and-the-way-back)")
 	})
 
 	t.Run("contract check's exit codes", func(t *testing.T) {

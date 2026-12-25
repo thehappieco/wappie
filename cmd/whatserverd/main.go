@@ -82,7 +82,8 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
                    reader-alert-test ...
        whatserverd datacheck [-workspace ID] [-out FILE] [-objects ...] | compare [-expect E] BEFORE AFTER
        whatserverd contract check [--other|--only-current|--only-other] | status [--check] |
-                   diff [--tenant T] | mode off|observe | settings off|read|on|status |
+                   diff [--tenant T] | mode off|observe |
+                   mode enforce -digest HEX -by NAME | settings off|read|on|status |
                    entitlements off|observe|usage|hold|release|status |
                    trial-key init|check --probe|suspend|resume | cloud on|off|status |
                    assistants on|off|status |

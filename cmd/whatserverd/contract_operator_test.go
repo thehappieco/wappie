@@ -55,8 +55,8 @@ func newOpWorld(t *testing.T) *opWorld {
 	return w
 }
 
-// enforce puts the contract at enforce by SQL, its dry run read: no command
-// does.
+// enforce puts the contract at enforce by SQL, its dry run read, with
+// nothing the command asks for (contract_mode_test.go).
 func (w *opWorld) enforce(t *testing.T) {
 	t.Helper()
 	execSQL(t, w.pool, `UPDATE contract_state SET mode = 'enforce', apply_read_generation = generation, apply_read_at = clock_timestamp(),

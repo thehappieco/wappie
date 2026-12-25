@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"whatserver2/internal/config"
 	"whatserver2/internal/membership"
@@ -28,7 +29,8 @@ import (
 // (systemd-run with runtime.env as its environment and the release as its
 // working directory). None of them calls the platform: status reads the
 // database, what the server published of its secrets and the sealed
-// files; diff recomputes observe's differences; mode writes the mode.
+// files; diff recomputes observe's differences; mode writes the mode, and to
+// enforce only by the digest of the dry run that was read (DS62).
 
 // The early warnings of contract status --check (the plan's 18): each well
 // before the platform's own alert, which mails the operator after 10
@@ -644,8 +646,16 @@ func contractDiff(ctx context.Context, c *store.Contract, tenant uuid.UUID, out 
 	return w.err
 }
 
-// contractModeCommand is contract mode off|observe.
+// contractModeCommand is contract mode off|observe, and contract mode
+// enforce -digest HEX -by NAME.
 func contractModeCommand(args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == store.ContractEnforce {
+		run, err := enforceArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		return runCurrent(run, out)
+	}
 	if len(args) != 1 || (args[0] != store.ContractOff && args[0] != store.ContractObserve) {
 		return usageError{arg: "contract mode " + strings.Join(args, " ")}
 	}
@@ -664,26 +674,42 @@ func contractModeCommand(args []string, out io.Writer) error {
 // part in the contract yet, and nothing changed.
 const exitNotReady = 3
 
-// contractMode switches the mode and says what the switch did. A switch
-// from off to observe asks ready first and refuses, exit exitNotReady with
-// nothing changed, on its error: once the contract was observed, a new
-// account is refused 503 platform_unavailable while the server has no
-// transport or no secret, in every mode, until 0051's down-step.
-func contractMode(ctx context.Context, c *store.Contract, mode string, ready func() error, out io.Writer) error {
-	if mode == store.ContractObserve && ready != nil {
-		state, err := c.State(ctx)
-		if err != nil {
-			return err
-		}
-		if state.Mode != store.ContractObserve {
-			if err := ready(); err != nil {
-				return exitError{code: exitNotReady, err: err}
-			}
-		}
-	}
-	change, err := c.SetMode(ctx, mode)
+// enforceArgs is contract mode enforce -digest HEX -by NAME.
+func enforceArgs(args []string) (contractRun, error) {
+	const name = "mode enforce"
+	var hex, by *string
+	err := operatorArgs(name, args, func(fs *flag.FlagSet) {
+		hex = fs.String("digest", "", "the digest of the dry run that was read")
+		by = byFlag(fs)
+	})
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if *hex == "" {
+		return nil, exitError{code: exitUsage,
+			err: errors.New("contract mode enforce needs the dry run's digest: run whatserverd contract apply -dry-run first")}
+	}
+	digest, err := digestArg(*hex)
+	if err != nil {
+		return nil, badArgs(name, "%w", err)
+	}
+	if err := needBy(name, *by); err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, c *store.Contract, out io.Writer) error {
+		return contractEnforce(ctx, c, digest, *by, out)
+	}, nil
+}
+
+// contractEnforce switches from observe to enforce, for the operator by,
+// when the dry run taken again has digest and the store's gate lets it. It
+// applies nothing: the server's next pass does.
+func contractEnforce(ctx context.Context, c *store.Contract, digest [32]byte, by string, out io.Writer) error {
+	ctx, cancel := context.WithTimeout(ctx, planTimeout)
+	defer cancel()
+	change, err := c.SwitchToEnforce(ctx, digest, by)
+	if err != nil {
+		return planRefusal("mode", err, out)
 	}
 	w := &lines{w: out}
 	if !change.Changed {
@@ -691,7 +717,61 @@ func contractMode(ctx context.Context, c *store.Contract, mode string, ready fun
 		return w.err
 	}
 	w.f("contract mode: %s -> %s", change.From, change.To)
-	if change.To == store.ContractObserve {
+	w.f("digest %x", digest)
+	return w.err
+}
+
+// modeWait says what a switch to off or observe that ran out of time did.
+// The database's own timeouts undo it. When the command's own time ends, the
+// commit may have been on its way.
+func modeWait(err error) error {
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.As(err, &pgErr) && (pgErr.Code == "57014" || pgErr.Code == "55P03"):
+		return errors.New("contract mode: busy; run it again; nothing changed")
+	case errors.Is(err, context.DeadlineExceeded):
+		return errors.New("contract mode: the database did not answer in time; see whatserverd contract status, and run it again")
+	}
+	return err
+}
+
+// contractMode switches the mode to off or observe and says what the switch
+// did. A switch from off to observe asks ready first and refuses, exit
+// exitNotReady with nothing changed, on its error: once the contract was
+// observed, a new account is refused 503 platform_unavailable while the
+// server has no transport or no secret, in every mode, until 0051's
+// down-step. From enforce it asks nothing: the way back must work with the
+// server, its secret and the platform all gone.
+func contractMode(ctx context.Context, c *store.Contract, mode string, ready func() error, out io.Writer) error {
+	if mode == store.ContractObserve && ready != nil {
+		state, err := c.State(ctx)
+		if err != nil {
+			return err
+		}
+		if state.Mode == store.ContractOff {
+			if err := ready(); err != nil {
+				return exitError{code: exitNotReady, err: err}
+			}
+		}
+	}
+	change, err := c.SetMode(ctx, mode)
+	if errors.Is(err, store.ErrContractModeStep) {
+		return exitError{code: 1,
+			err: errors.New("contract mode: at enforce, go back to observe first: whatserverd contract mode observe; nothing changed")}
+	}
+	if err != nil {
+		return modeWait(err)
+	}
+	w := &lines{w: out}
+	if !change.Changed {
+		w.f("contract mode: already %s; nothing changed", change.To)
+		return w.err
+	}
+	w.f("contract mode: %s -> %s", change.From, change.To)
+	if change.From == store.ContractEnforce {
+		wayBackLines(ctx, w, c)
+	}
+	if change.From == store.ContractOff {
 		w.f("events to send now: %d (undelivered from before the pause, and deletions, recoveries and purges while off)", change.ToSend)
 		w.f("events held back for good: %d (pauses, strandings and moves while off)", change.HeldBack)
 	}
@@ -704,6 +784,19 @@ func contractMode(ctx context.Context, c *store.Contract, mode string, ready fun
 		}
 	}
 	return w.err
+}
+
+// wayBackLines say what a switch from enforce to observe leaves. What stays
+// is left out when it cannot be read: the switch is done.
+func wayBackLines(ctx context.Context, w *lines, c *store.Contract) {
+	w.f("refusals lift within 5 seconds; nothing more is applied")
+	st, err := c.Status(ctx)
+	people, perr := c.People(ctx)
+	if err == nil && perr == nil {
+		w.f("what enforce already did stays: %d accounts disabled, %d workspaces suspended, %d removals held (whatserverd contract holds)",
+			people.Suspended, st.TeamsSuspended, st.HoldsOpen)
+	}
+	w.f("tell the platform: it stops invitations and names each removal, made here by command")
 }
 
 // observeReady says why the server cannot observe yet, or nil: a transport

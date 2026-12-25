@@ -345,7 +345,7 @@ func TestContractModeCommand(t *testing.T) {
 			t.Fatalf("contract mode %s: %q %v", step.mode, out.String(), err)
 		}
 	}
-	if err := contractModeCommand([]string{"enforce"}, &bytes.Buffer{}); !errors.As(err, &usageError{}) {
+	if err := contractModeCommand([]string{"sideways"}, &bytes.Buffer{}); !errors.As(err, &usageError{}) {
 		t.Fatalf("an unknown mode: %v", err)
 	}
 }

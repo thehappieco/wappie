@@ -10,12 +10,12 @@ item events its owners and readers are mailed from. A self-hosted
 installation has none of this: with no `WS_CONTRACT_*` setting nothing calls
 the platform, and the mode stays `off`.
 
-This release **observes**: it receives and sends, and enforces nothing
-(platform decision 0005, "observe mode (receives and sends, does not
-enforce)"). It compares the documents with Wappie's own members and logs
-the differences, and changes nobody's membership, role, status, session or
-key because of one. A later release, **enforce**, applies them
-([what enforce adds](#what-enforce-adds)).
+At `observe` it receives and sends, and enforces nothing (platform decision
+0005, "observe mode (receives and sends, does not enforce)"): it compares
+the documents with Wappie's own members and logs the differences, and
+changes nobody's membership, role, status, session or key because of one.
+At `enforce` it applies them ([what enforce adds](#what-enforce-adds)). An
+operator chooses which ([the mode](#the-mode)).
 
 Everything below lives in `internal/membership` (the calls, the leader, the
 senders, freshness), `internal/store/contract*.go` (the state, under the
@@ -312,8 +312,10 @@ and accepts as the table before says.
 
 ## The mode
 
-`contract_state.mode` is `off` or `observe`. 0057's CHECK also takes
-`enforce`, once a dry run was read; no command of this release writes it
+`contract_state.mode` is `off`, `observe` or `enforce`. The switches are one
+step each: `off` and `observe` either way, `observe` to `enforce` by the
+digest of a dry run, and `enforce` back to `observe`. An older binary does
+not know `enforce`, so 0057's down-step refuses there
 ([Rolling back below 0057](deployment.md#rolling-back-below-0057)).
 It is the database's, so every process reads the same one; each trusts
 what it read for at most 5 seconds. When the next read fails (WARN
@@ -323,6 +325,7 @@ as on.
 
 ```
 whatserverd contract mode off|observe
+whatserverd contract mode enforce -digest HEX -by NAME
 ```
 
 A database write only, as the service user from the server's working
@@ -370,6 +373,71 @@ transport (`socket`, `tcp` or `none`) and the secret (`loaded`, `pending`:
 a file not loaded yet, or `missing`). With `WS_CONTRACT_EXPECTED_MODE` set
 to a higher mode than that, one ERROR follows: "contract: the mode is lower
 than WS_CONTRACT_EXPECTED_MODE".
+
+### The switch to enforce, and the way back
+
+`contract mode enforce` takes the digest that
+[the dry run](#the-dry-run-contract-apply) ends with, and the operator's
+name (without either, or with one that is not a digest, exit `2`). In one
+transaction, which holds off every document while it runs, it asks what is
+below, takes the dry run again, and switches only when the digest is the
+same. It applies nothing: the server's next pass does, within seconds, so
+whoever runs it has read what will happen. It prints `contract mode: observe
+-> enforce` and the digest; at `enforce` already, `contract mode: already
+enforce; nothing changed`. Both exit `0`.
+
+A refusal exits `3` with nothing changed. `contract mode: not ready: …` names
+every reason at once:
+
+| Reason | Refused while |
+|---|---|
+| `mode` | the contract is not at `observe` |
+| `generation_unconfirmed` | there is no generation, or the platform's operator has not confirmed it |
+| `round_not_done` | the round has not asked about everyone in this generation |
+| `feed_stale` | the last feed page, or `published_through`, is over 10 minutes old |
+| `feed_error` | the feed is failing |
+| `round_error` | the round's PUTs are failing |
+| `person_missing` | a person has no document of this generation that can be applied |
+| `person_stale` | a person's last signed answer is over 1 hour old, or there is none: run `contract ask` |
+| `person_behind` | a person's last answer is not the stored document: the platform may have been restored |
+| `error_since_ask` | a contract ERROR was recorded after somebody's last answer: look at it, then `contract ask` |
+
+With another digest it prints the dry run as it is now and says that it is
+no longer the one read. `busy; try again in a minute` is a lock that did not
+come within 10 seconds. A dry run with findings, or with actions, does not
+stop the switch: whoever read it decides.
+
+**The way back** is `contract mode observe`. From `enforce` it asks for no
+transport, no secret and no running server, only the database and a
+configuration that parses. It waits for the applies in flight (10 seconds at
+most), and for an `apply -read` or a `mode enforce` that is still going over
+everyone (5 minutes at most). When the wait passes the database's statement
+timeout (`WS_PG_STATEMENT_TIMEOUT`, 30 seconds) it exits `1` with `contract
+mode: busy; run it again; nothing changed`: run it until it is done. Only the
+mode moves: the events, the settings, the assistants and the round go on. It
+prints:
+
+```
+contract mode: enforce -> observe
+refusals lift within 5 seconds; nothing more is applied
+what enforce already did stays: N accounts disabled, N workspaces suspended, N removals held (whatserverd contract holds)
+tell the platform: it stops invitations and names each removal, made here by command
+```
+
+The third line is left out when its counts cannot be read. Nothing is
+undone by it: whom enforce removed stays out, and [by hand](#by-hand) lifts
+a hold or a suspension. `contract mode off` at `enforce` is refused (exit
+`1`, "contract mode: at enforce, go back to observe first: whatserverd
+contract mode observe; nothing changed").
+
+A second switch starts the same way, with a dry run of its own. Its first
+pass goes over everyone again, so what somebody changed here by hand at
+`observe` follows the documents again. A "sign out everywhere", a recovery,
+or a disable that was applied and has since ended at the platform, ends
+nothing a second time. But a disable, a removal or a closing lifted here
+while the platform's document still asks for it is done again, and ends what
+was made since: the dry run lists it, and it is put right at the platform
+before the switch.
 
 ## Sign-in, the round and the sweep
 
@@ -2165,10 +2233,11 @@ SHARE`, behind a purge's `FOR UPDATE`), then its `item_events` rows in
 
 At `enforce` the server applies the stored documents
 ([who applies, and when](#who-applies-and-when); DS61 in
-[decisions](decisions.md)). No command of this release switches to it, and
-every apply refuses in any other mode with nothing written. What an operator
-can run is [the dry run](#the-dry-run-contract-apply),
-which writes nothing, [the ask](#asking-the-platform-again-contract-ask) and
+[decisions](decisions.md)). Only `contract mode enforce` switches to it
+([the switch](#the-switch-to-enforce-and-the-way-back)), and every apply
+refuses in any other mode with nothing written. What an operator runs beside
+it is [the dry run](#the-dry-run-contract-apply), which writes nothing,
+[the ask](#asking-the-platform-again-contract-ask) and
 [the commands by hand](#by-hand), which work in any mode.
 
 ### Applying the documents
@@ -2417,7 +2486,9 @@ The findings, which a person must look at, are the lines from
 too; `person` and `kept_service` count as neither. The digest is the
 SHA-256 of the generation and every line, in byte order. Exit `0` whatever
 it lists. With `-sub` it is one person, as things are now (what is applied
-already does not show), and has no digest.
+already does not show), and has no digest. The digest is what
+[the switch](#the-switch-to-enforce-and-the-way-back) takes. One read while a
+number moves is another once the move ends: read it again.
 
 `-read`, at enforce only, says that an operator read the dry run of a new
 generation, after the platform was restored: that settles the generation.

@@ -3680,7 +3680,9 @@ prints what the first pass would do, and the switch takes the digest of
 those lines: it takes the plan again under the lock every document takes,
 and refuses when one line differs. The same reading settles a new
 generation after the platform was restored (`contract apply -read`).
-`SwitchToEnforce` is in the store and no command runs it yet.
+`contract mode enforce -digest HEX -by NAME` is the only command that makes
+the switch, and it asks for the digest, never for the findings to be none:
+that is for whoever read them.
 
 *The dry run is the engine.* It is the apply with nothing written, not a
 second description of it, so it cannot fall behind. Two things are its own.
@@ -3716,9 +3718,16 @@ signed answer of the last hour that is the stored document, and
 `contract ask` has the leader get them: a command holds no secret and
 calls nobody. It names the person whose answer is another version.
 
+*The way back asks for nothing.* A switch from off to observe waits for a
+server with a transport and a secret, or every sign-up would be refused for
+good. From enforce to observe the same question would keep Wappie at enforce
+exactly when the platform, the socket or the server is what failed, so it
+asks only when leaving off. It undoes nothing, and says what stays: a lift is
+an operator's decision, one hold or suspension at a time.
+
 Tests: `contract_plan_test.go` and `contract_switch_test.go` in
 `internal/store`, `asks_test.go` in `internal/membership`,
-`contract_apply_test.go` in `cmd/whatserverd`.
+`contract_apply_test.go` and `contract_mode_test.go` in `cmd/whatserverd`.
 
 **DS63. What an operator does by hand.** Whatever the documents did wrongly
 has to be undone when the platform, its socket and the server may all be the
