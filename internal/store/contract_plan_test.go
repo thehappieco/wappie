@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -472,6 +473,40 @@ func TestPlanNamesUnlinkedAndUnknown(t *testing.T) {
 	}
 	if people, actions, held, findings := plan.Counts(); people != 1 || actions != 0 || held != 0 || findings != 3 {
 		t.Fatalf("%d people, %d actions, %d held, %d findings", people, actions, held, findings)
+	}
+}
+
+// TestPeopleReadsLittleBelowEnforce: status reads People in every mode, and
+// below enforce it uses, and pays for, the suspended accounts alone.
+func TestPeopleReadsLittleBelowEnforce(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	member, away, unlinked := w.person(t), w.person(t), w.unlinked(t)
+	team := w.team(t, "Vendas", applyMember{member.user, "member", ""}, applyMember{unlinked, "member", ""})
+	w.put(t, member, docSpec{teams: []docTeam{{id: team, role: "member"}}})
+	past := w.at(t, "-1 hour")
+	svc := w.service(t, team, member.user, past)
+	orphan := w.service(t, team, member.user, past)
+	w.key(t, team, member.user, orphan, past)
+	w.reads(t, team, w.number(t, team), orphan)
+	w.in(t, team, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE user_id = $1`, orphan)
+		return err
+	})
+	w.exec(t, `DELETE FROM contract_service_inviters WHERE user_id = $1`, svc)
+	w.put(t, away, docSpec{status: "disabled", disabled: &past})
+	w.apply(t, away)
+	at, err := w.c.People(ctx)
+	if err != nil || at.Suspended != 1 || !slices.Equal(at.Ownerless, []uuid.UUID{team}) || !slices.Equal(at.Unlinked, []uuid.UUID{unlinked}) ||
+		at.UnknownInviters != 1 || len(at.OrphanKeys) != 1 {
+		t.Fatalf("at enforce: %+v %v", at, err)
+	}
+	for _, mode := range []string{`mode = 'observe'`, `mode = 'off', events_paused_at = clock_timestamp()`} {
+		w.exec(t, `UPDATE contract_state SET `+mode)
+		got, err := w.c.People(ctx)
+		if err != nil || !reflect.DeepEqual(got, store.ContractPeople{Suspended: 1}) {
+			t.Fatalf("%s: %+v %v", mode, got, err)
+		}
 	}
 }
 

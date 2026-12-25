@@ -742,6 +742,8 @@ func applyStatusTx(ctx context.Context, tx pgx.Tx, out *ContractStatus) error {
 type ContractPeople struct {
 	// Suspended are the accounts a document suspended.
 	Suspended int
+	// The rest is read at enforce only.
+	//
 	// Ownerless are the platform's open teams with no active owner here,
 	// Unlinked the people in its teams with no sub, UnknownInviters the
 	// standing service accounts nobody knows the inviter of.
@@ -753,7 +755,9 @@ type ContractPeople struct {
 }
 
 // People reads ContractPeople as things are now, in one read-only
-// transaction: what a dry run lists beside what it would do.
+// transaction: what a dry run lists beside what it would do. Below enforce
+// it reads Suspended alone: nothing uses the rest there, and it costs a dry
+// run's walk over every workspace.
 func (c *Contract) People(ctx context.Context) (ContractPeople, error) {
 	var out ContractPeople
 	err := readOnly(ctx, c, func(tx pgx.Tx) error {
@@ -774,6 +778,10 @@ func (c *Contract) People(ctx context.Context) (ContractPeople, error) {
 				return err
 			}
 			out.Suspended += n
+		}
+		var mode string
+		if err := tx.QueryRow(ctx, `SELECT mode FROM contract_state`).Scan(&mode); err != nil || mode != ContractEnforce {
+			return err
 		}
 		found, err := planFindingsTx(ctx, tx, newPlanSim(), []uuid.UUID{})
 		if err != nil {
