@@ -1243,8 +1243,9 @@ reinstalls it (`contract-secret reset`, then the install).
 
 ### Rolling back below 0058
 
-A binary older than 0058 (the switch of the recovery's notice) refuses a
-database at version 58, so its down-step comes first. In this order:
+A binary older than 0058 (the switch of the recovery's notice, and when a
+session's sign-in was verified) refuses a database at version 58, so its
+down-step comes first. In this order:
 
 1. `whatserverd contract recovery-notice off`, and wait until `whatserverd
    contract recovery-notice status` says that the platform holds no document
@@ -1263,7 +1264,9 @@ database at version 58, so its down-step comes first. In this order:
    whose guard refuses while 58 is applied.
 4. Switch back to the older binaries and start them.
 
-What it loses: when the switch was last turned, and those marks. An older
+What it loses: when the switch was last turned, those marks, and when each
+session's sign-in was verified (`sessions.verified_at`): a "sign out
+everywhere" then ends those sessions by when they began alone. An older
 server never sends the notice, and sends every document again as it starts.
 The notices stay stored, and 0058 applied again starts off, with no mark: run
 `whatserverd contract recovery-notice off -all` then, before `done` is told to

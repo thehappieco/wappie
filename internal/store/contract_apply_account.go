@@ -35,15 +35,22 @@ const (
 // recovery (credentials_revoked_at).
 const ReasonCredentialsRevoked = "credentials_revoked"
 
+// fromBeforeSQL holds for a session (alias s) of the person $1 that is from
+// before $2: its family began before it, or the family's sign-in through the
+// provider began to be verified before it (verified_at), however late the
+// session itself began. A family with no such moment, another sign-in's or
+// one older than 0058, is judged by when it began.
+const fromBeforeSQL = `(SELECT least(min(f.created_at), min(f.verified_at)) FROM sessions f WHERE f.user_id = $1 AND f.family_id = s.family_id) < $2`
+
 // sessionsBeforeSQL holds for a live session (alias s) of the person $1
-// whose family began before $2, or for each of theirs when $2 is null.
+// from before $2 (fromBeforeSQL), or for each of theirs when $2 is null.
 const sessionsBeforeSQL = `s.user_id = $1 AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()
-	AND ($2::timestamptz IS NULL OR (SELECT min(f.created_at) FROM sessions f WHERE f.user_id = $1 AND f.family_id = s.family_id) < $2)`
+	AND ($2::timestamptz IS NULL OR ` + fromBeforeSQL + `)`
 
 // oldSessionMadeSQL holds for something the person $1 made at the column at
 // in the workspace of the column tenant, while a session of theirs there,
-// of a family that began before $2, was alive: such a session goes on
-// making things after a recovery until the recovery is applied. An act in a
+// from before $2 (fromBeforeSQL), was alive: such a session goes on making
+// things after a recovery until the recovery is applied. An act in a
 // workspace the apply left out may have found the session alive until the
 // apply committed, up to applyBudget after the end it wrote, so that long
 // counts too. An ended session says so for as long as Housekeeping keeps it.
@@ -51,7 +58,7 @@ func oldSessionMadeSQL(tenant, at string) string {
 	late := ` + interval '` + strconv.FormatInt(applyBudget.Milliseconds(), 10) + ` milliseconds'`
 	return `EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = $1 AND s.tenant_id = ` + tenant + `
 		AND s.created_at <= ` + at + ` AND s.expires_at > ` + at + ` AND (s.revoked_at IS NULL OR s.revoked_at` + late + ` > ` + at + `)
-		AND (SELECT min(f.created_at) FROM sessions f WHERE f.user_id = $1 AND f.family_id = s.family_id) < $2)`
+		AND ` + fromBeforeSQL + `)`
 }
 
 // madeBeforeSQL holds for something the person $1 made before $2, or after
@@ -412,16 +419,16 @@ func (r *applyRun) endBefore(ctx context.Context) error {
 	return nil
 }
 
-// endSessions ends every session whose family began before at
-// (sessions_revoked_at), and nothing else.
+// endSessions ends every session from before at (sessions_revoked_at), and
+// nothing else.
 func (r *applyRun) endSessions(ctx context.Context, at time.Time) error {
 	n, err := r.endSessionsBefore(ctx, &at, r.recovery != nil)
 	r.reportEnded(n, madeEnded{})
 	return err
 }
 
-// endSessionsBefore ends the person's live sessions whose family began
-// before at, or all of them, and counts them. With made, what they made
+// endSessionsBefore ends the person's live sessions from before at
+// (fromBeforeSQL), or all of them, and counts them. With made, what they made
 // ends too, so it asks for the workspaces they were in (reachMakers).
 func (r *applyRun) endSessionsBefore(ctx context.Context, at *time.Time, made bool) (int64, error) {
 	// A session may be in no workspace yet: the zero id.
@@ -455,7 +462,7 @@ func (r *applyRun) reachMakers(ctx context.Context, at *time.Time) error {
 	rows, err := r.tx.Query(ctx, `SELECT DISTINCT s.tenant_id FROM sessions s
 		WHERE s.user_id = $1 AND s.tenant_id IS NOT NULL AND s.expires_at > clock_timestamp()
 		  AND (s.revoked_at IS NULL OR s.revoked_at > clock_timestamp() - interval '10 minutes')
-		  AND ($2::timestamptz IS NULL OR (SELECT min(f.created_at) FROM sessions f WHERE f.user_id = $1 AND f.family_id = s.family_id) < $2)
+		  AND ($2::timestamptz IS NULL OR `+fromBeforeSQL+`)
 		ORDER BY 1`, r.user, at)
 	if err != nil {
 		return err

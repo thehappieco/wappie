@@ -10,11 +10,12 @@ import (
 
 // signOutFamiliesBeforeTx ends user's session families begun before
 // before (the spec's 14.7 for person.sign_out_everywhere; the plan's 6.5,
-// DS11): a family's first row older than before, observe's family rule
-// (contract_observe.go), every row of it revoked, its per-workspace
-// sessions included, whatever their own age; a family begun at or after
-// before, and every credential that is no session (API keys, keys acting
-// as the person, MCP connections, AI integrations), stays. It locks as
+// DS11): a family's first row older than before (the command's own rule: a
+// document's sessions_revoked_at also counts when the sign-in was verified,
+// fromBeforeSQL), every row of it revoked, its per-workspace sessions
+// included, whatever their own age; a family begun at or after before, and
+// every credential that is no session (API keys, keys acting as the
+// person, MCP connections, AI integrations), stays. It locks as
 // endSession does, the passkey registration lock first, which every
 // session's start takes too, so no family begins while it runs, then each
 // family in id order. It returns the live rows it ended, as endSession

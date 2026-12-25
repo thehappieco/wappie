@@ -3658,11 +3658,19 @@ also refused when the stored "sign out everywhere" is later than the moment
 this process began to verify it, or than the making of the ticket it spent.
 Not `auth_time`: a password change that keeps the browser signed in at id. is
 later than that browser's `auth_time`, and comparing the two would lock the
-person out. Its limit: only a document already stored counts. A sign-in
-verified just before a "sign out everywhere", whose session begins just after
-it and before the document arrives, outlives it: the apply ends sessions by
-when they began, and no session keeps when its sign-in was verified. Closing
-that gap takes a column on `sessions`.
+person out. Only a document already stored counts here.
+
+*A session is as old as its sign-in.* A sign-in verified just before a "sign
+out everywhere" or a recovery, whose session begins just after it and before
+the document arrives, would outlive it if the apply looked only at when
+sessions began. So a session keeps that moment (`sessions.verified_at`,
+migration 0058; a workspace switch copies it), and the apply ends one that
+began before the time, or whose sign-in was verified before it. What such a
+session made ends with a recovery by the same rule. A session with no such
+moment, begun before 0058 or by a sign-in that is not through id., is judged
+by when it began. Its limit: a sign-in that needed a ticket, a new account's
+or a link's, counts from the ticket's making, a moment after id. answered.
+The command `person.sign_out_everywhere` keeps its own rule (DS11).
 
 *Stored before 0057.* A document with no personal workspace, two, or one
 that is not first is refused now, and one still stored is no document: it
@@ -3778,7 +3786,7 @@ marks; one that read the switch before and comes after runs again.
 
 *A separate migration, 0058.* Nothing in 0057 could hold either, and 0057 may
 be applied already. No new table: a column for the switch, its time, and the
-mark.
+mark. It also carries `sessions.verified_at`, which is DS61's.
 
 *A refusal after off does not park.* The older platform refuses the document
 that was in flight when the switch went off. Parked, the person would get no

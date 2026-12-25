@@ -13,8 +13,9 @@ import (
 	"whatserver2/internal/pgtest"
 )
 
-// Migration 0058, the switch of the recovery's notice: it starts off and
-// changes no row; its CHECKs; and its down-step, which refuses while the
+// Migration 0058, the switch of the recovery's notice and when a session's
+// sign-in was verified: the switch starts off, no session there was says a
+// moment, and no row changes; its CHECKs; and its down-step, which refuses while the
 // switch is on, says how many marks it drops, and leaves 57's schema with
 // the notices in it.
 func TestMigration0058(t *testing.T) {
@@ -29,9 +30,10 @@ func TestMigration0058(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO contract_person_notices(user_id, kind, at, counts) VALUES ($1, 'credentials_revoked', now(), '{"sessions": 1}')`, w.owner)
+	exec(`INSERT INTO sessions(user_id, tenant_id, token_hash, expires_at) VALUES ($1, $2, decode(repeat('01', 32), 'hex'), now() + interval '1 day')`, w.owner, w.tenant)
 	shape57, rows57 := schemaShape(t, pool), contents(t, pool)
-	if len(rows57["contract_persons"]) == 0 {
-		t.Fatal("the world has no person: this test proves nothing about their rows")
+	if len(rows57["contract_persons"]) == 0 || len(rows57["sessions"]) == 0 {
+		t.Fatal("the world has no person or no session: this test proves nothing about their rows")
 	}
 	if err := run(ctx, pool, lg, through58); err != nil {
 		t.Fatal(err)
@@ -48,6 +50,7 @@ func TestMigration0058(t *testing.T) {
 	added := map[string]map[string]any{
 		"contract_settings_state": {"recovery_notice": "off", "recovery_notice_at": nil},
 		"contract_persons":        {"recovery_notice_seq": nil},
+		"sessions":                {"verified_at": nil},
 	}
 	for table, rows := range rows58 {
 		var less []string
@@ -100,6 +103,7 @@ func TestMigration0058(t *testing.T) {
 	refused(58, "the recovery notice is on: run whatserverd contract recovery-notice off first")
 	exec(`UPDATE contract_settings_state SET recovery_notice = 'off'`)
 	exec(`UPDATE contract_persons SET recovery_notice_seq = 7`)
+	exec(`UPDATE sessions SET verified_at = now()`)
 	if _, err := operator.Exec(ctx, downStepSQL(t, 58)); err != nil {
 		t.Fatalf("the down-step: %v", err)
 	}

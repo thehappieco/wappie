@@ -606,13 +606,27 @@ func TestApplyWhileTheirMoveRuns(t *testing.T) {
 }
 
 // The same with nothing in the workspace but the session: the apply does
-// not call the recovery done while an act may still be making something.
+// not call the recovery done while an act may still be making something,
+// with a session from before it or one whose sign-in it overtook.
 func TestRecoveryWaitsForAnActItCannotSee(t *testing.T) {
+	for _, overtaken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("overtaken %v", overtaken), func(t *testing.T) { recoveryWaitsForAnAct(t, overtaken) })
+	}
+}
+
+func recoveryWaitsForAnAct(t *testing.T, overtaken bool) {
 	w := newApplyWorld(t)
 	ctx := context.Background()
 	p := w.person(t)
 	team := w.team(t, "Vendas", applyMember{p.user, "owner", ""})
-	s := w.session(t, p.user, team, w.at(t, "-2 hours"), uuid.Nil)
+	began := w.at(t, "-2 hours")
+	if overtaken {
+		began = w.at(t, "-30 minutes")
+	}
+	s := w.session(t, p.user, team, began, uuid.Nil)
+	if overtaken {
+		w.exec(t, `UPDATE sessions SET verified_at = $2 WHERE id = $1`, s, w.at(t, "-2 hours"))
+	}
 	at := w.at(t, "-1 hour")
 	w.put(t, p, docSpec{teams: []docTeam{{id: team, role: "owner"}}})
 	w.apply(t, p)

@@ -424,6 +424,113 @@ func TestApplyEndsSessionsByFamilyStart(t *testing.T) {
 	}
 }
 
+// signIn starts a session of p in tenant now, whose sign-in through the
+// provider was verified at verified.
+func (w *applyWorld) signIn(t *testing.T, p applyPerson, tenant uuid.UUID, verified time.Time) store.Session {
+	t.Helper()
+	_, s, err := store.NewUsers(w.pool).StartPlatformSession(context.Background(), store.User{ID: p.user, TenantID: tenant}, "test", time.Time{}, verified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// A sign-in that "sign out everywhere" overtook: verified before it, its
+// session begun after it and before its document came. The session ends, a
+// workspace session switched from it and a link's too. One verified after it
+// stays, and so does one that says no moment and began after it.
+func TestApplyEndsAnOvertakenSignIn(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	users := store.NewUsers(w.pool)
+	p := w.person(t)
+	team := w.team(t, "Vendas", applyMember{p.user, "owner", ""})
+	verified, at, after := w.at(t, "-2 minutes"), w.at(t, "-1 minute"), w.at(t, "-30 seconds")
+	switched := func(source store.Session) uuid.UUID {
+		t.Helper()
+		_, s, err := users.StartWorkspaceSession(ctx, store.User{ID: p.user, TenantID: team}, "test", source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.ID
+	}
+	overtaken, later := w.signIn(t, p, p.personal, verified), w.signIn(t, p, p.personal, after)
+	overtakenTeam, laterTeam := switched(overtaken), switched(later)
+	_, link, err := users.StartLinkedSession(ctx, store.User{ID: p.user, TenantID: p.personal}, "test", verified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, password, err := users.StartSession(ctx, store.User{ID: p.user, TenantID: p.personal}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[uuid.UUID]*time.Time{overtaken.ID: &verified, overtakenTeam: &verified, link.ID: &verified,
+		later.ID: &after, laterTeam: &after, password.ID: nil} {
+		var got *time.Time
+		if err := w.pool.QueryRow(ctx, `SELECT verified_at FROM sessions WHERE id = $1`, id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if (got == nil) != (want == nil) || got != nil && !got.Equal(*want) {
+			t.Fatalf("a session says its sign-in was verified at %v, want %v", got, want)
+		}
+	}
+	// It ends no key, one the overtaken session made neither.
+	k := w.key(t, team, p.user, uuid.Nil, w.at(t, "0 seconds"))
+	w.put(t, p, docSpec{sessions: &at, teams: []docTeam{{id: team, role: "owner"}}})
+	diffs, _, err := w.c.DifferencesOf(ctx, p.sub)
+	if err != nil || !slices.ContainsFunc(diffs, func(d store.ContractDifference) bool { return d.Kind == store.DiffSessionsWouldEnd && d.Count == 3 }) {
+		t.Fatalf("what observe says: %+v %v", diffs, err)
+	}
+	r := w.apply(t, p)
+	if len(r.Actions) != 1 || action(t, r, store.ApplySessionsEnded).Count != 3 {
+		t.Fatalf("the apply: %+v", r.Actions)
+	}
+	w.ended(t, "sessions", "sessions", map[uuid.UUID]bool{overtaken.ID: true, overtakenTeam: true, link.ID: true,
+		later.ID: false, laterTeam: false, password.ID: false})
+	w.ended(t, "keys", "api_keys", map[uuid.UUID]bool{k: false})
+}
+
+// A recovery that overtook a sign-in ends its session and what that session
+// made, one signed out since too; what a session verified after the recovery
+// made, or one that says no moment and began after it, stays.
+func TestApplyRecoveryEndsWhatAnOvertakenSignInMade(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	team := w.team(t, "Vendas", applyMember{p.user, "owner", ""})
+	out := w.team(t, "Suporte", applyMember{p.user, "owner", ""})
+	noMoment := w.team(t, "Piloto", applyMember{p.user, "owner", ""})
+	verified, at, after := w.at(t, "-2 minutes"), w.at(t, "-1 minute"), w.at(t, "-30 seconds")
+	overtaken, signedOut, later := w.signIn(t, p, team, verified), w.signIn(t, p, out, verified), w.signIn(t, p, p.personal, after)
+	_, password, err := store.NewUsers(w.pool).StartSession(context.Background(), store.User{ID: p.user, TenantID: noMoment}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := w.at(t, "0 seconds")
+	byOvertaken, bySignedOut := w.key(t, team, p.user, uuid.Nil, now), w.key(t, out, p.user, uuid.Nil, now)
+	byLater, byPassword := w.key(t, p.personal, p.user, uuid.Nil, now), w.key(t, noMoment, p.user, uuid.Nil, now)
+	conn, item, code := w.connection(t, team, p.user, now), w.keychain(t, team, p.user, now), w.invite(t, team, p.user, now)
+	svc := w.service(t, team, p.user, now)
+	w.exec(t, `UPDATE sessions SET revoked_at = clock_timestamp() WHERE id = $1`, signedOut.ID)
+	w.put(t, p, docSpec{creds: &at, sessions: &at, teams: []docTeam{{id: team, role: "owner"}, {id: out, role: "owner"}, {id: noMoment, role: "owner"}}})
+	if d := w.wouldStop(t, p); d == nil || d.Keys != 2 || d.Connections != 2 || d.Services != 1 || d.Invites != 1 {
+		t.Fatalf("credentials_would_stop: %+v", d)
+	}
+	r := w.apply(t, p)
+	if a := action(t, r, store.ApplyCredentialsStopped); a.Lost != (store.LossCounts{Keys: 2, Connections: 1, Keychain: 1, Invites: 1}) || a.Services != 1 {
+		t.Fatalf("the apply: %+v", a)
+	}
+	w.ended(t, "sessions", "sessions", map[uuid.UUID]bool{overtaken.ID: true, later.ID: false, password.ID: false})
+	w.ended(t, "keys", "api_keys", map[uuid.UUID]bool{byOvertaken: true, bySignedOut: true, byLater: false, byPassword: false})
+	w.ended(t, "connections", "mcp_connections", map[uuid.UUID]bool{conn: true})
+	w.ended(t, "invitations", "invites", map[uuid.UUID]bool{code: true})
+	if n := w.count(t, team, `SELECT count(*) FROM ai_keychain WHERE id = $1 AND deleted_at IS NULL`, item); n != 0 {
+		t.Fatal("a saved AI key of the overtaken session lives on")
+	}
+	if role, _ := w.membership(t, team, svc); role != "" {
+		t.Fatalf("a service account it let in: %q", role)
+	}
+}
+
 // A document with a time over 5 minutes ahead is refused whole: it ends no
 // session, and the last good one still stands and applies.
 func TestApplyFutureTimeIsRefused(t *testing.T) {

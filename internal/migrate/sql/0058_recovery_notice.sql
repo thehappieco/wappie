@@ -2,7 +2,9 @@
 -- person's document. The platform's older releases refuse a whole document
 -- that carries one, so an operator turns the sending on once the platform's
 -- release reads it, and off before that release is rolled back (whatserverd
--- contract recovery-notice on|off).
+-- contract recovery-notice on|off). And, on its own, when a session's
+-- sign-in was verified, so that a "sign out everywhere" or a recovery of the
+-- platform's ends a session whose sign-in it overtook.
 --
 --   contract_settings_state.recovery_notice  the switch, off until an
 --                       operator turns it on: a person's document carries no
@@ -13,6 +15,13 @@
 --                       the last document made with the notice, NULL once one
 --                       without it is accepted: whose document the platform
 --                       may still hold with it.
+--   sessions.verified_at
+--                       when Wappie began to verify the sign-in through the
+--                       identity provider that the session comes from, or
+--                       made the ticket that sign-in spent; a workspace
+--                       switch copies it. NULL for any other sign-in and for
+--                       every session begun before this migration: those are
+--                       judged by when they began, as before.
 --
 -- No table is added, no row-level security changes and no row changes.
 --
@@ -26,7 +35,9 @@
 -- counted: an older leader never sends one, and sends every document again as
 -- it starts. The notices stay, unsent, and after a later re-up the switch
 -- starts off and every mark is gone (whatserverd contract recovery-notice off
--- -all marks every document again).
+-- -all marks every document again). It also loses when each session's sign-in
+-- was verified, which an older binary does not read: those sessions are then
+-- judged by when they began, after a later re-up too.
 --
 --      BEGIN;
 --      SELECT pg_advisory_xact_lock(6289348710053007958);
@@ -41,6 +52,7 @@
 --        RAISE NOTICE 'dropping the mark of % documents not yet sent again without the recovery notice',
 --          (SELECT count(*) FROM contract_persons WHERE recovery_notice_seq IS NOT NULL);
 --      END $$;
+--      ALTER TABLE sessions DROP COLUMN verified_at;
 --      ALTER TABLE contract_persons DROP COLUMN recovery_notice_seq;
 --      ALTER TABLE contract_settings_state DROP COLUMN recovery_notice_at, DROP COLUMN recovery_notice;
 --      DELETE FROM schema_migrations WHERE version = 58;
@@ -53,3 +65,4 @@ ALTER TABLE contract_settings_state
     ADD COLUMN recovery_notice text NOT NULL DEFAULT 'off' CHECK (recovery_notice IN ('off', 'on')),
     ADD COLUMN recovery_notice_at timestamptz;
 ALTER TABLE contract_persons ADD COLUMN recovery_notice_seq bigint CHECK (recovery_notice_seq >= 1);
+ALTER TABLE sessions ADD COLUMN verified_at timestamptz;

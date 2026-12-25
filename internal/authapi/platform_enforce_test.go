@@ -268,9 +268,19 @@ func TestSignInBehindSignOutEverywhere(t *testing.T) {
 	if n := h.sessions(t, p.sub); n != before {
 		t.Fatalf("%d sessions began behind the sign-out", n-before)
 	}
-	// This one's auth_time, five seconds ago, is before the sign-out.
-	if code, out := h.signIn(t, p, 1); code != http.StatusOK || out.Kind != "session" {
+	// This one's auth_time, five seconds ago, is before the sign-out. Its
+	// session keeps when this process began to verify it.
+	asked := time.Now().Truncate(time.Microsecond)
+	code, out := h.signIn(t, p, 1)
+	if code != http.StatusOK || out.Kind != "session" {
 		t.Fatalf("the next one, with an older auth_time: %d %+v\n%s", code, out, h.logs)
+	}
+	var verified *time.Time
+	if err := h.pool.QueryRow(context.Background(), `SELECT verified_at FROM sessions WHERE id = $1`, h.sessionID(t, out.Token)).Scan(&verified); err != nil {
+		t.Fatal(err)
+	}
+	if verified == nil || verified.Before(asked) || verified.After(time.Now()) {
+		t.Fatalf("its sign-in was verified at %v, asked at %v", verified, asked)
 	}
 }
 

@@ -574,8 +574,8 @@ difference as a group `d1`, `d2`, … of ids, roles, statuses and counts.
 | `membership_status` | the membership here is disabled while the document lists it |
 | `team_closed` | the platform's team is closed and Wappie's is not |
 | `name` | the platform's team has another name (never logged) |
-| `sessions_would_end` | live sessions that began before the document's `sessions_revoked_at` |
-| `credentials_would_stop` | what enforce ends at its `credentials_revoked_at`: API keys, connections, saved AI keys, pending invitations and standing service accounts made before it, or after it by a session that began before it |
+| `sessions_would_end` | live sessions that began, or whose sign-in was verified, before the document's `sessions_revoked_at` |
+| `credentials_would_stop` | what enforce ends at its `credentials_revoked_at`: API keys, connections, saved AI keys, pending invitations and standing service accounts made before it, or after it by a session that began, or whose sign-in was verified, before it |
 | `unnamed_tenant` | (`contract diff` only) a team here that no document names |
 
 ```
@@ -2357,7 +2357,8 @@ operator's command waits 5 seconds for a lock.
   person within the hour: then their last document counts, and is applied
   the same way. A link refused so stands: the next sign-in finds the account
   linked. A sign-in that the platform's "sign out everywhere" overtook is
-  answered `503` too, and the next one works.
+  answered `503` too, and the next one works; when its document comes only
+  after the session began, the session ends with the others.
 - **A team's own change that waits**, its new name say, refuses nobody: the
   leader applies it. A closing refuses its people until it is applied, since
   the team is still open to them.
@@ -2388,15 +2389,18 @@ operator's command waits 5 seconds for a lock.
   own disable is never lifted. A disable and an enable between two passes
   still end what the person began or made before that disable.
 - **`sessions_revoked_at`** ends each session whose family began before it,
-  and nothing else.
+  or whose sign-in through id. Wappie began to verify before it
+  (`sessions.verified_at`, 0058; without one, only when it began counts), and
+  nothing else.
 - **`credentials_revoked_at`** (a recovery) ends, beside that, what the
   person made before it: API keys, assistants, AI connections (reason
   `credentials_revoked`), saved AI keys, pending invitations, and the
   standing service accounts they invited. Something made after it counts
-  too when a session of theirs from before it was alive in that workspace
-  then: such a session goes on making things until the recovery is applied.
-  Who invited a service account is kept for as long as the account
-  (`contract_service_inviters`), and not only while its invitation is.
+  too when a session of theirs from before it, by that same rule, was alive
+  in that workspace then: such a session goes on making things until the
+  recovery is applied. Who invited a service account is kept for as long as
+  the account (`contract_service_inviters`), and not only while its
+  invitation is.
 - **`closed`** suspends the person, takes them out of every team and
   records the closing once (`contract_closings`). Nothing else happens to
   it in this release: their personal workspace, its numbers and the person
