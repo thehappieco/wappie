@@ -1102,6 +1102,17 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		says("deployment.md", "`0058_recovery_notice.sql`")
 		says("deployment.md", "It comes before 0057's down-step, whose guard refuses while 58 is applied")
 		says("deployment.md", "[Rolling back below 0058](#rolling-back-below-0058)")
+		// The commands that clear what 0057's down-step refuses for need 58.
+		if !strings.Contains(sql, "So to go below 57 too, clear before this one everything") {
+			t.Error("0058's header no longer says to clear what stops 0057's down-step first")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0058"); !strings.Contains(section, "first clear, with 0058 still applied, everything") ||
+			!strings.Contains(section, "start this release's server once, which applies 0058 again") {
+			t.Error("the way back below 0058 no longer says what to clear first, or the way out")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0057"); !strings.Contains(section, "Before 0058's down-step, since no command works after it") {
+			t.Error("the way back below 0057 no longer says that its commands come before 0058's down-step")
+		}
 		says("contract.md", "[Rolling back below 0058](deployment.md#rolling-back-below-0058)")
 	})
 

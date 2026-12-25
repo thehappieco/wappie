@@ -1245,7 +1245,15 @@ reinstalls it (`contract-secret reset`, then the install).
 
 A binary older than 0058 (the switch of the recovery's notice, and when a
 session's sign-in was verified) refuses a database at version 58, so its
-down-step comes first. In this order:
+down-step comes first. The two migrations are of one release, and no binary
+works at 57: every command of this release refuses that schema, the ones
+that clear what stops 0057's down-step included. So to go below 57 too,
+first clear, with 0058 still applied, everything [0057's down-step refuses
+for](#rolling-back-below-0057): the contract at `observe`, no open hold
+(`whatserverd contract holds`), and no account or team suspended by a
+document. If 0057's down-step refuses all the same, start this release's
+server once, which applies 0058 again, clear the cause, and begin again
+here. In this order:
 
 1. `whatserverd contract recovery-notice off`, and wait until `whatserverd
    contract recovery-notice status` says that the platform holds no document
@@ -1280,14 +1288,17 @@ at version 57, so its down-step comes first, after 0058's ([Rolling back
 below 0058](#rolling-back-below-0058)) where 58 is applied. 0057 changes nothing by itself:
 the mode stays what it was. In this order:
 
-1. Take a snapshot: it is what keeps the records the down-step loses. If
-   the contract is at `enforce`, tell the platform, then `whatserverd
-   contract mode observe`.
+1. Before 0058's down-step, since no command works after it: take a
+   snapshot, which is what keeps the records the down-step loses. If the
+   contract is at `enforce`, tell the platform, then `whatserverd contract
+   mode observe`. Clear what step 3 refuses for.
 2. Stop `wappie-billing`, then the server.
 3. The down-step in the header of `0057_contract_enforce.sql`, after
    checking the file's sha256 against the release's (`migration57_sha256`
    in a hosted `RELEASE.json`), as the owner of the tables, in its one
-   transaction. It refuses, and a refusal changes nothing, with:
+   transaction. It refuses, and a refusal changes nothing (but the schema is
+   then at 57: [the way out](#rolling-back-below-0058) is to start this
+   release's server once), with:
    - `a migration after 0057 is applied; run its down-step first`;
    - `the contract is at enforce: run whatserverd contract mode observe
      first`;

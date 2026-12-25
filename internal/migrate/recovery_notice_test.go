@@ -129,6 +129,42 @@ func TestMigration0058(t *testing.T) {
 	}
 }
 
+// Between the two down-steps no command works, so what stops 0057's is
+// cleared before 0058's, or after 0058 is applied again, as
+// docs/deployment.md says.
+func TestRollbackStoppedAt57(t *testing.T) {
+	ctx := context.Background()
+	through58 := migrationsThrough(t, 58)
+	pool, _ := at57(t)
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	lg := quietLogger(t)
+	if err := run(ctx, pool, lg, through58); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO contract_closings(sub, confirmed_at, purge_due_at) VALUES (uuidv7(), now(), now())`)
+	exec(downStepSQL(t, 58))
+	if _, err := pool.Exec(ctx, downStepSQL(t, 57)); err == nil || !strings.Contains(err.Error(), "a confirmed closing is under way") {
+		t.Fatalf("0057's down-step: %v", err)
+	}
+	if err := requireCurrent(ctx, pool, through58); err == nil {
+		t.Fatal("a command of the release works at 57: the docs say none does")
+	}
+	if err := run(ctx, pool, lg, through58); err != nil {
+		t.Fatalf("the release's server at 57: %v", err)
+	}
+	if err := requireCurrent(ctx, pool, through58); err != nil {
+		t.Fatalf("a command after it: %v", err)
+	}
+	exec(`DELETE FROM contract_closings`)
+	exec(downStepSQL(t, 58))
+	exec(downStepSQL(t, 57))
+}
+
 // Every table of the newest schema is still at 58 what the tests above say:
 // a database migrated from nothing has the switch off.
 func TestRecoveryNoticeStartsOff(t *testing.T) {
