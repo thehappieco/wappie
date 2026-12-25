@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -100,6 +101,32 @@ func TestContractRefusals(t *testing.T) {
 				t.Fatal("LoadContract accepted what Load refuses")
 			}
 		})
+	}
+}
+
+// The mode the installation was last left at: optional, one of the three,
+// checked with or without a contract, and only a mode below it is lower.
+func TestContractExpectedMode(t *testing.T) {
+	below := map[string][]string{"": nil, "off": nil, "observe": {"off"}, "enforce": {"off", "observe"}}
+	for expected, lower := range below {
+		minimalEnv(t)
+		t.Setenv("WS_CONTRACT_EXPECTED_MODE", " "+expected+" ")
+		cfg, err := Load()
+		if err != nil || cfg.Contract.ExpectedMode != expected {
+			t.Fatalf("%q: %q %v", expected, cfg.Contract.ExpectedMode, err)
+		}
+		for _, mode := range []string{"off", "observe", "enforce", "unknown", ""} {
+			if got := cfg.Contract.ModeBelow(mode); got != slices.Contains(lower, mode) {
+				t.Errorf("expected %q, at %q: lower is %v", expected, mode, got)
+			}
+		}
+	}
+	for _, set := range []func(*testing.T){minimalEnv, prodContract} {
+		set(t)
+		t.Setenv("WS_CONTRACT_EXPECTED_MODE", "Enforce")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WS_CONTRACT_EXPECTED_MODE must be off, observe or enforce") {
+			t.Fatalf("an unknown mode: %v", err)
+		}
 	}
 }
 

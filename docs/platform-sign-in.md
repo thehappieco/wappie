@@ -449,10 +449,20 @@ intent row ([the round and the sweep](contract.md#sign-in-the-round-and-the-swee
   Wappie's own refusals, so a rewrapping or a locally disabled sign-in
   subscribes too. A changed account key never does, and neither does an
   unlinked sign-in, which only gets a ticket (an abandoned ticket would
-  leave a subscription). It never refuses (fail-static, the spec's 7.2): a
-  document that is not `active`, or no document while the last trusted
-  `published_through` is over an hour old, logs WARN "contract: sign-in
-  would refuse" and the sign-in goes on.
+  leave a subscription). At `observe` it never refuses (fail-static, the
+  spec's 7.2): a document that is not `active`, or no document while the last
+  trusted `published_through` is over an hour old, logs WARN "contract:
+  sign-in would refuse" and the sign-in goes on. At `enforce` the document is
+  applied first, and the sign-in may get no session:
+  - `403 account_disabled`: the document is not `active`;
+  - `503 memberships_unconfirmed`, `Retry-After: 60` ("could not confirm your
+    memberships with The Happie Co; try again in a minute"): no document and
+    nothing vouches for the last one, a document not applied yet, or a "sign
+    out everywhere" since this sign-in began.
+  After a link that is refused so, the link stands and the next sign-in works
+  ([who applies, and when](contract.md#who-applies-and-when)). In any mode, a
+  workspace lost between its choice and the session is chosen again, once;
+  lost twice, the answer is the same `503`.
 - **A new account** (`/platform/account`), once the contract has been
   observed, in every mode since (`off` included): its sub is subscribed
   before the account is made, and its personal workspace takes the id of
@@ -472,6 +482,9 @@ intent row ([the round and the sweep](contract.md#sign-in-the-round-and-the-swee
     "refused a new account: its personal workspace's id is a workspace here
     already", a `platform_home_taken` security event (the sub only), and
     the sub unsubscribed.
+
+  At `enforce` the teams its document lists are applied before its first
+  session.
 - **Unsubscribing** a refused sign-up: `email_taken`, `workspace_conflict`
   and a document not `active` send `DELETE /contract/v1/accounts/{sub}` once
   a fresh read finds the sub still not linked; `already_linked` and
@@ -481,7 +494,8 @@ intent row ([the round and the sweep](contract.md#sign-in-the-round-and-the-swee
   unsubscribed.
 - **The step-up's GET.** After `/platform/step-up/finish`, while the
   contract is on, a stale person's document is asked for, so the act the
-  step-up opens (a deletion, a recovery) finds them fresh. Its failure
+  step-up opens (a deletion, a recovery) finds them fresh; at `enforce` it is
+  applied too. Its failure
   changes nothing.
 
 ### Discovery and headers

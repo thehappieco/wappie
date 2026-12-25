@@ -310,7 +310,7 @@ func TestPlatformLinkRechecksTheAccountUnderItsLock(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				_, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: ticket, Proof: store.LegacyProof{Email: email, Secret: "auth-key"}, Wrap: wrap})
+				_, _, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: ticket, Proof: store.LegacyProof{Email: email, Secret: "auth-key"}, Wrap: wrap})
 				done <- err
 			}()
 			for deadline := time.Now().Add(10 * time.Second); ; {
@@ -402,7 +402,7 @@ func TestPlatformSessionProofIsTheProvidersAuthTime(t *testing.T) {
 	f := newPlatformFixture(t)
 	ctx := context.Background()
 	f.legacy(t, "lia@example.com", "lia-auth-key")
-	linked, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, uuid.New(), "lia@id.example.com", uuid.Nil),
+	linked, _, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, uuid.New(), "lia@id.example.com", uuid.Nil),
 		Proof: store.LegacyProof{Email: "lia@example.com", Secret: "lia-auth-key"}, Wrap: platformWrap(t)})
 	if err != nil {
 		t.Fatalf("link: %v", err)
@@ -433,7 +433,7 @@ func TestPlatformSessionProofIsTheProvidersAuthTime(t *testing.T) {
 			// A provider's clock ahead of this one earns nothing past now.
 			{"an auth_time an hour ahead", time.Now().Add(time.Hour), 9 * time.Minute, stepup.Window},
 		} {
-			_, s, err := f.users.StartPlatformSession(ctx, user, "test", tc.authTime)
+			_, s, err := f.users.StartPlatformSession(ctx, user, "test", tc.authTime, time.Now())
 			if err != nil {
 				t.Fatalf("%s, %s: session: %v", name, tc.what, err)
 			}
@@ -458,7 +458,7 @@ func TestPlatformSessionProofIsTheProvidersAuthTime(t *testing.T) {
 		}
 	}
 	// The mark reads back with the token.
-	token, _, err := f.users.StartPlatformSession(ctx, native, "test", time.Time{})
+	token, _, err := f.users.StartPlatformSession(ctx, native, "test", time.Time{}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +466,7 @@ func TestPlatformSessionProofIsTheProvidersAuthTime(t *testing.T) {
 		t.Fatalf("the session read back: %+v %v", s, err)
 	}
 	// A link proves the old password now.
-	_, s, err := f.users.StartLinkedSession(ctx, linked, "test")
+	_, s, err := f.users.StartLinkedSession(ctx, linked, "test", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,6 +493,7 @@ func TestPlatformSessionProofIsTheProvidersAuthTime(t *testing.T) {
 
 // A new account's first session starts with the auth_time of the userinfo
 // its ticket was issued on, which the ticket keeps; none when it had none.
+// It stands on the ticket's making, on the database's clock.
 func TestPlatformTicketKeepsTheAuthTime(t *testing.T) {
 	f := newPlatformFixture(t)
 	ctx := context.Background()
@@ -512,9 +513,16 @@ func TestPlatformTicketKeepsTheAuthTime(t *testing.T) {
 		if err != nil || !ticket.AuthTime.Equal(want) {
 			t.Fatalf("%s: the ticket's auth_time %v %v", name, ticket.AuthTime, err)
 		}
-		user, authTime, err := f.users.SignupPlatform(ctx, store.NewPlatformUser{Ticket: secret, PublicKey: platformBytes(t, 32), Wrap: platformWrap(t)})
-		if err != nil || user.ID != sub || !authTime.Equal(want) {
-			t.Fatalf("%s: the new account's auth_time %v %v", name, authTime, err)
+		var made time.Time
+		if err := f.pool.QueryRow(ctx, `SELECT created_at FROM platform_login_tickets WHERE sub = $1`, sub).Scan(&made); err != nil {
+			t.Fatal(err)
+		}
+		user, spent, err := f.users.SignupPlatform(ctx, store.NewPlatformUser{Ticket: secret, PublicKey: platformBytes(t, 32), Wrap: platformWrap(t)})
+		if err != nil || user.ID != sub || spent.Sub != sub || !spent.AuthTime.Equal(want) {
+			t.Fatalf("%s: the new account's auth_time %v %v", name, spent.AuthTime, err)
+		}
+		if !ticket.IssuedAt.Equal(made) || !spent.IssuedAt.Equal(made) {
+			t.Fatalf("%s: the ticket was made at %v, read as %v and spent as %v", name, made, ticket.IssuedAt, spent.IssuedAt)
 		}
 	}
 }
@@ -536,7 +544,7 @@ func TestProviderStepUpOneStartOneProof(t *testing.T) {
 	checker := stepup.Recent(f.users)
 	session := func() store.Session {
 		t.Helper()
-		_, s, err := f.users.StartPlatformSession(ctx, user, "test", time.Time{})
+		_, s, err := f.users.StartPlatformSession(ctx, user, "test", time.Time{}, time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -717,7 +725,7 @@ func TestProviderStepUpAcrossTheSessionFamily(t *testing.T) {
 	}
 	family := func() (login, switched store.Session) {
 		t.Helper()
-		_, login, err := f.users.StartPlatformSession(ctx, user, "test", time.Time{})
+		_, login, err := f.users.StartPlatformSession(ctx, user, "test", time.Time{}, time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -871,7 +879,7 @@ func TestProviderStepUpNewerStartVoidsTheFamilys(t *testing.T) {
 	}
 	family := func() (login, a, b store.Session) {
 		t.Helper()
-		_, login, err := f.users.StartPlatformSession(ctx, user, "test", time.Time{})
+		_, login, err := f.users.StartPlatformSession(ctx, user, "test", time.Time{}, time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1000,7 +1008,7 @@ func TestPlatformPinAndLinkReads(t *testing.T) {
 		t.Fatalf("an unlinked account: %v", err)
 	}
 	linkSub := uuid.New()
-	if _, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, linkSub, "ria@id.example.com", uuid.Nil),
+	if _, _, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, linkSub, "ria@id.example.com", uuid.Nil),
 		Proof: store.LegacyProof{Email: "ria@example.com", Secret: "ria-auth-key"}, Wrap: platformWrap(t)}); err != nil {
 		t.Fatal(err)
 	}
@@ -1044,7 +1052,7 @@ func TestPlatformAddressIsVerified(t *testing.T) {
 		user  store.User
 		email string
 	}{{same, "RUI@example.com"}, {other, "ria@id.example.com"}} {
-		if _, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, uuid.New(), link.email, uuid.Nil),
+		if _, _, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, uuid.New(), link.email, uuid.Nil),
 			Proof: store.LegacyProof{Email: link.user.Email, Secret: strings.Split(link.user.Email, "@")[0] + "-auth-key"}, Wrap: platformWrap(t)}); err != nil {
 			t.Fatal(err)
 		}
@@ -1065,7 +1073,7 @@ func TestMigration0048DownStepAfter0049(t *testing.T) {
 	f := newPlatformFixture(t)
 	ctx := context.Background()
 	f.legacy(t, "lia@example.com", "lia-auth-key")
-	if _, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, uuid.New(), "lia@id.example.com", uuid.Nil),
+	if _, _, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, uuid.New(), "lia@id.example.com", uuid.Nil),
 		Proof: store.LegacyProof{Email: "lia@example.com", Secret: "lia-auth-key"}, Wrap: platformWrap(t)}); err != nil {
 		t.Fatalf("link: %v", err)
 	}
@@ -1131,7 +1139,7 @@ func TestMigration0048DownStep(t *testing.T) {
 	ctx := context.Background()
 	legacy := f.legacy(t, "lia@example.com", "lia-auth-key")
 	linkSub := uuid.New()
-	linked, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, linkSub, "lia@id.example.com", uuid.Nil),
+	linked, _, err := f.users.LinkLegacy(ctx, store.LegacyLink{Ticket: f.ticket(t, store.TicketNew, linkSub, "lia@id.example.com", uuid.Nil),
 		Proof: store.LegacyProof{Email: "lia@example.com", Secret: "lia-auth-key"}, Wrap: platformWrap(t)})
 	if err != nil {
 		t.Fatalf("link: %v", err)
@@ -1141,15 +1149,15 @@ func TestMigration0048DownStep(t *testing.T) {
 	// one confirmed at the provider since, a workspace switch from that
 	// one, the link's own session, and one with the old password. Every one
 	// but the last came through the provider.
-	_, throughProvider, err := f.users.StartPlatformSession(ctx, linked, "test", time.Time{})
+	_, throughProvider, err := f.users.StartPlatformSession(ctx, linked, "test", time.Time{}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, signedIn, err := f.users.StartPlatformSession(ctx, linked, "test", time.Now().Add(-time.Minute))
+	_, signedIn, err := f.users.StartPlatformSession(ctx, linked, "test", time.Now().Add(-time.Minute), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, confirmed, err := f.users.StartPlatformSession(ctx, linked, "test", time.Time{})
+	_, confirmed, err := f.users.StartPlatformSession(ctx, linked, "test", time.Time{}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1164,7 +1172,7 @@ func TestMigration0048DownStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, linkSession, err := f.users.StartLinkedSession(ctx, linked, "test")
+	_, linkSession, err := f.users.StartLinkedSession(ctx, linked, "test", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

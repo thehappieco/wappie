@@ -92,7 +92,8 @@ func (m *Members) paced(ctx context.Context) error { return m.pacing.wait(ctx, m
 // whose PUT failed (no answer, a refusal, a not_found, which never means
 // closed) is tried again by the next pass, after the subs not yet tried,
 // and the pass records the failure's class (RoundFailed), which contract
-// status --check reports once the run has lasted.
+// status --check reports once the run has lasted. At enforce each batch's
+// documents wake the leader's pass, which applies them.
 func (m *Members) Round(ctx context.Context) (bool, error) {
 	if !m.connected() {
 		return false, ErrUnavailable
@@ -128,6 +129,9 @@ func (m *Members) Round(ctx context.Context) (bool, error) {
 				}
 				failed = putClass(err)
 			}
+		}
+		if progressed && m.enforcing(ctx) {
+			m.wakeApply()
 		}
 		if !progressed {
 			// Every sub left was tried in this pass and has no document.

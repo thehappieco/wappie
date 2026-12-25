@@ -59,7 +59,7 @@ func (h *Handler) acceptWorkspaceInvite(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	tenant, err := h.Users.AcceptWorkspaceInvite(r.Context(), user, req.Invite)
-	if errors.Is(err, store.ErrInvitationsPaused) {
+	if errors.Is(err, store.ErrInvitationsPaused) || errors.Is(err, store.ErrMembershipHeld) {
 		invitationsPaused(w)
 		return
 	}

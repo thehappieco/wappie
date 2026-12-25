@@ -23,6 +23,10 @@ func (e *endingHook) RequireWidening(ctx context.Context, _ string, _ uuid.UUID,
 	return membership.Verdict{}, e.end(ctx, parties[0].User)
 }
 
+// Binding is false, so the act does not look at its session again (stillIn)
+// and only the store's transaction sees that it ended.
+func (e *endingHook) Binding(context.Context) bool { return false }
+
 // TestSessionEndedBeforeTheKey: a session that ends between the hook and
 // the store's transaction issues no API key, and its socket closes as an
 // ended session's does: nothing is written to one, the refusal included.

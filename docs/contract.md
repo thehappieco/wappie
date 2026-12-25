@@ -96,6 +96,7 @@ their verdict, log "would refuse", and let the act go on
 | `WS_CONTRACT_KMS_KEY_ARN`, `WS_CONTRACT_KMS_REGION` | Wappie's own key, a full key ARN (never an alias), and its region. Required in prod with the transport. |
 | `WS_CONTRACT_LOADED_FILE` | Where the server publishes what it loaded, by default `/var/lib/wappie/contract-secrets.loaded`. |
 | `WS_TRIAL_KEY_RETIRED` | The sha256 (64 hexadecimal characters) of every `K_app` envelope recorded as exposed, separated by commas or spaces: never opened, and `contract trial-key resume` refused while the installed one is listed ([trial codes](#trial-codes-itemlinked-itemidentity_updated-and-the-link-check)). Kept outside the database. |
+| `WS_CONTRACT_EXPECTED_MODE` | The mode the installation was last left at: `off`, `observe` or `enforce`; empty checks nothing. It never sets the mode: a start whose database is at a lower one logs an ERROR and goes on ([Restoring with the contract](deployment.md#restoring-with-the-contract)). |
 
 All or nothing, as object storage is: a file or a key without a transport
 is refused, and so are relative paths in prod. **The secret is never a
@@ -366,7 +367,9 @@ Every process logs one line at start, after the deletion ledger's check:
 `contract: mode=off transport=none secret=missing`, with the mode the
 database holds (`unknown` when it cannot be read within seconds), the
 transport (`socket`, `tcp` or `none`) and the secret (`loaded`, `pending`:
-a file not loaded yet, or `missing`).
+a file not loaded yet, or `missing`). With `WS_CONTRACT_EXPECTED_MODE` set
+to a higher mode than that, one ERROR follows: "contract: the mode is lower
+than WS_CONTRACT_EXPECTED_MODE".
 
 ## Sign-in, the round and the sweep
 
@@ -381,11 +384,13 @@ a file not loaded yet, or `missing`).
   (`contract_accounts.answer_*`): one of the same version with another
   status or other workspaces is an ERROR ("contract: an answer differs from
   the stored document of its version"), and one of a lower version a WARN
-  ("contract: an answer is older than the stored document"). A returning
-  sign-in never waits on the platform: a document that is not `active`, or
-  no document while the last trusted `published_through` is over an hour
-  old, is logged WARN "contract: sign-in would refuse" (`reason`
+  ("contract: an answer is older than the stored document"). At observe a
+  returning sign-in never waits on the platform: a document that is not
+  `active`, or no document while the last trusted `published_through` is
+  over an hour old, is logged WARN "contract: sign-in would refuse" (`reason`
   `account_disabled`, `account_closed` or `stale`), and the sign-in goes on.
+  At `enforce` it may be refused
+  ([who applies, and when](#who-applies-and-when)).
   The routes, the home and the refusals are in
   [sign-in](platform-sign-in.md#the-contract-at-sign-in).
 - **Intent rows.** Every PUT is preceded by its own committed statement
@@ -425,7 +430,8 @@ a file not loaded yet, or `missing`).
 
 **One leader.** Of every process on one database, only the one that holds
 the advisory lock `contract` runs the background work: the follower, the
-round and the sweep, the snapshot sender and the event sender. A process
+round and the sweep, the snapshot sender, the event sender and, at
+`enforce`, the pass that applies the documents. A process
 tries the lock while the contract is on and its secret is loaded, every
 30 seconds and at once on a mode notice. The lock is held on a connection
 of its own, which is checked every 10 seconds: a lost connection ends the
@@ -580,7 +586,13 @@ checks nothing, and a mode this process never read counts as `enforce`.
   and after a GET that got no document they are refused for the same reason
   for 10 seconds, with no call. An `Always` party neither shares a GET nor
   skips one. A `throttled` GET is not remembered, nor one that ran out of
-  time after it waited for its token.
+  time after it waited for its token, nor one whose document could not be
+  applied.
+- **At enforce a GET's document is applied before the verdict**, so what it
+  takes away is gone when the act goes on. One that cannot be applied yet
+  refuses (`not_applied`): a number is moving out of the team, say. The act
+  then looks at its session again
+  ([who applies, and when](#who-applies-and-when)).
 - **The hot paths**, below enforce, never wait: a send's or a group act's
   check runs in the background on the stored freshness, at most once a
   minute per session, act and number (per connection and number for
@@ -589,8 +601,8 @@ checks nothing, and a mode this process never read counts as `enforce`.
   the rest are skipped. They make no contract call. At enforce each waits
   for its verdict instead: a fresh person's costs no call.
 - **The step-up's GET.** After a step-up at id., a stale person's document
-  is asked for, so an act right after it finds them fresh; its failure
-  changes nothing.
+  is asked for, so an act right after it finds them fresh, and at enforce
+  applied; its failure changes nothing.
 - **At observe nothing is refused** (the owner's decision, 2026-10-14): a
   verdict is logged WARN "freshness: would refuse" (act, workspace, user,
   sub, reason: `no_sub`, `account_disabled`, `account_closed`,
@@ -638,8 +650,7 @@ missing snapshot as unknown protection.
   or an owner's recovery, `devices.pause_cause` `person`), or `error` for
   any other pause (Wappie's own, around a move); else `active`. A paused
   number is never `active`. A number nobody can read is `active` until
-  Wappie pauses it, which only the release of a held removal does. Nothing
-  writes `applied_status` or that pause yet.
+  Wappie pauses it, which only the release of a held removal does.
 - **People**, by sub (a person with no platform link is never listed):
   everyone with a permission row or a key at an epoch not retired. `can` is
   their stored flags (`read`, `send`, `manage`); `reads` is Read, a key at
@@ -1954,7 +1965,7 @@ clean until its bounds pass:
   `result_parked`, `person_invalid`, and the entitlements part's
   `ent_feed_silent`, `ent_reset_loop`, `ent_ack_failing`,
   `ent_enforce_in_e0`, `usage_mismatch`, `usage_invalid`, and slice 19's
-  `trial_key`, `event_record`;
+  `trial_key`, `event_record`, and the apply's `apply_failed`;
 - while the contract is on:
   - `the feed was last read … (the platform alerts after 10 minutes)`, past
     5 minutes;
@@ -2086,6 +2097,18 @@ and `round_incomplete` if that keeps failing), and "contract: a new
 account's document names no personal workspace" (the sign-up is refused
 `503 platform_unavailable`).
 
+The apply's lines, at enforce only: INFO "contract apply: applied" (the
+version and what it changed, in counts) and "contract apply: another change
+is in the way; it is tried again"; WARN "contract apply: a part waits" (its
+`apply_held`, once for as long as it stays the same), "contract apply:
+operator disable stands", "contract apply: failed; it is tried again" and
+"contract apply: orphan service accounts left"; and one ERROR, recorded,
+"contract apply: keeps failing", for a person, a workspace, the holds, the
+sweep or the pass itself (`what`) that failed for 10 minutes. A failure's `class` is `busy`, `timeout`,
+`sqlstate_` and the code, or `other`, never its message. A refused sign-in is
+WARN "contract: sign-in refused" (`reason` `account_disabled`,
+`account_closed`, `stale`, `not_applied` or `unread`).
+
 **Lock order.** Every transaction that touches several of the contract's
 rows takes them in one order: `contract_state`, then `contract_accounts`
 by sub and `contract_workspaces` by id, then the workspace (`FOR KEY
@@ -2094,10 +2117,13 @@ SHARE`, behind a purge's `FOR UPDATE`), then its `item_events` rows in
 
 ## What enforce adds
 
-The engine that applies the documents is in the code (`internal/store`,
-DS61 in [decisions](decisions.md)), and nothing calls it yet: no pass
-runs it, no command switches to enforce, and every apply refuses in any
-other mode with nothing written.
+At `enforce` the server applies the stored documents
+([who applies, and when](#who-applies-and-when); DS61 in
+[decisions](decisions.md)). No command of this release switches to it, and
+every apply refuses in any other mode with nothing written. What an operator
+can run is [the dry run](#the-dry-run-contract-apply),
+which writes nothing, [the ask](#asking-the-platform-again-contract-ask) and
+[the commands by hand](#by-hand), which work in any mode.
 
 ### Applying the documents
 
@@ -2141,6 +2167,46 @@ waits for it, so its waits are short: 500 milliseconds for a workspace's
 row, then it does without that workspace; 2 seconds for any other lock and
 10 seconds in all, then it writes nothing and the next pass tries again. An
 operator's command waits 5 seconds for a lock.
+
+### Who applies, and when
+
+- **The leader's pass** applies everything stored and not wholly applied:
+  the workspaces that are ahead, the people, the open holds that end by
+  themselves, then, at the leader's start and every hour, the orphan service
+  accounts. It starts as soon as a feed page, the round or an ask stores a
+  document, or the mode changes, and every minute beside that. The feed
+  never waits for it. One that fails, or waits for another change, does not
+  stop the others; it goes last in the next pass, and after 10 minutes of
+  failures it is one ERROR ("contract apply: keeps failing", class
+  `apply_failed`). So is a pass that cannot go on at all.
+- **Before it answers a person**, the process that serves them applies that
+  person's own document: a returning sign-in, a link, a new account's first
+  session, an act's GET and a step-up's. With nothing pending for them it
+  takes no lock, so another's change never keeps them waiting.
+- **A returning sign-in, or a link, is refused** with no session when the
+  document is not `active` (`403 account_disabled`); when it could not be
+  applied, a number moving out of a team they were removed from say (`503
+  memberships_unconfirmed`, `Retry-After: 60`); and when the platform did
+  not answer, unless the last trusted `published_through` vouches for the
+  person within the hour: then their last document counts, and is applied
+  the same way. A link refused so stands: the next sign-in finds the account
+  linked. A sign-in that the platform's "sign out everywhere" overtook is
+  answered `503` too, and the next one works.
+- **A team's own change that waits**, its new name say, refuses nobody: the
+  leader applies it. A closing refuses its people until it is applied, since
+  the team is still open to them.
+- **An act let through looks at its session again**, for the document its own
+  GET brought may have ended it (a recovery, a "sign out everywhere") or
+  changed its role: a socket closes, a route answers `401`, or `403
+  not_authorized` for another role, and the act is not done.
+- **What it ends, it tells.** Once committed, an apply ends the relinks of
+  who lost a membership, wakes this process's sockets, which close, and has
+  the readers of the connections that ended told, without waiting for them
+  (the 30-second re-tell is the backstop). Another process's sockets close
+  within a second.
+- **A maintenance start applies nothing.** It stores the document a sign-in
+  gets, and refuses the sign-in (`503`) when applying it would change
+  anything. The next normal start applies what waited.
 
 ### Suspension, recovery and closing
 
@@ -2255,6 +2321,135 @@ person's row for the key proves nothing. An ended hold's row, ids and
 counts only, is deleted after 13 months. Each command that changed
 something records who ran it (`contract_operator_acts`).
 
+### The dry run: contract apply
+
+```
+whatserverd contract apply -dry-run [-sub S]
+whatserverd contract apply -read HEX -by NAME
+```
+
+`-dry-run`, in any mode, prints what a first pass at enforce would do, one
+line each, and writes nothing. It is the engine itself, run without
+writing (DS62 in [decisions](decisions.md)): it goes over every recorded
+workspace, every person Wappie holds, the open holds and the orphan
+service accounts, in a pass's order, each step after what the ones before
+would have changed. It ignores how far each document was applied, so what
+somebody changed here by hand since shows too, and with the generation
+confirmed it plans as if it were read. Ids, codes and counts only.
+
+| Line | |
+|---|---|
+| `person` | a person gone over, with the document's status, whether it names their personal workspace (`personal=match`, `mismatch` or `none`), and its teams |
+| `team_created`, `team_renamed`, `team_closed`, `team_reopened` | the team itself; created or renamed, `wversion=` is the version its name comes from, since no line has a name |
+| `member_added`, `member_enabled`, `role_changed` | a place in a team |
+| `member_lost` | a removal, with everything it ends; `held=` says why it would be held, and `stranded=` how many numbers it leaves with no reader |
+| `account_suspended`, `account_enabled`, `sessions_ended`, `credentials_stopped`, `closing_seen` | the account; `window=` counts what an older session made after the recovery |
+| `service_removed`, `service_kept`, `orphan_service` | a service account |
+| `hold_ends` | an open hold, `as=returned` or `gone` |
+| `part_held` | what would wait, with the `apply_held` above; with `workspace_moving`, what waits for the move has its own lines too |
+| `hold_open` | a hold that stays |
+| `person_missing` | a person with no document of this generation |
+| `operator_disable` | the document says active, and an operator disabled them |
+| `team_ownerless` | an open team left with no active owner here |
+| `unlinked_member` | a person in a platform's team with no `sub`: no document can list or remove them |
+| `service_inviter_unknown` | a standing service account nobody knows the inviter of: no recovery stops it |
+| `credentials_unproven` | things made after a revocation over 30 days old, when the sessions that would say who made them are deleted |
+| `orphan_last_key` | an orphan's key of a number no person reads |
+| `kept_service` | a service account kept for its keys |
+
+Then the generation, the totals and the digest:
+
+```
+generation G confirmed=true
+2 people, 0 actions, 0 held, 0 findings
+digest <64 hex>
+```
+
+The findings, which a person must look at, are the lines from
+`person_missing` to `orphan_last_key`; `held` counts `part_held`,
+`hold_open` and each `member_lost` that would be held, which is an action
+too; `person` and `kept_service` count as neither. The digest is the
+SHA-256 of the generation and every line, in byte order. Exit `0` whatever
+it lists. With `-sub` it is one person, as things are now (what is applied
+already does not show), and has no digest.
+
+`-read`, at enforce only, says that an operator read the dry run of a new
+generation, after the platform was restored: that settles the generation.
+It takes the dry run again under the lock every document takes, and is
+refused (exit `3`, nothing changed) when its digest is another, with the
+new lines, when the generation is not confirmed, or while a person has no
+document of it. It applies nothing: the next pass does.
+
+### Asking the platform again: contract ask
+
+```
+whatserverd contract ask [-wait 2m]
+```
+
+No command calls the platform, so this one asks the leader, by a notice in
+the database, to GET the document of every person Wappie holds, one at a
+time at the round's pace, and waits until each answered since, with the
+document stored here: `asked N, answered N`, exit `0`. Someone whose
+answer is another version is printed at once, `behind: sub S answers
+version V, stored W`, and someone still silent at the end `waiting: sub S
+has not answered`; both exit `1`. A feed page is no answer about a person.
+With the contract off it exits `3`.
+
+### By hand
+
+```
+whatserverd contract holds [-all]
+whatserverd contract holds told H -by NAME
+whatserverd contract holds lift H -by NAME
+whatserverd contract holds release H [-unreadable N -by NAME]
+whatserverd contract member remove -workspace W (-sub S | -user U) (-dry-run | -by NAME)
+whatserverd contract account lift|adopt -sub S -by NAME
+whatserverd contract team lift|adopt -workspace W -by NAME
+whatserverd contract services
+whatserverd contract services end -workspace W -user U [-confirmed -by NAME]
+whatserverd contract services inviter -workspace W -user U (-sub S | -none) -by NAME
+```
+
+They need the database alone, so they work with the server stopped, with
+no socket and no secret (DS63); only `holds release` needs the running
+server and an answer of the platform. `-by` is a short name in lower case,
+never an address, and goes in `contract_operator_acts` with what changed.
+Exit `0` done, or already so; `1` a failure; `2` bad arguments; `3`
+refused, and nothing changed. A workspace that is busy, as in a move, is a
+refusal after 5 seconds.
+
+- **`holds`** lists the open holds, the oldest first, with why, how many
+  numbers and keys each keeps, when the platform was told and last
+  answered about the person, and what a release would do to each number:
+  `unreadable`, `another person can read it` or `also in hold H`. **`told`**
+  records that the platform was told.
+- **`holds lift`** gives the person back their place, flags and keys. At
+  enforce it is refused unless the document lists them. At `observe`, while
+  the document still leaves them out, the dry run lists them as lost.
+- **`holds release`** is the only command that destroys. Without
+  `-unreadable` it says which numbers nobody will be able to read
+  afterwards, and stops there. With it, it asks the platform about the
+  person and waits up to 30 seconds for the answer; with none, or one that
+  lists them, the hold stays.
+- **`member remove`** removes a person from a team as a document would,
+  with the same effects, event and hold: for a removal the platform tells
+  while the contract is at `observe` or off. At enforce a person with a
+  `sub` is the platform's to remove. `-user` is for an `unlinked_member`,
+  in any mode, and is refused when the removal would need a hold: no
+  document could ever repeat it. `-dry-run` prints the `member_lost` line.
+- **`account lift`** and **`team lift`** undo a suspension, whoever made
+  it, and **`adopt`** makes a document's the operator's own, which no
+  document lifts and which lets 0057's down-step run. What a suspension
+  ended does not come back. At enforce a lift is refused while the document
+  still asks for it; one of an account that waits for its proof
+  (`enable_unproven`) goes, with a warning to ask the platform.
+- **`services`** lists the kept service accounts and those with no known
+  inviter. **`services end`** says what goes, and with `-confirmed` ends a
+  kept one with its keys. **`services inviter`** says who invited a
+  standing one, or with `-none` that the operator did. A recovery of that
+  person since the invitation stops the account with the next pass at
+  enforce, also one applied before this was said.
+
 ### Not in this release
 
 - a closed account's confirmation, and the purge of its personal workspace;
@@ -2285,6 +2480,9 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | orphan | 15 minutes | a subscription of a sub Wappie does not hold, before the sweep |
 | sweep | 5 minutes | how often the sweep runs |
 | round | 1 minute | how often a round that is done is asked again |
+| apply every | 1 minute | how often the leader looks for documents not applied, beside what wakes it at once |
+| apply late | 10 minutes | how long one apply may keep failing before its ERROR |
+| orphan sweep | 1 hour | how often the pass sweeps the orphan service accounts, beside the leader's start |
 | leader retry | 30 seconds | how often a process that does not lead tries the lock |
 | heartbeat | 10 seconds | how often the lock's connection is checked |
 | long-poll | 25 seconds | the feed's wait |

@@ -558,7 +558,12 @@ the interim of pausing every number. Next to a normal start it:
   deletion or archive-key listener, no janitor (so nothing is purged,
   whatever `WS_DELETED_NUMBER_PURGE` says), no contact, group or LID
   backfill, no start's read check, and no contract leader (no feed, round
-  or sweep; sign-in still asks the contract through its transport).
+  or sweep; sign-in still asks the contract through its transport). With the
+  contract at `enforce` no document is applied either: a sign-in stores the
+  person's, and is refused (`503 memberships_unconfirmed`) when applying it
+  would change anything; everyone else signs in. The start says at WARN how
+  many documents wait, and the next normal start applies them. Open no window
+  while some do.
 - **writes no object.** The object store is opened read-only: the bucket
   is checked, never created, and every put or delete is refused in the
   process.
@@ -953,6 +958,11 @@ says each one's rules):
   directory;
 - `WS_CONTRACT_ADDR`, development only; `WS_CONTRACT_SECRET` is refused
   everywhere;
+- `WS_CONTRACT_EXPECTED_MODE`: the mode the installation was last left at
+  (`off`, `observe`, `enforce`; empty checks nothing). Write it after each
+  switch, the way back included: a start at a lower mode logs an ERROR, so a
+  database restored from before a switch does not go unnoticed. It never sets
+  the mode;
 - `WS_TRIAL_KEY_RETIRED`: the sha256 of every `K_app` envelope recorded as
   exposed, empty until one is ([contract](contract.md), "Replacing an
   exposed key"). It lives in the runtime configuration on purpose: a
@@ -994,6 +1004,9 @@ whatserverd contract diff [--tenant T]
 whatserverd contract mode off|observe
 whatserverd contract settings off|read [--platform-told]
 whatserverd contract settings status [--check]
+whatserverd contract apply -dry-run [-sub S]
+whatserverd contract ask [-wait 2m]
+whatserverd contract holds [-all]
 ```
 
 Run them as the server's user, with the socket's group and its
@@ -1034,6 +1047,13 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
   prints the mode, the feed, the ledger and each section; its `--check`
   findings are `contract status --check`'s too
   ([the settings mode](contract.md#the-settings-mode)).
+- `contract apply -dry-run` prints what enforce would do to every person
+  and workspace, and writes nothing ([the dry run](contract.md#the-dry-run-contract-apply));
+  `contract ask` has the running server ask the platform about everyone
+  again ([the ask](contract.md#asking-the-platform-again-contract-ask)).
+- `contract holds`, `member`, `account`, `team` and `services` are what an
+  operator does by hand; those that write take `-by NAME` and work with the
+  server stopped, but for `holds release` ([by hand](contract.md#by-hand)).
 
 `whatserverd contract-secret seal|promote|unpromote|drop|reset|capabilities`
 is root's, at the owner's prompt only, and reads no `.env` and no database
@@ -1089,6 +1109,24 @@ run `whatserverd contract status --check`:
   snapshot had not delivered yet are sent again, and the platform answers
   `duplicate` for those it holds (within its 30 days).
 
+**When the contract was at `enforce`**, the restored copy brings back people
+removed since, with their sessions, API keys and assistants, and one from
+before the switch comes back at `observe`, where nothing is applied. A start
+says so with an ERROR when `WS_CONTRACT_EXPECTED_MODE` is set. In this order,
+between the replay and the first request:
+
+1. nginx stays closed.
+2. Start `whatserverd` normally, never `-maintenance`: only the leader asks
+   and applies.
+3. `whatserverd contract ask`, until it exits `0`.
+4. At `enforce`, wait until `whatserverd contract apply -dry-run` says `0
+   actions`. At `observe`, read that dry run and switch to `enforce` again by
+   its digest, under the same gate as the first time. If the gate refuses,
+   remove by hand each person of a `member_lost` line (`whatserverd contract
+   member remove`), and keep nginx closed while an `account_suspended`,
+   `sessions_ended` or `credentials_stopped` line remains.
+5. `whatserverd contract status --check`, then open nginx.
+
 A restore of the platform's database is the platform's: Wappie sees its new
 generation, or `gone`, and subscribes everyone again by itself. If a
 rotation happened after the platform's backup, Wappie holds a secret the
@@ -1117,7 +1155,8 @@ the mode stays what it was. In this order:
      contract holds)`: what a hold keeps may be a number's only key;
    - `an account is suspended by a document: lift it or mark it as the
      operator's first`, and `a team is suspended by a document: lift it or
-     mark it as the operator's first`: an older binary cannot lift either;
+     mark it as the operator's first`: an older binary cannot lift either
+     (`whatserverd contract account lift|adopt`, `team lift|adopt`);
    - `a confirmed closing is under way: finish or cancel it first`: an
      older binary would purge its numbers with no approval;
    - `a command is between its judgement and its finish: let the leader

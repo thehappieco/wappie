@@ -223,6 +223,11 @@ func TestServeWiresFreshness(t *testing.T) {
 	if members == nil || a.ws.Membership() != membership.Freshness(members) {
 		t.Fatalf("the socket's acts ask %v, not setup's members %p", a.ws.Membership(), members)
 	}
+	// What an apply ends, it ends in this process.
+	if members.Sockets != membership.ApplySockets(a.ws) || members.Readers != membership.ApplyReaders(&a.readers) ||
+		members.Relinks != membership.ApplyRelinks(a.relinks) || members.NoApply {
+		t.Fatalf("an apply tells %v, %v and %v, applies nothing: %v", members.Sockets, members.Readers, members.Relinks, members.NoApply)
+	}
 	if h := a.authHandler(); h.Freshness != membership.Freshness(members) || h.Membership != membership.SignIns(members) {
 		t.Fatal("the routes ask another hook")
 	}
@@ -259,5 +264,55 @@ func TestContractStartLine(t *testing.T) {
 	}
 	if out := start(); !strings.Contains(out, `msg="contract: mode=observe transport=none secret=missing"`) {
 		t.Fatalf("the start line once observing: %s", out)
+	}
+}
+
+// EDGES 10's 23c, the start: a database at a lower mode than the one the
+// installation was left at, as a restored one, is one ERROR and still
+// starts; the same mode, a higher one and no setting say nothing. A
+// maintenance start at enforce, which applies nothing, says how many
+// documents wait.
+func TestContractStartSaysWhatWaits(t *testing.T) {
+	w := newReader(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := func(expected string, maint *maintenance) string {
+		t.Helper()
+		var logs lockedBuffer
+		a := &app{log: slog.New(slog.NewTextHandler(&logs, nil)), pools: &pg.Pools{API: w.pool}, ws: &wsapi.Server{},
+			cfg: config.Config{Contract: config.Contract{ExpectedMode: expected}}, maintenance: maint}
+		a.startContract(ctx, make(chan os.Signal, 1))
+		if a.members.NoApply != (maint != nil) {
+			t.Fatalf("a start applies nothing: %v", a.members.NoApply)
+		}
+		return logs.String()
+	}
+	lower := func(expected string, want bool) {
+		t.Helper()
+		out := start(expected, nil)
+		if got := strings.Contains(out, "level=ERROR"); got != want || want && !strings.Contains(out, "mode=observe expected="+expected) {
+			t.Fatalf("at observe, expecting %q:\n%s", expected, out)
+		}
+	}
+	lower("", false)
+	lower("off", false)
+	lower("observe", false)
+	lower("enforce", true)
+	const waits = "a maintenance start applies no document"
+	if out := start("", newMaintenance(nil)); strings.Contains(out, waits) {
+		t.Fatalf("a maintenance start at observe:\n%s", out)
+	}
+	w.enforce(t)
+	if out := start("enforce", nil); strings.Contains(out, "level=ERROR") || strings.Contains(out, waits) {
+		t.Fatalf("a normal start at enforce:\n%s", out)
+	}
+	if out := start("enforce", newMaintenance(nil)); !strings.Contains(out, waits) || !strings.Contains(out, "waiting=2") {
+		t.Fatalf("a maintenance start at enforce:\n%s", out)
+	}
+	if err := (&membership.Members{Contract: w.c, Log: slog.New(slog.DiscardHandler), ModeCache: -1}).ApplyPending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if out := start("enforce", newMaintenance(nil)); strings.Contains(out, waits) {
+		t.Fatalf("with nothing waiting:\n%s", out)
 	}
 }

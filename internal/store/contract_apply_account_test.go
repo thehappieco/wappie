@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1500,4 +1501,39 @@ func TestSweepKeepsAnOrphansLastKeys(t *testing.T) {
 	if r, err = w.c.SweepOrphanServices(ctx); err != nil || len(r.Actions) != 1 || action(t, r, store.ApplyOrphanKeysRevoked).Lost.Grants != 2 || left() != 0 {
 		t.Fatalf("with a person: %+v %v, %d envelopes left", r, err, left())
 	}
+}
+
+// One workspace the sweep fails in does not keep it from the others: what
+// they did is returned with the failure, and the next sweep ends the rest.
+func TestSweepGoesOnAfterAFailure(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p := w.person(t)
+	at := w.at(t, "-1 hour")
+	keys := map[uuid.UUID]uuid.UUID{}
+	var teams []uuid.UUID
+	for _, name := range []string{"Vendas", "Suporte"} {
+		team := w.team(t, name, applyMember{p.user, "owner", ""})
+		svc := w.service(t, team, p.user, at)
+		keys[team] = w.key(t, team, p.user, svc, at)
+		w.in(t, team, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE tenant_id = $1 AND user_id = $2`, team, svc)
+			return err
+		})
+		teams = append(teams, team)
+	}
+	// The sweep goes by id: the first fails.
+	slices.SortFunc(teams, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	w.exec(t, `CREATE FUNCTION sweep_boom() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$`)
+	w.exec(t, `CREATE TRIGGER sweep_boom BEFORE UPDATE ON api_keys FOR EACH ROW WHEN (NEW.tenant_id = '`+teams[0].String()+`') EXECUTE FUNCTION sweep_boom()`)
+	r, err := w.c.SweepOrphanServices(ctx)
+	if err == nil || len(r.Actions) != 1 || action(t, r, store.ApplyOrphanKeysRevoked).Workspace != teams[1] {
+		t.Fatalf("with a failure: %+v %v", r.Actions, err)
+	}
+	w.ended(t, "beside the failure", "api_keys", map[uuid.UUID]bool{keys[teams[0]]: false, keys[teams[1]]: true})
+	w.exec(t, `DROP TRIGGER sweep_boom ON api_keys`)
+	if r, err = w.c.SweepOrphanServices(ctx); err != nil || len(r.Actions) != 1 {
+		t.Fatalf("the next sweep: %+v %v", r.Actions, err)
+	}
+	w.ended(t, "after it", "api_keys", map[uuid.UUID]bool{keys[teams[0]]: true, keys[teams[1]]: true})
 }

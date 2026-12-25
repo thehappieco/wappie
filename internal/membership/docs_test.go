@@ -47,14 +47,18 @@ func TestContractTimingsMatchTheDocs(t *testing.T) {
 	rows := membershiptest.Timings(t, "../../docs/contract.md")
 	span := func(least, most time.Duration) string { return spoken(least) + " to " + spoken(most) }
 	ours := map[string]string{
-		"call bound":       spoken(callBound),
-		"mode cache":       spoken(stateFor),
-		"stale retry":      spoken(staleRetry),
-		"shared GET":       spoken(flightBound),
-		"pace":             spoken(roundPace),
-		"sweep":            spoken(sweepEvery),
-		"round":            spoken(roundEvery),
-		"leader retry":     spoken(leaderRetry),
+		"call bound":   spoken(callBound),
+		"mode cache":   spoken(stateFor),
+		"stale retry":  spoken(staleRetry),
+		"shared GET":   spoken(flightBound),
+		"pace":         spoken(roundPace),
+		"sweep":        spoken(sweepEvery),
+		"round":        spoken(roundEvery),
+		"leader retry": spoken(leaderRetry),
+		// The pass that applies the documents (apply_work.go).
+		"apply every":      spoken(applyEvery),
+		"apply late":       spoken(applyLate),
+		"orphan sweep":     spoken(orphanSweepEvery),
 		"peer checks":      spoken(peerRetry),
 		"feed backoff":     span(feedBackoffMin, feedBackoffMax),
 		"feed silent":      spoken(feedSilentAfter),

@@ -41,6 +41,9 @@ type routeRecorder struct {
 	mu     sync.Mutex
 	calls  []routeCall
 	refuse error
+	// binding is enforce; inside, when set, runs in the next call, once.
+	binding bool
+	inside  func()
 }
 
 func (r *routeRecorder) record(ctx context.Context, c routeCall) error {
@@ -49,9 +52,14 @@ func (r *routeRecorder) record(ctx context.Context, c routeCall) error {
 		return err
 	})
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.calls = append(r.calls, c)
-	return r.refuse
+	refuse, inside := r.refuse, r.inside
+	r.inside = nil
+	r.mu.Unlock()
+	if inside != nil {
+		inside()
+	}
+	return refuse
 }
 
 func (r *routeRecorder) RequireFresh(ctx context.Context, act string, tenant uuid.UUID, parties ...membership.Party) (membership.Verdict, error) {
@@ -70,7 +78,18 @@ func (r *routeRecorder) RequireMover(context.Context, uuid.UUID, uuid.UUID) (mem
 	panic("no route moves a number")
 }
 
-func (r *routeRecorder) Binding(context.Context) bool { panic("no route has a hot path") }
+func (r *routeRecorder) Binding(context.Context) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.binding
+}
+
+// during runs fn in the next call, at enforce or before it.
+func (r *routeRecorder) during(binding bool, fn func()) {
+	r.mu.Lock()
+	r.binding, r.inside = binding, fn
+	r.mu.Unlock()
+}
 
 // since are the calls after the first n.
 func (r *routeRecorder) since(n int) []routeCall {
@@ -316,5 +335,96 @@ func TestFreshnessHook(t *testing.T) {
 	ddl(`ALTER TABLE invites RENAME COLUMN created_by_hidden TO created_by`)
 	if err := h.pool.QueryRow(ctx, `SELECT completed_at FROM invites WHERE invite_id = $1`, shaInvite(t, waiting)).Scan(&completed); err != nil || completed != nil {
 		t.Fatalf("a registration went through unchecked: %v %v", completed, err)
+	}
+}
+
+// At enforce the hook may apply a document that ends the session that asks,
+// or changes its role: the act let through reads both again and is not done.
+// Below enforce nothing is read again.
+func TestActEndsWithItsOwnHook(t *testing.T) {
+	h := newHarness(t)
+	h.srv.Close()
+	rec := &routeRecorder{pool: h.pool}
+	mux := http.NewServeMux()
+	(&authapi.Handler{Users: h.users, Keys: h.keys, Devices: store.NewDevices(h.pool), Storage: store.NewStorage(h.pool), Freshness: rec}).Mount(mux)
+	h.srv = httptest.NewServer(mux)
+	t.Cleanup(h.srv.Close)
+	ctx := context.Background()
+	owner, token := memberAccount(t, h, "owner@example.com", "owner")
+	member, _ := memberAccount(t, h, "member@example.com", "member")
+	// An owner stays, whoever is demoted.
+	memberAccount(t, h, "other@example.com", "owner")
+	d, err := store.NewDevices(h.pool).Create(ctx, h.tenant.String(), "Vendas", wa.ModePassive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	number := uuid.MustParse(d.ID)
+	deleted := deletedNumberOf(t, h, owner, member, "5511912349001")
+	due := excludedPurgeAfter(t, h, h.tenant, deleted)
+
+	acts := map[string]struct {
+		do   func(token string) int
+		done func() bool
+	}{
+		"a permission raised": {func(token string) int {
+			return methodRequest(t, h, http.MethodPut, "/v1/auth/workspaces/devices/"+number.String()+"/permissions",
+				store.DevicePermission{UserID: member.ID, Read: true}, token, nil)
+		}, func() bool {
+			p, err := h.users.StoredDevicePermission(ctx, h.tenant, member.ID, number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p.Read
+		}},
+		"a purge now": {func(token string) int {
+			code, _ := purgeRequest(t, h, token, deleted.String())
+			return code
+		}, func() bool { return !excludedPurgeAfter(t, h, h.tenant, deleted).Equal(due) }},
+	}
+	role := func(to string) {
+		t.Helper()
+		if err := pg.InTenantTx(ctx, h.pool, h.tenant.String(), func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE workspace_memberships SET role = $3 WHERE tenant_id = $1 AND user_id = $2`, h.tenant, owner.ID, to)
+			return err
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	again := func() string {
+		t.Helper()
+		token, _, err := h.users.StartSession(ctx, owner, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	for name, act := range acts {
+		rec.during(true, func() { role("admin") })
+		if code := act.do(token); code != http.StatusForbidden || act.done() {
+			t.Fatalf("%s, demoted: %d, done %v", name, code, act.done())
+		}
+		role("owner")
+		// The demotion may have ended their sessions.
+		token = again()
+		ended := token
+		rec.during(true, func() {
+			if err := h.users.EndSessionFamily(ctx, ended); err != nil {
+				t.Error(err)
+			}
+		})
+		if code := act.do(token); code != http.StatusUnauthorized || act.done() {
+			t.Fatalf("%s, signed out: %d, done %v", name, code, act.done())
+		}
+		token = again()
+		last := token
+		rec.during(false, func() {
+			if err := h.users.EndSessionFamily(ctx, last); err != nil {
+				t.Error(err)
+			}
+		})
+		if code := act.do(token); code >= 300 || !act.done() {
+			t.Fatalf("%s below enforce: %d, done %v", name, code, act.done())
+		}
+		token = again()
 	}
 }

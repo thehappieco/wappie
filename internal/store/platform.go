@@ -341,6 +341,9 @@ type PlatformTicket struct {
 	// AuthTime is the provider's auth_time in the userinfo the ticket was
 	// issued on; zero when it named none.
 	AuthTime time.Time
+	// IssuedAt is when the ticket was made, on the database's clock: the
+	// verification its session stands on (StartPlatformSession).
+	IssuedAt time.Time
 }
 
 func ticketDigest(secret string) ([]byte, error) {
@@ -432,18 +435,19 @@ func readTicket(ctx context.Context, q queryRower, sum []byte, spend bool, kinds
 	var t PlatformTicket
 	var user *uuid.UUID
 	var authTime *time.Time
+	var expires time.Time
 	var pinned []byte
-	query := `SELECT t.kind, t.sub, t.product_key_id, t.product_key, t.email, t.name, t.user_id, t.auth_time, p.product_key
+	query := `SELECT t.kind, t.sub, t.product_key_id, t.product_key, t.email, t.name, t.user_id, t.auth_time, t.expires_at, p.product_key
 		FROM platform_login_tickets t JOIN platform_key_pins p ON p.sub = t.sub AND p.product_key_id = t.product_key_id
 		WHERE t.ticket_hash = $1 AND t.used_at IS NULL AND t.expires_at > now() AND t.kind = ANY ($2)`
 	if spend {
 		query = `WITH spent AS (UPDATE platform_login_tickets SET used_at = now()
 			WHERE ticket_hash = $1 AND used_at IS NULL AND expires_at > now() AND kind = ANY ($2)
-			RETURNING kind, sub, product_key_id, product_key, email, name, user_id, auth_time)
-			SELECT t.kind, t.sub, t.product_key_id, t.product_key, t.email, t.name, t.user_id, t.auth_time, p.product_key
+			RETURNING kind, sub, product_key_id, product_key, email, name, user_id, auth_time, expires_at)
+			SELECT t.kind, t.sub, t.product_key_id, t.product_key, t.email, t.name, t.user_id, t.auth_time, t.expires_at, p.product_key
 			FROM spent t JOIN platform_key_pins p ON p.sub = t.sub AND p.product_key_id = t.product_key_id`
 	}
-	err := q.QueryRow(ctx, query, sum, kinds).Scan(&t.Kind, &t.Sub, &t.ProductKeyID, &t.ProductKey, &t.Email, &t.Name, &user, &authTime, &pinned)
+	err := q.QueryRow(ctx, query, sum, kinds).Scan(&t.Kind, &t.Sub, &t.ProductKeyID, &t.ProductKey, &t.Email, &t.Name, &user, &authTime, &expires, &pinned)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PlatformTicket{}, ErrTicketInvalid
 	}
@@ -459,6 +463,7 @@ func readTicket(ctx context.Context, q queryRower, sum []byte, spend bool, kinds
 	if authTime != nil {
 		t.AuthTime = *authTime
 	}
+	t.IssuedAt = expires.Add(-PlatformTicketTTL)
 	return t, nil
 }
 
@@ -525,32 +530,32 @@ func (in NewPlatformUser) checkHome(sub uuid.UUID) error {
 // ever observed. With a home, the same transaction stores in.Doc, the PUT's
 // answer, and records the workspaces it names, accounts then workspaces in
 // id order after contract_state's lock (the plan's DB23). It also returns
-// the ticket's auth_time, the proof its first session starts with
-// (StartPlatformSession).
-func (u *Users) SignupPlatform(ctx context.Context, in NewPlatformUser) (User, time.Time, error) {
+// the ticket spent: its AuthTime is the proof the account's first session
+// starts with, and its IssuedAt when it was verified (StartPlatformSession).
+func (u *Users) SignupPlatform(ctx context.Context, in NewPlatformUser) (User, PlatformTicket, error) {
 	if len(in.PublicKey) != 32 {
-		return User{}, time.Time{}, errors.New("store: a public key is 32 bytes")
+		return User{}, PlatformTicket{}, errors.New("store: a public key is 32 bytes")
 	}
 	if !ValidPlatformWrap(in.Wrap) {
-		return User{}, time.Time{}, ErrPlatformWrap
+		return User{}, PlatformTicket{}, ErrPlatformWrap
 	}
 	sum, err := ticketDigest(in.Ticket)
 	if err != nil {
-		return User{}, time.Time{}, err
+		return User{}, PlatformTicket{}, err
 	}
 	name := strings.TrimSpace(in.Name)
 	if !validProfileName(name, false) {
-		return User{}, time.Time{}, ErrInvalidMembership
+		return User{}, PlatformTicket{}, ErrInvalidMembership
 	}
 	var out User
-	var authTime time.Time
+	var spent PlatformTicket
 	var sub uuid.UUID
 	signup := func(tx pgx.Tx) error {
 		t, err := readTicket(ctx, tx, sum, true, []string{TicketNew})
 		if err != nil {
 			return err
 		}
-		authTime, sub = t.AuthTime, t.Sub
+		spent, sub = t, t.Sub
 		// id.'s name wins: the page's display_name is only the fallback
 		// when id. gave none (DS52). The ticket's name was trimmed and
 		// checked when it was issued.
@@ -662,9 +667,9 @@ func (u *Users) SignupPlatform(ctx context.Context, in NewPlatformUser) (User, t
 		}
 	}
 	if err != nil {
-		return User{}, time.Time{}, err
+		return User{}, PlatformTicket{}, err
 	}
-	return out, authTime, nil
+	return out, spent, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -756,35 +761,38 @@ type LegacyLink struct {
 // person, local, not linked, and the hash the proof was checked against
 // unchanged), inserts the link and the wrap, marks the account 'platform',
 // revokes every session and Wappie passkey of it, and records the event. It
-// returns the account, for its new session. A wrong proof spends nothing
-// but one of the ticket's attempts (the caller's FailPlatformTicket).
-func (u *Users) LinkLegacy(ctx context.Context, in LegacyLink) (User, error) {
+// returns the account and the ticket spent, for its new session. A wrong
+// proof spends nothing but one of the ticket's attempts (the caller's
+// FailPlatformTicket).
+func (u *Users) LinkLegacy(ctx context.Context, in LegacyLink) (User, PlatformTicket, error) {
+	var spent PlatformTicket
 	if !ValidPlatformWrap(in.Wrap) {
-		return User{}, ErrPlatformWrap
+		return User{}, spent, ErrPlatformWrap
 	}
 	sum, err := ticketDigest(in.Ticket)
 	if err != nil {
-		return User{}, err
+		return User{}, spent, err
 	}
 	if _, err := readTicket(ctx, u.pool, sum, false, []string{TicketNew, TicketLink}); err != nil {
-		return User{}, err
+		return User{}, spent, err
 	}
 	user, stored, err := u.verifyLegacy(ctx, in.Proof)
 	if err != nil {
-		return User{}, err
+		return User{}, spent, err
 	}
 	if user.Role == RoleService {
-		return User{}, ErrBadCredentials
+		return User{}, spent, ErrBadCredentials
 	}
 	home, err := u.identityTenant(ctx, user.ID)
 	if err != nil {
-		return User{}, ErrBadCredentials
+		return User{}, spent, ErrBadCredentials
 	}
 	err = pg.InTx(ctx, u.pool, func(tx pgx.Tx) error {
 		t, err := readTicket(ctx, tx, sum, true, []string{TicketNew, TicketLink})
 		if err != nil {
 			return err
 		}
+		spent = t
 		if err := lockPasskeyRegistration(ctx, tx, user.ID); err != nil {
 			return err
 		}
@@ -851,10 +859,11 @@ func (u *Users) LinkLegacy(ctx context.Context, in LegacyLink) (User, error) {
 		return securityEvent(ctx, tx, "platform_linked", &user.ID, t.Sub, map[string]string{"from": from, "product_key_id": t.ProductKeyID})
 	})
 	if err != nil {
-		return User{}, err
+		return User{}, PlatformTicket{}, err
 	}
 	user.AuthSource = PlatformAuthSource
-	return u.defaultWorkspace(ctx, user)
+	user, err = u.defaultWorkspace(ctx, user)
+	return user, spent, err
 }
 
 // ---------------------------------------------------------------------------

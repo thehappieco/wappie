@@ -32,7 +32,8 @@ var (
 	ErrPlatformUnavailable = errors.New("membership: no signed document from the platform")
 	// ErrAccountNotActive: the platform's document of a new account says
 	// disabled or closed. Creating the person would be acting on it, not
-	// observing (DB3): the account is refused and unsubscribed.
+	// observing (DB3): the account is refused and unsubscribed. At enforce
+	// also a returning person's sign-in.
 	ErrAccountNotActive = errors.New("membership: the platform's account is not active")
 )
 
@@ -40,10 +41,15 @@ var (
 type SignIns interface {
 	// Observed reports whether a new account's home is the platform's.
 	Observed(ctx context.Context) (bool, error)
-	// SignIn subscribes a person Wappie holds, at observe.
-	SignIn(ctx context.Context, sub uuid.UUID)
+	// SignIn subscribes a person Wappie holds, while the contract is on. Only
+	// at enforce it refuses: ErrAccountNotActive, ErrMembershipsUnconfirmed.
+	SignIn(ctx context.Context, sub uuid.UUID) error
 	// SignUp subscribes a new account and reads its home.
 	SignUp(ctx context.Context, sub uuid.UUID) (SignUp, error)
+	// SignedUp applies a new account's document, stored by SignupPlatform,
+	// at enforce. Its failure is logged and left to the leader: a new
+	// account has nothing to cut.
+	SignedUp(ctx context.Context, sub uuid.UUID)
 	// Unsubscribe follows a refused sign-up's sub no more, unless held.
 	Unsubscribe(ctx context.Context, s SignUp)
 	// Refresh asks for a stale person's document after a step-up.
@@ -78,6 +84,17 @@ type Members struct {
 	Trial TrialKeyConfig
 	// LinkTimings are the link check's (linkcheck.go); tests shorten them.
 	LinkTimings LinkTimings
+	// Readers, Sockets and Relinks are told what an apply ended (apply.go);
+	// each may be nil.
+	Readers ApplyReaders
+	Sockets ApplySockets
+	Relinks ApplyRelinks
+	// NoApply is a maintenance start's: documents are stored and never
+	// applied, and a sign-in whose document would change anything is refused.
+	NoApply bool
+
+	// applier stands in for Contract in the tests of an apply (engine).
+	applier applier
 
 	mu    sync.Mutex
 	state store.ContractState
@@ -90,6 +107,10 @@ type Members struct {
 	pacing pacer
 	// trial is K_app as this process last opened it.
 	trial trialKeys
+	// applyWake wakes the leader's pass (wakeApply), and heldSaid is why a
+	// part of each sub's document waits, as last logged.
+	applyWake chan struct{}
+	heldSaid  map[uuid.UUID]string
 }
 
 // SignUp is a new account's subscription: its home and document when the
@@ -128,20 +149,30 @@ func (m *Members) connected() bool { return m.Client != nil && m.Client.Loaded()
 
 // SignIn is the PUT of a returning person's sign-in through id. (README
 // 6.1), while the contract is on (observe, and every mode after it): after
-// the provider's sign-in and the pin, before Wappie's own refusals. It
-// never refuses: a document that is not active, and no document while the
-// last trusted published_through is over an hour old, are logged "would
-// refuse" (README 7.1, "Sign-in"), and the sign-in goes on (DB4).
-func (m *Members) SignIn(ctx context.Context, sub uuid.UUID) {
-	if !m.on(ctx) {
-		return
+// the provider's sign-in and the pin, before Wappie's own refusals. At
+// observe it never refuses: a document that is not active, and no document
+// while the last trusted published_through is over an hour old, are logged
+// "would refuse" (README 7.1, "Sign-in"), and the sign-in goes on (DB4). At
+// enforce the person's document is applied first, and the sign-in is refused
+// as signInAtEnforce says.
+func (m *Members) SignIn(ctx context.Context, sub uuid.UUID) error {
+	mode := m.actMode(ctx)
+	if mode.err == nil && mode.mode == store.ContractOff {
+		return nil
 	}
 	doc, err := m.subscribe(ctx, sub, true)
+	if mode.enforce() {
+		reason, err := m.signInAtEnforce(ctx, sub, doc.Status, err)
+		if err != nil {
+			m.log().Warn("contract: sign-in refused", "sub", sub, "reason", reason)
+		}
+		return err
+	}
 	if err == nil {
 		if doc.Status != kc.AccountActive {
 			m.log().Warn("contract: sign-in would refuse", "sub", sub, "reason", "account_"+doc.Status)
 		}
-		return
+		return nil
 	}
 	vouched, verr := m.Contract.Vouched(ctx, store.FreshFor, sub)
 	switch {
@@ -149,6 +180,48 @@ func (m *Members) SignIn(ctx context.Context, sub uuid.UUID) {
 		m.log().Warn("contract: could not read a sign-in's freshness", "sub", sub, "error", verr)
 	case !vouched:
 		m.log().Warn("contract: sign-in would refuse", "sub", sub, "reason", "stale")
+	}
+	return nil
+}
+
+// signInAtEnforce judges a returning person's sign-in at enforce, given the
+// status of the document the PUT got, or its failure, and says why it
+// refuses. With no document the last stored one counts while the platform
+// has vouched for it within the hour (README 7.1). A document is applied
+// before the session begins; one that is not applied yet refuses, and one
+// that is not active refuses whether it could be applied or not.
+func (m *Members) signInAtEnforce(ctx context.Context, sub uuid.UUID, status string, failed error) (string, error) {
+	if failed != nil {
+		vouched, err := m.Contract.Vouched(ctx, store.FreshFor, sub)
+		if err != nil {
+			m.log().Warn("contract: could not read a sign-in's freshness", "sub", sub, "error", err)
+			return "unread", ErrMembershipsUnconfirmed
+		}
+		standing, err := m.Contract.Standing(ctx, store.FreshFor, sub)
+		if err != nil {
+			m.log().Warn("contract: could not read a sign-in's freshness", "sub", sub, "error", err)
+			return "unread", ErrMembershipsUnconfirmed
+		}
+		if status = standing[sub].Status; !vouched || status == "" {
+			return "stale", ErrMembershipsUnconfirmed
+		}
+	}
+	applied := m.applyNow(ctx, sub)
+	switch {
+	case status != kc.AccountActive:
+		return "account_" + status, ErrAccountNotActive
+	case applied != nil:
+		return "not_applied", ErrMembershipsUnconfirmed
+	}
+	return "", nil
+}
+
+// SignedUp is the SignIns interface's: a team the first document lists has
+// the person in it before their first session.
+func (m *Members) SignedUp(ctx context.Context, sub uuid.UUID) {
+	if err := m.applyNow(ctx, sub); err != nil {
+		m.log().Warn("contract: a new account's document is not applied yet; the leader will", "sub", sub)
+		m.wakeApply()
 	}
 }
 
@@ -248,13 +321,15 @@ func (m *Members) resubscribe(ctx context.Context, sub uuid.UUID) {
 	}
 	if _, err := m.subscribe(ctx, sub, held); err != nil {
 		m.log().Warn("contract: could not subscribe a sub again; the round or the sweep will", "sub", sub)
+	} else if held && m.enforcing(ctx) {
+		m.wakeApply()
 	}
 }
 
 // Refresh is the step-up's GET (the reply's Q1, "Optional"), while the
 // contract is on: when sub is not fresh, its document is asked for and
-// stored, so an act right after a step-up finds the person fresh. Its
-// failure changes nothing.
+// stored, so an act right after a step-up finds the person fresh, and at
+// enforce it is applied. A failure changes nothing.
 func (m *Members) Refresh(ctx context.Context, sub uuid.UUID) {
 	if !m.on(ctx) {
 		return
@@ -264,8 +339,16 @@ func (m *Members) Refresh(ctx context.Context, sub uuid.UUID) {
 		m.log().Warn("contract: could not read a sub's freshness", "sub", sub, "error", err)
 		return
 	}
-	if !fresh[sub] {
-		_, _ = m.get(ctx, sub) //nolint:errcheck // get logs; a step-up goes on without it
+	if fresh[sub] {
+		return
+	}
+	if _, err := m.get(ctx, sub); err != nil {
+		// get logs; a step-up goes on without it.
+		return
+	}
+	if err := m.applyNow(ctx, sub); err != nil {
+		m.log().Warn("contract: a step-up's document is not applied yet; the leader will", "sub", sub)
+		m.wakeApply()
 	}
 }
 
@@ -356,8 +439,11 @@ func (e errNotStored) Error() string {
 	return "membership: the document was not stored: " + string(e.outcome)
 }
 
-// keep stores an answer's document; only stored or kept counts. A document
-// newly stored is compared with Wappie's tables, as a feed page's is.
+// keep stores an answer's document; only stored or kept counts. At observe a
+// document newly stored is compared with Wappie's tables, as a feed page's
+// is. At enforce it is only stored: whoever called applies it (applyNow), or
+// wakes the leader's pass (wakeApply), and an apply's failure is never a
+// missing document.
 func (m *Members) keep(ctx context.Context, doc store.ContractDoc) error {
 	out, err := m.Contract.StoreDocuments(ctx, store.ContractAnswer, doc)
 	if err != nil {
@@ -366,7 +452,9 @@ func (m *Members) keep(ctx context.Context, doc store.ContractDoc) error {
 	}
 	switch o := out[0]; o {
 	case store.ContractDocStored:
-		m.observe(ctx, doc.Sub, doc.Version)
+		if !m.enforcing(ctx) {
+			m.observe(ctx, doc.Sub, doc.Version)
+		}
 	case store.ContractDocKept:
 	default:
 		m.log().Warn("contract: an answer's document was not stored", "sub", doc.Sub, "outcome", string(o))

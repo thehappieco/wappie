@@ -33,6 +33,8 @@ type lossBy struct {
 	// ended are the things the account's earlier steps end, which the
 	// counts leave out: in a plan they are all still alive.
 	ended []uuid.UUID
+	// sim is what a plan's earlier steps changed; nil in an apply.
+	sim *planSim
 }
 
 // LossCounts is what a removal takes from one person in one workspace, read
@@ -43,6 +45,7 @@ type LossCounts struct{ Sessions, Keys, Connections, Grants, Permissions, Invite
 // lossResult is what one membership's loss did, or would do.
 type lossResult struct {
 	// Moving: a number is moving out of the workspace; nothing was written.
+	// Not asked in a plan (sim), which says the loss whole (heldByMoves).
 	Moving bool
 	// Role is the membership's.
 	Role string
@@ -84,17 +87,19 @@ func (l lossResult) report(r *ApplyResult, workspace, user uuid.UUID) {
 func applyMembershipLossTx(ctx context.Context, tx pgx.Tx, tenant, user, sub uuid.UUID, email string, by lossBy, apply bool) (lossResult, error) {
 	var out lossResult
 	var err error
-	if out.Moving, err = moveRunningTx(ctx, tx, tenant); err != nil || out.Moving {
-		return out, err
+	if by.sim == nil {
+		if out.Moving, err = moveRunningTx(ctx, tx, tenant); err != nil || out.Moving {
+			return out, err
+		}
 	}
 	if err := tx.QueryRow(ctx, `SELECT role FROM workspace_memberships WHERE tenant_id = $1 AND user_id = $2`, tenant, user).Scan(&out.Role); err != nil {
 		return out, err
 	}
 	// The person is checked whatever their membership's status.
-	if out.Strands, err = humanStrandedTx(ctx, tx, tenant, user, nil); err != nil {
+	if out.Strands, err = humanStrandedAfterTx(ctx, tx, by.sim, tenant, user); err != nil {
 		return out, err
 	}
-	if out.LastOwner, err = lastOwnerTx(ctx, tx, tenant, user); err != nil {
+	if out.LastOwner, err = lastOwnerTx(ctx, tx, by.sim, tenant, user); err != nil {
 		return out, err
 	}
 	out.Unsettled = by.operator == "" && !by.settled
@@ -129,11 +134,15 @@ func applyMembershipLossTx(ctx context.Context, tx pgx.Tx, tenant, user, sub uui
 }
 
 // lastOwnerTx reports whether user is the workspace's last active owner.
-func lastOwnerTx(ctx context.Context, tx pgx.Tx, tenant, user uuid.UUID) (bool, error) {
+func lastOwnerTx(ctx context.Context, tx pgx.Tx, sim *planSim, tenant, user uuid.UUID) (bool, error) {
 	var owner bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_memberships
 		WHERE tenant_id = $1 AND user_id = $2 AND role = 'owner' AND status = 'active')`, tenant, user).Scan(&owner); err != nil || !owner {
 		return false, err
+	}
+	if sim != nil {
+		other, err := sim.owned(ctx, tx, tenant, user)
+		return !other, err
 	}
 	other, err := otherActiveOwnerTx(ctx, tx, tenant, []uuid.UUID{user})
 	return !other, err

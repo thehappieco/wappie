@@ -20,6 +20,19 @@ func (w *world) enforce(t *testing.T) {
 	w.members.ModeCache = -1
 }
 
+// enforceApplied is enforce, with every stored document applied, as the
+// leader's first pass leaves them.
+func (w *world) enforceApplied(t *testing.T) {
+	t.Helper()
+	w.enforce(t)
+	if err := w.members.ApplyPending(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if subs, workspaces, err := w.contract.PendingApply(context.Background(), 10); err != nil || len(subs)+len(workspaces) != 0 {
+		t.Fatalf("still pending: people %v, workspaces %v, %v\n%s", subs, workspaces, err, w.logs)
+	}
+}
+
 // observe puts the contract back at observe, by SQL.
 func (w *world) observe(t *testing.T) {
 	t.Helper()

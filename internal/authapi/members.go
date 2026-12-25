@@ -30,7 +30,7 @@ func (h *Handler) memberError(w http.ResponseWriter, err error) {
 		fail(w, http.StatusUnauthorized, "unauthorized", "that session has expired")
 	case errors.Is(err, store.ErrPersonalWorkspace):
 		fail(w, http.StatusConflict, "personal_workspace", "create a team workspace to invite people")
-	case errors.Is(err, store.ErrInvitationsPaused):
+	case errors.Is(err, store.ErrInvitationsPaused), errors.Is(err, store.ErrMembershipHeld):
 		invitationsPaused(w)
 	case errors.Is(err, store.ErrManagedElsewhere):
 		managedElsewhere(w)
@@ -68,7 +68,9 @@ func (h *Handler) memberError(w http.ResponseWriter, err error) {
 
 // invitationsPaused answers a person invitation into a team The Happie Co
 // names, issued or redeemed (the plan's DB6): 409, and no link to the
-// platform's Members page, whose invitations reach Wappie only at enforce.
+// platform's Members page, whose invitations reach Wappie only at enforce. A
+// person whose removal is held gets it too, in every mode: no way in but the
+// hold's end works for them.
 func invitationsPaused(w http.ResponseWriter) {
 	fail(w, http.StatusConflict, "invitations_paused", "people join this team through The Happie Co; "+
 		"person invitations are paused here until Wappie applies the platform's members")

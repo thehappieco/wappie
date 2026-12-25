@@ -173,8 +173,9 @@ func TestHooksWithTheModeUnread(t *testing.T) {
 // A document that no longer lists the team refuses the act: a GET's, for a
 // person asked for (IfStale) and one always asked for, and the one it
 // stored, for every act after it, though the person is fresh by it and
-// nobody is asked again. At observe it is only logged. (The membership's own
-// end comes with the applying engine.)
+// nobody is asked again. At observe it is only logged. At enforce the GET
+// also applies it before the verdict: the person is out of the team, and a
+// later act is no member's, which its own store refuses.
 func TestFreshnessNoLongerAMember(t *testing.T) {
 	w := newEventWorld(t)
 	ctx := context.Background()
@@ -208,12 +209,15 @@ func TestFreshnessNoLongerAMember(t *testing.T) {
 	}
 	again("observe", false)
 	w.enforce(t)
-	for _, how := range []How{IfStale, Always} {
-		w.staleBy(ctx, t, w.secondSub, "2 hours")
-		if v, err := w.members.RequireFresh(ctx, "message.send", w.team, Party{User: w.second, How: how}); !errors.Is(err, ErrMembershipsUnconfirmed) || v.Reasons[w.second] != "not_a_member" {
-			t.Fatalf("enforce: %+v %v", v, err)
-		}
-		again("enforce", true)
+	// Stored and not applied yet, as before the leader's first pass: the
+	// person is still in the team, and refused by the document alone.
+	again("enforce", true)
+	w.staleBy(ctx, t, w.secondSub, "2 hours")
+	if v, err := w.members.RequireFresh(ctx, "message.send", w.team, Party{User: w.second, How: IfStale}); !errors.Is(err, ErrMembershipsUnconfirmed) || v.Reasons[w.second] != "not_a_member" {
+		t.Fatalf("enforce: %+v %v", v, err)
+	}
+	if persons, err := w.contract.Persons(ctx, w.team, w.second); err != nil || persons[w.second] {
+		t.Fatalf("the person is still in the team after the refusal: %v", err)
 	}
 }
 
@@ -519,8 +523,10 @@ func TestMoverAnswers(t *testing.T) {
 	says("an admin", "role_admin", ErrMoverNotOwner)
 	must(w.fake.SetRole(team, sub, kc.RoleMember))
 	says("a member", "role_member", ErrMoverNotOwner)
-	must(w.fake.RemoveMember(team, sub))
-	says("not a member", "not_a_member", ErrNotTheOnlyOwner)
 	w.fake.SetDown(true)
 	says("no document", "no_document:unavailable", ErrMembershipsUnconfirmed)
+	w.fake.SetDown(false)
+	// Last: the document's GET applies it, and the person is out.
+	must(w.fake.RemoveMember(team, sub))
+	says("not a member", "not_a_member", ErrNotTheOnlyOwner)
 }

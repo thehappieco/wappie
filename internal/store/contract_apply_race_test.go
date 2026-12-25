@@ -655,7 +655,7 @@ func TestSuspensionRacesSignIn(t *testing.T) {
 			at := w.at(t, "0 seconds")
 			w.put(t, p, docSpec{status: "disabled", disabled: &at})
 			signIn := func() error {
-				_, _, err := users.StartPlatformSession(ctx, store.User{ID: p.user, TenantID: p.personal}, "test", time.Now())
+				_, _, err := users.StartPlatformSession(ctx, store.User{ID: p.user, TenantID: p.personal}, "test", time.Now(), time.Now())
 				return err
 			}
 			first, second := w.applying(p), signIn
@@ -707,9 +707,9 @@ func TestRecoveryRacesARedemption(t *testing.T) {
 }
 
 // An invitation into a team the platform does not have (any other's are
-// paused already), accepted while an operator's removal of the person runs or
-// after it: the hold refuses it, it is not spent, and it works once the hold
-// ended. At observe, since enforce refuses every invitation of a person.
+// paused already), accepted at observe while an operator's removal of the
+// person runs or after it: the hold refuses it, it is not spent, and it
+// works once the hold ended. At enforce it is the platform's, held or not.
 func TestLossRacesAnInvitation(t *testing.T) {
 	w := newApplyWorld(t)
 	ctx := context.Background()
@@ -741,6 +741,11 @@ func TestLossRacesAnInvitation(t *testing.T) {
 	if err != nil || len(holds) != 1 {
 		t.Fatalf("the holds: %+v %v", holds, err)
 	}
+	w.exec(t, `UPDATE contract_state SET mode = 'enforce'`)
+	if err := accept(); !errors.Is(err, store.ErrManagedElsewhere) {
+		t.Fatalf("the invitation at enforce: %v", err)
+	}
+	w.exec(t, `UPDATE contract_state SET mode = 'observe'`)
 	if _, err := w.c.LiftHold(ctx, holds[0].ID, "ana"); err != nil {
 		t.Fatalf("a lift in a team no document names: %v", err)
 	}

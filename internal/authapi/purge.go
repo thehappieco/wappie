@@ -65,7 +65,7 @@ func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {
 	if h.Freshness != nil {
 		_, err := h.Freshness.RequireFresh(r.Context(), actDevicePurge, user.TenantID,
 			membership.Party{User: user.ID, How: membership.IfStale})
-		if !freshAnswer(w, err) {
+		if !freshAnswer(w, err) || !h.stillIn(w, r, user) {
 			return
 		}
 	}

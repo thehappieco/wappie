@@ -89,6 +89,10 @@ type Leader struct {
 	BackoffMin, BackoffMax       time.Duration
 	SilentAfter, IncompleteAfter time.Duration
 	SweepEvery, RoundEvery       time.Duration
+	// ApplyEvery is how often the documents not applied are looked for at
+	// enforce, beside the wakes, and ApplyLate how long one may fail before
+	// its ERROR (apply_work.go).
+	ApplyEvery, ApplyLate time.Duration
 	// The snapshots' timings (snapshots.go): the next after one accepted,
 	// the debounce after a change, and the backoff after a failure.
 	SnapshotEvery, SnapshotDebounce        time.Duration
@@ -253,13 +257,16 @@ func (l *Leader) lead(held *pg.Held, wake <-chan string) (lost bool) {
 	events := newEventSender(l)
 	trial := newTrialWork(l)
 	events.ready = trial.ready
+	ask := newAsked()
 	var wg sync.WaitGroup
 	wg.Go(func() { f.run(ctx) })
 	wg.Go(func() { l.rounds(ctx, f.round) })
+	wg.Go(func() { l.applies(ctx) })
 	wg.Go(func() { snaps.run(ctx) })
 	wg.Go(func() { events.run(ctx) })
 	wg.Go(func() { trial.run(ctx) })
-	wg.Go(func() { l.watchMode(ctx, stop, f, settings, ent, snaps.notices, events, trial, held, wake) })
+	wg.Go(func() { l.asks(ctx, ask) })
+	wg.Go(func() { l.watchMode(ctx, stop, f, settings, ent, snaps.notices, events, trial, ask, held, wake) })
 	wg.Wait()
 	ent.halt()
 	settings.halt()
@@ -274,8 +281,9 @@ func (l *Leader) lead(held *pg.Held, wake <-chan string) (lost bool) {
 	return lost
 }
 
-// watchMode stops the leader when the mode is off, and starts or stops the
-// settings part with the settings mode and the entitlements part with its
+// watchMode stops the leader when the mode is off, wakes the pass that
+// applies the documents when it changes, and starts or stops the settings
+// part with the settings mode and the entitlements part with its
 // own, each read at its start, every ModeCheck and at each mode notice
 // ("entitlements" among them), and passes the other notices on (a key
 // installed or the codes switched to the trial key, a link's GET due to
@@ -283,17 +291,24 @@ func (l *Leader) lead(held *pg.Held, wake <-chan string) (lost bool) {
 // never waiting on their loops: a round to run now, a generation to look
 // for at once (both long-polls in flight are cut), to the snapshot sender
 // and the section sender the workspaces a change touched and the due times
-// made sooner, to the section sender the settings channel's notices, and
-// to the event sender the queues with new rows or due again. It is the
-// held connection's one reader.
+// made sooner, to the section sender the settings channel's notices, to
+// the event sender the queues with new rows or due again, and to the asks
+// whom an operator asks the platform about, from the held connection alone
+// (wake has the same notice again). It is that connection's one reader.
 func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *follower, settings *settingsWork,
-	ent *entitlementsWork, snaps *notices, events *eventSender, trial *trialWork, held *pg.Held, wake <-chan string) {
+	ent *entitlementsWork, snaps *notices, events *eventSender, trial *trialWork, ask *asked, held *pg.Held, wake <-chan string) {
 	tick := time.NewTicker(or(l.ModeCheck, modeCheck))
 	defer tick.Stop()
+	mode := ""
 	check := func() {
 		state, err := l.Members.Contract.State(ctx)
 		if err != nil {
 			return
+		}
+		if state.Mode != mode {
+			// Switched to enforce, or back: the pass looks now.
+			mode = state.Mode
+			l.Members.wakeApply()
 		}
 		if !state.On() {
 			stop()
@@ -359,9 +374,11 @@ func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *foll
 				return
 			}
 			switch {
-			case n.Channel == store.ContractModeChannel:
+			case n.Channel == store.ContractModeChannel && !isAsk(n.Payload):
 				notice(n.Payload)
 			case l.ours != nil && !l.ours(n.PID):
+			case n.Channel == store.ContractModeChannel:
+				ask.notice(n.Payload)
 			case n.Channel == store.ContractDirtyChannel:
 				snaps.dirty(n.Payload)
 				settings.dirty(n.Payload)

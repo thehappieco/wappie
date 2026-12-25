@@ -228,8 +228,9 @@ func (f *follower) restart(ctx context.Context, state store.ContractState, gen *
 }
 
 // commit stores a page of the stored generation (or the first one, which
-// adopts it), then compares each document it stored. A failure to store is
-// returned, for the follower's backoff.
+// adopts it), then compares each document it stored, or at enforce asks the
+// leader's pass to apply them. A failure to store is returned, for the
+// follower's backoff.
 func (f *follower) commit(ctx context.Context, state store.ContractState, gen uuid.UUID, page kc.Feed) error {
 	l, m := f.l, f.l.Members
 	docs := make([]store.ContractDoc, 0, len(page.Items))
@@ -259,10 +260,19 @@ func (f *follower) commit(ctx context.Context, state store.ContractState, gen uu
 		// Another writer moved the state: read it again.
 		return nil
 	}
+	stored := false
 	for i, o := range res.Outcomes {
-		if o == store.ContractDocStored {
+		if o != store.ContractDocStored {
+			continue
+		}
+		stored = true
+		if !res.Enforcing {
 			m.observe(ctx, docs[i].Sub, docs[i].Version)
 		}
+	}
+	if stored && res.Enforcing {
+		// Never here: an apply that waits for a lock must not hold the feed.
+		m.wakeApply()
 	}
 	return nil
 }

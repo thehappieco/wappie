@@ -106,8 +106,9 @@ type Verdict struct {
 	// are not confirmed backups: no_sub, stale (Stored), account_disabled or
 	// account_closed (a document that says so), not_a_member (a document
 	// that does not list the team), no_document (a backup's), or the GET's
-	// failure (refused:<code>, unverified,
-	// unavailable, throttled, not_stored).
+	// failure (refused:<code>, unverified, unavailable, throttled,
+	// not_stored), or not_applied: at enforce, a GET's document that could
+	// not be applied yet.
 	Reasons map[uuid.UUID]string
 	// Actor is the first party's document from this call's GET; nil when
 	// none was read.
@@ -503,13 +504,18 @@ func (m *Members) getAll(ctx context.Context, tenant uuid.UUID, subs []uuid.UUID
 	return out
 }
 
-// ask is one act's GET for sub: its place in the budget, then the call.
+// ask is one act's GET for sub: its place in the budget, then the call. At
+// enforce its document is applied before the verdict, so what it takes away
+// is gone when the act goes on; one that could not be applied is no answer.
 func (m *Members) ask(ctx context.Context, deadline time.Time, tenant, sub uuid.UUID) answer {
 	waited, err := m.budget().take(ctx, deadline, tenant)
 	if err != nil {
 		return answer{err: err}
 	}
 	doc, err := m.fetch(ctx, deadline, sub)
+	if err == nil {
+		err = m.applyNow(ctx, sub)
+	}
 	return answer{doc: doc, err: err, late: waited && errors.Is(err, context.DeadlineExceeded)}
 }
 
@@ -535,8 +541,9 @@ type flight struct {
 // serves reports whether an act that began then takes f rather than make a
 // GET: one in flight, one that got a document since the act began (the act
 // read the freshness before it was stored), or one that got none under
-// staleRetry ago. One the budget throttled asked nobody, and one it left
-// too little time says nothing of the platform, so neither counts for the
+// staleRetry ago. One the budget throttled asked nobody, one it left too
+// little time says nothing of the platform, and one whose document was not
+// applied yet may be applied the next moment, so none of them counts for the
 // acts after it. The caller holds Members.mu.
 func (f *flight) serves(began time.Time) bool {
 	switch {
@@ -544,7 +551,7 @@ func (f *flight) serves(began time.Time) bool {
 		return true
 	case f.answer.err == nil:
 		return f.at.After(began)
-	case f.answer.late, errors.Is(f.answer.err, errThrottled):
+	case f.answer.late, errors.Is(f.answer.err, errThrottled), errors.Is(f.answer.err, errNotApplied):
 		return false
 	}
 	return time.Since(f.at) < staleRetry
@@ -662,6 +669,8 @@ func noDocument(err error) string {
 		return "not_stored"
 	case errors.Is(err, errThrottled):
 		return "throttled"
+	case errors.Is(err, errNotApplied):
+		return "not_applied"
 	case o == Refused:
 		return "refused:" + RefusalCode(err)
 	default:

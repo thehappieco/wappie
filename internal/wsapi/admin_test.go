@@ -530,15 +530,25 @@ func TestKeptServiceIsRefusedOnTheSocket(t *testing.T) {
 		c.tenant, service, uuid.New()); err != nil {
 		t.Fatal(err)
 	}
+	pub, _, err := seal.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	paired := uuid.New()
 	for name, f := range map[string]wsapi.Frame{
 		"a revoke": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeGrantRevoke, wsapi.GrantRevoke{DeviceID: dev, UserID: service.String()}),
 		"a grant": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeGrantAdd, wsapi.GrantRequest{
 			DeviceID: dev, UserID: service.String(), Epoch: 1, SealedDSK: []byte("sealed"), Fingerprint: fingerprint}),
 		"a key": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeKeyCreate, wsapi.APIKeyRequest{Name: "erp", Scope: "read", ActsAs: service.String()}),
+		"a new number": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypePair, wsapi.PairRequest{Method: "qr", DeviceID: paired.String(),
+			ArchivePublicKey: pub.Bytes(), Grants: []wsapi.KeyGrant{{UserID: service.String(), SealedDSK: []byte("sealed")}}}),
 	} {
 		if e := wantError(t, f, wsapi.ErrCodeConflict); !strings.Contains(e.Message, "kept only for the keys") {
 			t.Errorf("%s: %q", name, e.Message)
 		}
+	}
+	if left, err := c.devices.List(t.Context(), c.tenant.String()); err != nil || len(left) != 1 {
+		t.Errorf("the refused pairing left a number: %d %v", len(left), err)
 	}
 }
 

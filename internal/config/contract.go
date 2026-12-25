@@ -6,13 +6,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // Contract is how this server reaches The Happie Co's platform over the
 // product contract's membership part (decision 0040; docs/contract.md): the
 // transport and the secret's two files. It says nothing about what the
-// server does with it: the mode (off, observe) lives in the database, so
+// server does with it: the mode (off, observe, enforce) lives in the database, so
 // that a container or a restored runtime.env without these settings never
 // reopens what the contract closed.
 //
@@ -53,7 +54,23 @@ type Contract struct {
 	// use (the platform's spec, 15.10). Kept outside the database on
 	// purpose. As set; TrialKeyRetiredSums lists them.
 	TrialKeyRetired string
+	// ExpectedMode is the mode the installation was last left at
+	// (WS_CONTRACT_EXPECTED_MODE: off, observe or enforce; empty checks
+	// nothing). It never sets the mode: a database restored from before a
+	// switch comes back at the older one, and serve then says so at its
+	// start (docs/deployment.md, "Restoring with the contract").
+	ExpectedMode string
 }
+
+// ModeBelow reports whether mode, as the database holds it, is lower than
+// ExpectedMode. With none expected, or a mode it does not know, it is false.
+func (c Contract) ModeBelow(mode string) bool {
+	at := slices.Index(contractModes, mode)
+	return at >= 0 && at < slices.Index(contractModes, c.ExpectedMode)
+}
+
+// contractModes are contract_state.mode's values, the lowest first.
+var contractModes = []string{"off", "observe", "enforce"}
 
 // TrialKeyRetiredSums are WS_TRIAL_KEY_RETIRED's sums, lowercased.
 func (c Contract) TrialKeyRetiredSums() []string {
@@ -110,6 +127,7 @@ func loadContract() Contract {
 		KMSRegion:       strings.TrimSpace(os.Getenv("WS_CONTRACT_KMS_REGION")),
 		LoadedFile:      strings.TrimSpace(str("WS_CONTRACT_LOADED_FILE", DefaultContractLoaded)),
 		TrialKeyRetired: strings.TrimSpace(os.Getenv("WS_TRIAL_KEY_RETIRED")),
+		ExpectedMode:    strings.TrimSpace(os.Getenv("WS_CONTRACT_EXPECTED_MODE")),
 	}
 }
 
@@ -129,6 +147,9 @@ func (c Contract) Validate(prod bool) error {
 			bad("WS_TRIAL_KEY_RETIRED lists the sha256 of each retired envelope, 64 hexadecimal characters each")
 			break
 		}
+	}
+	if c.ExpectedMode != "" && !slices.Contains(contractModes, c.ExpectedMode) {
+		bad("WS_CONTRACT_EXPECTED_MODE must be off, observe or enforce")
 	}
 	if !c.Configured() {
 		if c.SecretFile != "" || c.SecretOtherFile != "" || c.KMSKeyARN != "" || c.KMSRegion != "" {

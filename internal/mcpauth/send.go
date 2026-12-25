@@ -974,7 +974,8 @@ func (h *Handler) consolePause(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Sending on again is asked of the freshness hook; a pause never.
-	if !*req.Paused && !h.freshTeam(r.Context(), w, actSendResume, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale}) {
+	if !*req.Paused && (!h.freshTeam(r.Context(), w, actSendResume, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale}) ||
+		!h.stillIn(w, r, user)) {
 		return
 	}
 	if err := h.Connections.SetSendPaused(r.Context(), user.TenantID, user.ID, id, *req.Paused); err != nil {

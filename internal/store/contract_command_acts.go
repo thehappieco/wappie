@@ -739,8 +739,10 @@ type ContractCommandFacts struct {
 	// Followed: Wappie follows the actor with a document.
 	User     *uuid.UUID
 	Followed bool
-	// Versions are the stored document versions of the current
-	// generation, of the subs asked.
+	// Versions are, of the subs asked, the stored document versions of the
+	// current generation; at enforce the applied ones, without the subs whose
+	// apply waits for a workspace, or whose return waits for the generation
+	// to settle: the tables an act is judged against are behind those.
 	Versions map[uuid.UUID]int64
 	// Subs are the actor's and each sub asked's link and document, as
 	// User and Followed are the actor's (step 12b: R1 for a target person).
@@ -760,7 +762,7 @@ type ContractSubFacts struct {
 }
 
 // CommandFacts reads what R1 to R3 judge a row by: the link and document
-// of actor and of each of subs, the stored versions of subs, and
+// of actor and of each of subs, the versions of subs, and
 // workspace's record (nil for a person's kind).
 func (c *Contract) CommandFacts(ctx context.Context, actor uuid.UUID, subs []uuid.UUID, workspace *uuid.UUID) (ContractCommandFacts, error) {
 	out := ContractCommandFacts{Versions: map[uuid.UUID]int64{}, Subs: map[uuid.UUID]ContractSubFacts{}}
@@ -783,8 +785,13 @@ func (c *Contract) CommandFacts(ctx context.Context, actor uuid.UUID, subs []uui
 			return err
 		}
 		out.User, out.Followed = out.Subs[actor].User, out.Subs[actor].Followed
-		rows, err = tx.Query(ctx, `SELECT a.sub, a.version FROM contract_accounts a JOIN contract_state s ON a.generation = s.generation
-			WHERE a.sub = ANY ($1) AND a.version IS NOT NULL`, subs)
+		rows, err = tx.Query(ctx, `SELECT a.sub, CASE WHEN s.mode = 'enforce' THEN a.applied_version ELSE a.version END
+			  FROM contract_accounts a JOIN contract_state s ON a.generation = s.generation
+			 WHERE a.sub = ANY ($1)
+			   AND CASE WHEN s.mode = 'enforce'
+			            THEN a.applied_version IS NOT NULL AND a.applied_generation = s.generation
+			                 AND (a.apply_held IS NULL OR a.apply_held NOT IN ('workspace_moving', 'workspace_busy', 'return_unsettled'))
+			            ELSE a.version IS NOT NULL END`, subs)
 		if err != nil {
 			return err
 		}

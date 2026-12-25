@@ -32,7 +32,7 @@ func (h *Handler) permissions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.DeviceID = device
-	if !h.freshPermission(r.Context(), w, user, p) {
+	if !h.freshPermission(r.Context(), w, user, p) || !h.stillIn(w, r, user) {
 		return
 	}
 	ended, err := h.Users.SetDevicePermissionEnded(r.Context(), user.TenantID, user.ID, p)

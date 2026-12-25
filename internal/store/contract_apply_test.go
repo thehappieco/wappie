@@ -28,18 +28,21 @@ import (
 // run was read.
 type applyWorld struct {
 	pool *pgxpool.Pool
-	c    *store.Contract
-	gen  uuid.UUID
-	ver  map[uuid.UUID]int64
-	pns  int
+	// backends are the pool's own sessions, told from other tests'.
+	backends *pgtest.Backends
+	c        *store.Contract
+	gen      uuid.UUID
+	ver      map[uuid.UUID]int64
+	pns      int
 	// last is each sub's last document, as put stored it.
 	last map[uuid.UUID]store.ContractDoc
 }
 
 func newApplyWorld(t *testing.T) *applyWorld {
 	t.Helper()
-	pool := pgtest.Fresh(t, migrate.Run)
-	w := &applyWorld{pool: pool, c: store.NewContract(pool), gen: uuid.New(), ver: map[uuid.UUID]int64{}, last: map[uuid.UUID]store.ContractDoc{}}
+	backends := &pgtest.Backends{}
+	pool := pgtest.FreshWith(t, migrate.Run, backends.Configure)
+	w := &applyWorld{pool: pool, backends: backends, c: store.NewContract(pool), gen: uuid.New(), ver: map[uuid.UUID]int64{}, last: map[uuid.UUID]store.ContractDoc{}}
 	w.exec(t, `UPDATE contract_state SET mode = 'observe', events_from = clock_timestamp(), generation = $1, generation_confirmed = true`, w.gen)
 	store.EnforceModeForTest(t, pool)
 	return w
@@ -738,6 +741,56 @@ func TestApplyCreatesOnlyTeamsADocumentLists(t *testing.T) {
 	}
 }
 
+// What a pass took and left pending is left out of what it asks for next,
+// so a batch full of it hides nobody; and CountPendingApply counts the
+// people whose document is not wholly applied, taken or not.
+func TestPendingApplyLeavesOutWhatWasTried(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	var subs []uuid.UUID
+	for range 3 {
+		p := w.person(t)
+		w.put(t, p, docSpec{teams: []docTeam{{id: uuid.New(), role: "owner", name: strp("Nova")}}})
+		subs = append(subs, p.sub)
+	}
+	var tried []uuid.UUID
+	var people, spaces int
+	for {
+		some, ahead, err := w.c.PendingApply(ctx, 1, tried...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(some)+len(ahead) == 0 {
+			break
+		}
+		for _, id := range slices.Concat(some, ahead) {
+			if slices.Contains(tried, id) {
+				t.Fatalf("%s is listed again", id)
+			}
+		}
+		people, spaces = people+len(some), spaces+len(ahead)
+		tried = append(append(tried, some...), ahead...)
+	}
+	// A person's own workspace is recorded beside their team.
+	if people != 3 || spaces != 6 {
+		t.Fatalf("%d people and %d workspaces, want 3 and 6", people, spaces)
+	}
+	count := func(want int) {
+		t.Helper()
+		if n, err := w.c.CountPendingApply(ctx); err != nil || n != want {
+			t.Fatalf("%d people pending, want %d: %v", n, want, err)
+		}
+	}
+	count(3)
+	if _, err := w.c.EnsureTeams(ctx, subs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.c.ApplyAccount(ctx, subs[0]); err != nil {
+		t.Fatal(err)
+	}
+	count(2)
+}
+
 // A closed team is suspended: access is refused and its numbers say
 // team_closed; reopened, it is active again. A suspension the contract did
 // not make is never lifted.
@@ -1380,7 +1433,6 @@ func TestApplyLockOrder(t *testing.T) {
 	owner, p := w.person(t), w.person(t)
 	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""})
 	other := w.team(t, "Suporte", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""})
-	robot := w.service(t, team, owner.user, w.at(t, "0 seconds"))
 	device := w.number(t, team)
 	w.reads(t, team, device, owner.user)
 	w.reads(t, team, device, p.user)
@@ -1407,6 +1459,9 @@ func TestApplyLockOrder(t *testing.T) {
 			_, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE user_id = $1`, orphan)
 			return err
 		})
+		// The console removes only service accounts at enforce.
+		service := w.service(t, team, owner.user, w.at(t, "0 seconds"))
+		w.reads(t, team, device, service)
 		spec, at := docSpec{teams: teams, disabled: disabled}, w.at(t, "0 seconds")
 		switch round % 4 {
 		case 1:
@@ -1438,6 +1493,7 @@ func TestApplyLockOrder(t *testing.T) {
 				_, _, err := users.NewMemberInvitation(ctx, team, owner.user, store.RoleService, "")
 				return err
 			},
+			"RemoveMember":        func() error { return users.RemoveMember(ctx, team, owner.user, service) },
 			"SweepOrphanServices": func() error { _, err := w.c.SweepOrphanServices(ctx); return err },
 			"KeptServices":        func() error { _, err := w.c.KeptServices(ctx); return err },
 			"Housekeeping":        func() error { _, _, err := store.Housekeeping(ctx, w.pool, time.Hour); return err },
@@ -1448,10 +1504,6 @@ func TestApplyLockOrder(t *testing.T) {
 				}
 				return err
 			},
-		}
-		if round == 0 {
-			// A service account: at enforce the console removes no person.
-			calls["RemoveMember"] = func() error { return users.RemoveMember(ctx, team, owner.user, robot) }
 		}
 		var wg sync.WaitGroup
 		for name, call := range calls {

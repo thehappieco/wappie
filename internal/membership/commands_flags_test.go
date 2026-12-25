@@ -159,7 +159,7 @@ func TestFlagsRaiseTargetNotActive(t *testing.T) {
 	ctx := context.Background()
 	logs := &membershiptest.Logs{}
 	on := w.executorOf(t, store.SettingsOn, logs)
-	w.enforce(t)
+	w.enforceApplied(t)
 	asked := w.asked()
 	w.staleBy(ctx, t, w.memberSub, "2 hours")
 	w.fake.SetDown(true)
@@ -224,7 +224,7 @@ func TestFlagsFreshness(t *testing.T) {
 	w := newFlagsWorld(t)
 	ctx := context.Background()
 	on := w.executorOf(t, store.SettingsOn, &membershiptest.Logs{})
-	w.enforce(t)
+	w.enforceApplied(t)
 	home := w.number(t, w.home, "Casa", 77, w.owner)
 	// A member who neither reads nor holds the key.
 	other, otherSub, _ := w.heldAtHome(t)
