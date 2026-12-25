@@ -93,9 +93,10 @@ func (c *Contract) RunSignOutEverywhere(ctx context.Context, run ContractRun, is
 // platform workspace where the actor's account is an active member (the
 // workspaces their document lists notices of), each of refs that is theirs
 // and unseen is marked seen, as SeeNotices marks it: a sync_paused notice
-// only at the version they saw. Not all or nothing: one already seen, gone
-// or not theirs counts as done; one whose version rose since stays, and the
-// result is state_changed; else ran.
+// only at the version they saw. So is one of their own account (a
+// recovery's), in no workspace, whatever its switch. Not all or nothing: one
+// already seen, gone or not theirs counts as done; one whose version rose
+// since stays, and the result is state_changed; else ran.
 func (c *Contract) RunNoticesDismiss(ctx context.Context, run ContractRun, refs []NoticeRef) (ContractAct, error) {
 	ids, versions := make([]int64, 0, len(refs)), make([]int64, 0, len(refs))
 	for _, r := range refs {
@@ -109,6 +110,12 @@ func (c *Contract) RunNoticesDismiss(ctx context.Context, run ContractRun, refs 
 		r := CommandResult{Outcome: CommandRan}
 		if len(ids) == 0 {
 			return r, nil
+		}
+		changed := CommandResult{Outcome: CommandRefused, Code: kc.CodeStateChanged}
+		if kept, err := dismissRecoveryNoticesTx(ctx, tx, run.User, ids, versions); err != nil {
+			return r, err
+		} else if kept {
+			r = changed
 		}
 		if err := scope(ctx, tx, uuid.Nil, run.User); err != nil {
 			return r, err
@@ -144,7 +151,7 @@ func (c *Contract) RunNoticesDismiss(ctx context.Context, run ContractRun, refs 
 				return r, err
 			}
 			if kept {
-				r = CommandResult{Outcome: CommandRefused, Code: kc.CodeStateChanged}
+				r = changed
 			}
 		}
 		return r, nil

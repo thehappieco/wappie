@@ -697,6 +697,8 @@ func (u *Users) StartPasskeySession(ctx context.Context, user User, userAgent st
 // refused with ErrSignInBehind when the platform ended the person's sessions
 // after it. It is never authTime: a password change that signs the others
 // out keeps the provider's session that made it, whose auth_time is older.
+// The session keeps it (sessions.verified_at), so that a document which
+// arrives later still ends a session it overtook.
 func (u *Users) StartPlatformSession(ctx context.Context, user User, userAgent string, authTime, verifiedAt time.Time) (string, Session, error) {
 	proof := proofNone
 	if !authTime.IsZero() {
@@ -741,9 +743,9 @@ const (
 )
 
 // sessionStart is how a session begins: a new sign-in (expiresAt, its
-// passkey, its proof, whether it came through the identity provider), or a
-// workspace switch from source, which copies the source's expiry, passkey,
-// family, proof and via_provider.
+// passkey, its proof, whether it came through the identity provider and when
+// that was verified), or a workspace switch from source, which copies the
+// source's expiry, passkey, family, proof, via_provider and verified_at.
 type sessionStart struct {
 	expiresAt   time.Time
 	passkeyID   uuid.UUID
@@ -823,8 +825,10 @@ func (u *Users) startSession(ctx context.Context, user User, userAgent string, s
 		// A new sign-in proves the person now (NULL is now() below), or at
 		// the identity provider's auth_time, capped at now, or not at all
 		// (-infinity); a workspace switch inherits the proof of its source,
-		// since selecting a space proves nothing (internal/stepup).
+		// since selecting a space proves nothing (internal/stepup), and when
+		// that sign-in was verified (NULL when nothing says).
 		var authenticatedAt pgtype.Timestamptz
+		verifiedAt := pgtype.Timestamptz{Time: start.verifiedAt, Valid: !start.verifiedAt.IsZero()}
 		if source == nil {
 			switch start.proof {
 			case proofAt:
@@ -840,9 +844,9 @@ func (u *Users) startSession(ctx context.Context, user User, userAgent string, s
 				return err
 			}
 		} else {
-			if err := tx.QueryRow(ctx, `SELECT family_id, coalesce(passkey_id,'00000000-0000-0000-0000-000000000000'::uuid), expires_at, authenticated_at, via_provider
+			if err := tx.QueryRow(ctx, `SELECT family_id, coalesce(passkey_id,'00000000-0000-0000-0000-000000000000'::uuid), expires_at, authenticated_at, via_provider, verified_at
 				FROM sessions WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp()`, source.ID, user.ID).
-				Scan(&s.FamilyID, &s.PasskeyID, &s.ExpiresAt, &authenticatedAt, &s.ViaProvider); err != nil {
+				Scan(&s.FamilyID, &s.PasskeyID, &s.ExpiresAt, &authenticatedAt, &s.ViaProvider, &verifiedAt); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					return ErrNoSession
 				}
@@ -873,9 +877,9 @@ func (u *Users) startSession(ctx context.Context, user User, userAgent string, s
 		// while the sign-in clock may supply finer precision.
 		// least() skips a NULL, so a new sign-in's proof is now() and none is
 		// ever later than now.
-		return tx.QueryRow(ctx, `INSERT INTO sessions (user_id,tenant_id,token_hash,user_agent,expires_at,passkey_id,family_id,authenticated_at,via_provider)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,least(now(), $8::timestamptz),$9) RETURNING id, expires_at`,
-			user.ID, nullableWorkspace(user.TenantID), sum[:], truncate(userAgent, 200), s.ExpiresAt, nullableWorkspace(s.PasskeyID), s.FamilyID, authenticatedAt, s.ViaProvider).Scan(&s.ID, &s.ExpiresAt)
+		return tx.QueryRow(ctx, `INSERT INTO sessions (user_id,tenant_id,token_hash,user_agent,expires_at,passkey_id,family_id,authenticated_at,via_provider,verified_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,least(now(), $8::timestamptz),$9,$10) RETURNING id, expires_at`,
+			user.ID, nullableWorkspace(user.TenantID), sum[:], truncate(userAgent, 200), s.ExpiresAt, nullableWorkspace(s.PasskeyID), s.FamilyID, authenticatedAt, s.ViaProvider, verifiedAt).Scan(&s.ID, &s.ExpiresAt)
 	})
 	if err != nil {
 		return "", Session{}, fmt.Errorf("store: start session: %w", err)
@@ -903,9 +907,10 @@ func activeAccountTx(ctx context.Context, tx pgx.Tx, user uuid.UUID) error {
 // signInAheadTx is ErrSignInBehind, at enforce only, when the platform's
 // stored document ended the person's sessions after verifiedAt: that sign-in
 // was made before, and its session would begin after the apply that ended the
-// others. One not stored yet is not seen (DS61 says what that leaves). tx
-// holds the person's row, which that apply takes. A zero verifiedAt is no
-// sign-in through the provider, and is not checked.
+// others. One not stored yet is not seen here: its apply ends the session,
+// which keeps verifiedAt (fromBeforeSQL). tx holds the person's row, which
+// that apply takes. A zero verifiedAt is no sign-in through the provider, and
+// is not checked.
 func signInAheadTx(ctx context.Context, tx pgx.Tx, user uuid.UUID, verifiedAt time.Time) error {
 	if verifiedAt.IsZero() {
 		return nil

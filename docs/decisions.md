@@ -1743,7 +1743,7 @@ console alike; a key keeps Manage.
 ## The contract's settings part (2026-11-08)
 
 Step 12a puts Wappie's `numbers` section in the platform's console through
-the contract's settings part (kit v0.10.1, now v0.12.0; the platform's spec, section 14).
+the contract's settings part (kit v0.10.1, now v0.13.0; the platform's spec, section 14).
 It ships in two releases: "read" sends the sections with `accepts: []`,
 follows the command feed and answers every command `kind_not_accepted`;
 "commands" runs the kinds. One migration, 0052, holds the schema of both.
@@ -3555,24 +3555,28 @@ platform's behalf: a removal applies at once, whatever it leaves behind.
 
 *What a removal would destroy is held.* Wappie cannot remake a key. When a
 removal would leave a number with no person able to read it, or a team with
-no active owner, or comes from a generation that is not settled, the
-person's envelopes and flags are copied into the hold in the removal's own
+no active owner, or comes from a generation that is not settled, the person's
+envelopes and flags are copied into the hold in the removal's own
 transaction, and the live rows go. All of them, whoever else can read the
-number, so a wrong removal is undone whole. The rows are their own tables,
-not a mark on the live ones, so no query that decides who reads a number
-can count a held person by mistake; `TestHoldTablesHaveOneReader` keeps
-them to one file.
+number, so a wrong removal is undone whole. Their saved AI keys, which Wappie
+cannot remake either, stay in `ai_keychain` until the hold ends: they are
+sealed by the person's own browser and only a member reads them. The rows are
+their own tables, not a mark on the live ones, so no query that decides who
+reads a number can count a held person by mistake;
+`TestHoldTablesHaveOneReader` keeps them to one file.
 
 *Settled* is a confirmed generation whose own dry run an operator read. A
 platform restored from an old backup starts a new generation: until both,
 every removal is held and nobody held comes back.
 
-*Nothing that destroys a key runs by itself.* Another person's grant is a
-row, and a row of random bytes looks the same, so no pass ends a hold that
-keeps a key. A release is an operator's, and stands on a signed answer
-newer than the hold. That answer must be of the stored document's version
-too: an older one that agreed with the document of its day says nothing of
-the one a feed page stored since.
+*Nothing that destroys a number's key runs by itself.* Another person's grant
+is a row, and a row of random bytes looks the same, so no pass ends a hold
+that keeps a key. One that keeps none ends once the generation is settled,
+and the saved AI keys go with it, as in any settled removal: the dry run that
+settled it counts them. A release is an operator's, and stands on a signed
+answer newer than the hold. That answer must be of the stored document's
+version too: an older one that agreed with the document of its day says
+nothing of the one a feed page stored since.
 
 *A suspension keeps, a recovery replaces.* A suspended person may come
 back tomorrow, so what cannot be remade stays (memberships, flags, key
@@ -3658,11 +3662,19 @@ also refused when the stored "sign out everywhere" is later than the moment
 this process began to verify it, or than the making of the ticket it spent.
 Not `auth_time`: a password change that keeps the browser signed in at id. is
 later than that browser's `auth_time`, and comparing the two would lock the
-person out. Its limit: only a document already stored counts. A sign-in
-verified just before a "sign out everywhere", whose session begins just after
-it and before the document arrives, outlives it: the apply ends sessions by
-when they began, and no session keeps when its sign-in was verified. Closing
-that gap takes a column on `sessions`.
+person out. Only a document already stored counts here.
+
+*A session is as old as its sign-in.* A sign-in verified just before a "sign
+out everywhere" or a recovery, whose session begins just after it and before
+the document arrives, would outlive it if the apply looked only at when
+sessions began. So a session keeps that moment (`sessions.verified_at`,
+migration 0058; a workspace switch copies it), and the apply ends one that
+began before the time, or whose sign-in was verified before it. What such a
+session made ends with a recovery by the same rule. A session with no such
+moment, begun before 0058 or by a sign-in that is not through id., is judged
+by when it began. Its limit: a sign-in that needed a ticket, a new account's
+or a link's, counts from the ticket's making, a moment after id. answered.
+The command `person.sign_out_everywhere` keeps its own rule (DS11).
 
 *Stored before 0057.* A document with no personal workspace, two, or one
 that is not first is refused now, and one still stored is no document: it
@@ -3680,7 +3692,9 @@ prints what the first pass would do, and the switch takes the digest of
 those lines: it takes the plan again under the lock every document takes,
 and refuses when one line differs. The same reading settles a new
 generation after the platform was restored (`contract apply -read`).
-`SwitchToEnforce` is in the store and no command runs it yet.
+`contract mode enforce -digest HEX -by NAME` is the only command that makes
+the switch, and it asks for the digest, never for the findings to be none:
+that is for whoever read them.
 
 *The dry run is the engine.* It is the apply with nothing written, not a
 second description of it, so it cannot fall behind. Two things are its own.
@@ -3716,9 +3730,16 @@ signed answer of the last hour that is the stored document, and
 `contract ask` has the leader get them: a command holds no secret and
 calls nobody. It names the person whose answer is another version.
 
+*The way back asks for nothing.* A switch from off to observe waits for a
+server with a transport and a secret, or every sign-up would be refused for
+good. From enforce to observe the same question would keep Wappie at enforce
+exactly when the platform, the socket or the server is what failed, so it
+asks only when leaving off. It undoes nothing, and says what stays: a lift is
+an operator's decision, one hold or suspension at a time.
+
 Tests: `contract_plan_test.go` and `contract_switch_test.go` in
 `internal/store`, `asks_test.go` in `internal/membership`,
-`contract_apply_test.go` in `cmd/whatserverd`.
+`contract_apply_test.go` and `contract_mode_test.go` in `cmd/whatserverd`.
 
 **DS63. What an operator does by hand.** Whatever the documents did wrongly
 has to be undone when the platform, its socket and the server may all be the
@@ -3750,3 +3771,46 @@ What else it names has ended already.
 
 Tests: `contract_operator_test.go` in `cmd/whatserverd`, where a person
 signs in and opens an old message after each lift.
+
+**DS64. The recovery's notice has its own switch.** The platform's releases
+before kit v0.13.0 refuse a whole person's document over a notice they do not
+know, pauses and all. So Wappie sends it only while an operator's switch is
+on, apart from every other switch and off by default.
+
+*Off can be proven.* The platform goes back below its release only once no
+document it holds carries the notice, and "everyone was made due" does not
+say that. So each person's row keeps the number of the last document made
+with the notice, written in the transaction that makes it, before anything is
+sent, and only an accepted later one without it clears the mark. The mark may
+say "perhaps" of a document that never left, never "no" of one that did.
+
+*Off comes first.* A document reads the switch and holds its row to its
+commit, so turning it off waits for the ones being made and finds their
+marks; one that read the switch before and comes after runs again.
+
+*A separate migration, 0058.* Nothing in 0057 could hold either, and 0057 may
+be applied already. No new table: a column for the switch, its time, and the
+mark. It also carries `sessions.verified_at`, which is DS61's.
+
+*A refusal after off does not park.* The older platform refuses the document
+that was in flight when the switch went off. Parked, the person would get no
+document at all, so that refusal leaves them due, to be sent again without
+the notice.
+
+*What the record cannot say, an operator does.* A restored copy's marks say
+nothing of what was sent since, so `off -all` marks everyone. A closed
+account is sent nothing that could end its mark, so `closed -sub` ends it
+once the platform gave its word. Neither is guessed from a time.
+
+*The kit's address book is left alone.* Kit v0.13.0 reads a new member of the
+account's document, `address_book`. Nothing here uses it, so `DocOf` drops it
+and `contract_accounts.doc` holds what it held with v0.12.0. One thing does
+change, in every mode: a malformed `address_book` was ignored and now refuses
+the account's whole document, as any other malformed member does.
+
+*A disabled account's notice waits*, as its workspaces' notices do, and goes
+when the account is active again.
+
+Tests: `contract_person_notices_test.go` in `internal/store`,
+`recovery_notice_test.go` in `internal/membership` and `internal/migrate`,
+`contract_recovery_notice_test.go` in `cmd/whatserverd`.

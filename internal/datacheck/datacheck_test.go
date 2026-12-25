@@ -985,8 +985,9 @@ func TestMessagesByEpochAndKeyWraps(t *testing.T) {
 }
 
 // TestAnOlderSchema: a restored copy at schema 49, 50 or 51 (before the
-// devices fields of 0050 to 0052 and media.content_key of 0050), or at 56
-// (before 0057's holds), is read:
+// devices fields of 0050 to 0052 and media.content_key of 0050), at 56
+// (before 0057's holds) or at 57 (before 0058, which it reads nothing of),
+// is read:
 // the fields it lacks are listed in absent_fields and left out of every
 // number's fields, the columns in digests' absent; every other part is
 // there. The same database migrated to the newest schema then compares to
@@ -1003,6 +1004,7 @@ func TestAnOlderSchema(t *testing.T) {
 		{50, slices.Concat([]string{"pause_cause"}, settings), nil},
 		{51, settings, nil},
 		{56, nil, nil},
+		{57, nil, nil},
 	} {
 		t.Run(fmt.Sprint(c.version), func(t *testing.T) {
 			w := seedAt(t, migrate.Through(c.version))

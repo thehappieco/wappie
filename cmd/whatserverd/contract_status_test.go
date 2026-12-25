@@ -345,7 +345,7 @@ func TestContractModeCommand(t *testing.T) {
 			t.Fatalf("contract mode %s: %q %v", step.mode, out.String(), err)
 		}
 	}
-	if err := contractModeCommand([]string{"enforce"}, &bytes.Buffer{}); !errors.As(err, &usageError{}) {
+	if err := contractModeCommand([]string{"sideways"}, &bytes.Buffer{}); !errors.As(err, &usageError{}) {
 		t.Fatalf("an unknown mode: %v", err)
 	}
 }
@@ -667,6 +667,18 @@ func TestContractStatusInvitations(t *testing.T) {
 	if strings.Contains(out, personal.String()) {
 		t.Fatalf("a personal workspace is listed:\n%s", out)
 	}
+	// At enforce every one is refused, into a team no document names too.
+	execSQL(t, pool, `UPDATE contract_state SET mode = 'enforce', events_from = clock_timestamp(), apply_read_generation = gen_random_uuid(),
+		apply_read_at = clock_timestamp(), apply_read_by = 'test', apply_read_digest = sha256('test')`)
+	out, _, _ = statusRun(t, c, config.Contract{})
+	for _, want := range []string{
+		"  " + team.String() + " pending 2 refused (managed elsewhere)",
+		"  " + other.String() + " pending 1 refused (managed elsewhere)",
+	} {
+		if !strings.Contains(out, want+"\n") {
+			t.Fatalf("no %q in:\n%s", want, out)
+		}
+	}
 }
 
 // whatserverd invite says why a person invitation into a team a document
@@ -686,5 +698,336 @@ func TestInvitePausedInAPlatformTeam(t *testing.T) {
 	}
 	if err := issueInvite([]string{"-tenant", team.String(), "-role", store.RoleService}); err != nil {
 		t.Fatalf("a service's invitation: %v", err)
+	}
+}
+
+// quiet leaves w with nothing else to find: every other bound's time is now,
+// and the last switch a day ago.
+func (w *opWorld) quiet(t *testing.T) {
+	t.Helper()
+	old := defaultSealedSecret
+	defaultSealedSecret = filepath.Join(t.TempDir(), membership.SecretFileName)
+	t.Cleanup(func() { defaultSealedSecret = old })
+	execSQL(t, w.pool, `UPDATE contract_state SET feed_read_at = clock_timestamp(), published_through = clock_timestamp(),
+		mode_changed_at = clock_timestamp() - interval '1 day'`)
+	execSQL(t, w.pool, `UPDATE contract_workspaces SET snapshot_ok_at = clock_timestamp()`)
+}
+
+// finds runs --check and wants exactly these findings, each by a part of it.
+func (w *opWorld) finds(t *testing.T, what string, cfg config.Contract, want ...string) string {
+	t.Helper()
+	out, findings, _ := statusRun(t, w.c, cfg)
+	if len(findings) != len(want) {
+		t.Fatalf("%s: %q, want %q", what, findings, want)
+	}
+	for _, part := range want {
+		if !has(findings, part) {
+			t.Fatalf("%s: no %q in %q", what, part, findings)
+		}
+	}
+	return out
+}
+
+// TestStatusNamesHoldsAndKeptServices: what a document held, kept and
+// suspended, by ids and times; and with nothing of it, the same lines at
+// zero and nothing found.
+func TestStatusNamesHoldsAndKeptServices(t *testing.T) {
+	w := newReader(t)
+	w.quiet(t)
+	out := w.finds(t, "observing, with no hold", config.Contract{})
+	for _, line := range []string{"apply: no dry run read", "holds: 0 open; 0 not told to the platform", "kept services: 0",
+		"suspended by a document: 0 accounts, 0 teams", "closings seen: 0"} {
+		if !strings.Contains(out, line+"\n") {
+			t.Fatalf("no %q in:\n%s", line, out)
+		}
+	}
+	if strings.Contains(out, "applies pending") || strings.Contains(out, "parts held") {
+		t.Fatalf("observing, what waits to be applied is said:\n%s", out)
+	}
+
+	kept, orphan := w.service(t, w.team), w.service(t, w.team)
+	w.number(t, w.team, kept)
+	w.number(t, w.team, orphan)
+	execSQL(t, w.pool, `INSERT INTO contract_kept_services (tenant_id, user_id, sub) VALUES ($1, $2, $3)`, w.team, kept.user, w.p.sub)
+	w.apiKey(t, w.team, w.owner.user, orphan.user)
+	w.exec(t, w.team, `DELETE FROM workspace_memberships WHERE user_id = $1`, orphan.user)
+	away := w.person(t)
+	closed := w.opWorld.team(t, map[uuid.UUID]string{w.owner.user: "owner"})
+	w.enforce(t)
+	w.put(t, w.owner, "active", nil, opTeam{id: w.team, role: "owner"}, opTeam{id: closed, role: "owner", status: "closed"})
+	w.put(t, w.p, "active", nil)
+	disabled := w.now(t)
+	w.put(t, away, "disabled", &disabled)
+	for _, p := range []opPerson{w.owner, w.p, away} {
+		w.apply(t, p)
+	}
+	h := w.hold(t)
+	execSQL(t, w.pool, `UPDATE contract_holds SET opened_at = opened_at - interval '3 hours'`)
+	execSQL(t, w.pool, `INSERT INTO contract_closings (sub) VALUES ($1)`, uuid.New())
+	out, _, _ = statusRun(t, w.c, config.Contract{})
+	for _, line := range []string{
+		"mode: enforce (since ",
+		"apply: dry run read for " + w.gen.String() + " at ", " by test\n",
+		"applies pending: 0\n", "parts held: 0\n", "workspaces pending: 0\n",
+		"orphan service accounts with a number's last key: 1\n",
+		"  service workspace=" + w.team.String() + " user=" + orphan.user.String() + " numbers=1\n",
+		"holds: 1 open, oldest 3h ago; 1 not told to the platform\n",
+		"  hold " + h.String() + " workspace=" + w.team.String() + " for=strands opened=3h ago told=never\n",
+		"kept services: 1\n",
+		"  service workspace=" + w.team.String() + " user=" + kept.user.String() + " since ",
+		"suspended by a document: 1 accounts, 1 teams\n",
+		"closings seen: 1\n",
+	} {
+		if !strings.Contains(out, line) {
+			t.Fatalf("no %q in:\n%s", line, out)
+		}
+	}
+	for _, secret := range []string{"Vendas", "@", w.device.String()} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("status says %q:\n%s", secret, out)
+		}
+	}
+}
+
+// TestCheckFindsHolds: an open hold, and one the platform was not told of,
+// open or ended, each alone, in every mode.
+func TestCheckFindsHolds(t *testing.T) {
+	w, h := removedReader(t)
+	w.quiet(t)
+	const open, untold = "1 removals held, the oldest since ", "1 removals held or once held, not told to the platform"
+	modes := func(what string, want ...string) {
+		t.Helper()
+		w.enforce(t)
+		w.finds(t, what+" at enforce", config.Contract{}, want...)
+		w.observe(t)
+		w.finds(t, what+" at observe", config.Contract{}, want...)
+		execSQL(t, w.pool, `UPDATE contract_state SET mode = 'off', events_paused_at = clock_timestamp()`)
+		w.finds(t, what+" while off", config.Contract{}, want...)
+		execSQL(t, w.pool, `UPDATE contract_state SET mode = 'observe', events_paused_at = NULL`)
+	}
+	modes("open, not told", open, untold)
+	w.does(t, 0, words("holds told %s -by ana", h))
+	modes("open, told", open)
+	w.does(t, 0, words("holds lift %s -by ana", h))
+	// The document still leaves the person out, which only enforce minds,
+	// and nothing is pending.
+	modes("ended, told")
+	execSQL(t, w.pool, `UPDATE contract_holds SET told_at = NULL, told_by = NULL`)
+	modes("ended, not told", untold)
+}
+
+// TestCheckFindsEach: each other finding of the memberships, alone, at both
+// sides of its bound; those of enforce say nothing at observe.
+func TestCheckFindsEach(t *testing.T) {
+	w := newReader(t)
+	w.quiet(t)
+	w.enforce(t)
+	for _, p := range []opPerson{w.owner, w.p} {
+		w.apply(t, p)
+	}
+	none := config.Contract{}
+	w.finds(t, "at enforce, all applied", none)
+	// both wants a finding at enforce, and nothing at observe.
+	both := func(what, want string) {
+		t.Helper()
+		w.finds(t, what, none, want)
+		w.observe(t)
+		w.finds(t, what+", at observe", none)
+		w.enforce(t)
+	}
+	age := func(sql string, sub uuid.UUID, ago string) {
+		t.Helper()
+		execSQL(t, w.pool, `UPDATE contract_accounts SET `+sql+` WHERE sub = $1`, sub, ago)
+	}
+
+	// A document not applied, ten minutes after it was stored, or after the
+	// switch if that was later.
+	w.put(t, w.p, "active", nil, opTeam{id: w.team, role: "member"})
+	const stored = `applied_at = clock_timestamp() - $2::interval`
+	age(stored, w.p.sub, "9 minutes")
+	if out := w.finds(t, "not applied for 9 minutes", none); !strings.Contains(out, "applies pending: 1, the oldest since ") {
+		t.Fatalf("one pending:\n%s", out)
+	}
+	age(stored, w.p.sub, "11 minutes")
+	both("not applied for 11 minutes", "1 documents not applied, the oldest stored ")
+	w.finds(t, "with no failure", none, "(no failure recorded)")
+	execSQL(t, w.pool, `UPDATE contract_state SET mode_changed_at = clock_timestamp() - interval '9 minutes'`)
+	w.finds(t, "not applied for 11 minutes, 9 since the switch", none)
+	execSQL(t, w.pool, `UPDATE contract_state SET mode_changed_at = clock_timestamp() - interval '1 day'`)
+	if err := w.c.RecordError(context.Background(), store.ContractErrorApplyFailed); err != nil {
+		t.Fatal(err)
+	}
+	w.finds(t, "and failing", none, "a contract ERROR in the last day: apply_failed", "1 documents not applied, the oldest stored ")
+	if _, findings, _ := statusRun(t, w.c, none); !has(findings, "(apply_failed)") {
+		t.Fatalf("the class: %q", findings)
+	}
+	execSQL(t, w.pool, `UPDATE contract_state SET error_at = NULL, error_class = NULL`)
+	w.apply(t, w.p)
+	w.finds(t, "applied", none)
+
+	// A part of one that waits.
+	const part = `apply_held = CASE WHEN $2 = '' THEN NULL ELSE 'no_tenant' END, apply_held_since = clock_timestamp() - nullif($2, '')::interval, applied_at = clock_timestamp()`
+	age(part, w.p.sub, "9 minutes")
+	if out := w.finds(t, "a part held for 9 minutes", none); !strings.Contains(out, "parts held: 1\n  sub="+w.p.sub.String()+" for=no_tenant since=") {
+		t.Fatalf("the part:\n%s", out)
+	}
+	age(part, w.p.sub, "11 minutes")
+	both("a part held for 11 minutes", "sub "+w.p.sub.String()+" has a part held since ")
+	age(part, w.p.sub, "")
+	w.finds(t, "nothing held", none)
+
+	// An answer older than the stored document, in every mode; not one from
+	// before the document came, nor one that may have crossed it, however
+	// long ago.
+	const behind = `answer_agrees = false, answer_version = version - 1, answer_at = clock_timestamp(), applied_at = clock_timestamp() - $2::interval`
+	age(behind, w.p.sub, "9 minutes")
+	w.finds(t, "nine minutes after the document", none)
+	age(behind, w.p.sub, "11 minutes")
+	w.finds(t, "eleven minutes after the document", none, "sub "+w.p.sub.String()+" answers version 1, older than the stored 2, since ")
+	w.observe(t)
+	w.finds(t, "behind, at observe", none, "older than the stored 2")
+	w.enforce(t)
+	age(`answer_at = applied_at - $2::interval`, w.p.sub, "1 second")
+	w.finds(t, "answered before the document came", none)
+	crossed := w.last[w.p.sub]
+	w.put(t, w.p, "active", nil, opTeam{id: w.team, role: "member"})
+	w.apply(t, w.p)
+	if out := w.answer(t, crossed); out != store.ContractDocKept {
+		t.Fatalf("the answer that crossed the document was %s", out)
+	}
+	age(`answer_at = answer_at - $2::interval, applied_at = applied_at - $2::interval`, w.p.sub, "3 days")
+	if st, err := w.c.Status(context.Background()); err != nil || len(st.AnswersBehind) != 1 {
+		t.Fatalf("the answer that crossed the document: %+v %v", st.AnswersBehind, err)
+	}
+	w.finds(t, "crossed the document days ago", none)
+	w.observe(t)
+	w.finds(t, "crossed the document days ago, at observe", none)
+	w.enforce(t)
+	age(`answer_agrees = true, answer_version = version, answer_at = clock_timestamp() - $2::interval`, w.p.sub, "0")
+
+	// A generation confirmed whose dry run nobody read.
+	execSQL(t, w.pool, `UPDATE contract_state SET apply_read_generation = gen_random_uuid()`)
+	w.finds(t, "not read", none, "the generation was confirmed and its dry run not read: contract apply -dry-run, then -read")
+	execSQL(t, w.pool, `UPDATE contract_state SET generation_confirmed = false`)
+	w.finds(t, "not confirmed, and not read", none)
+	execSQL(t, w.pool, `UPDATE contract_state SET generation_confirmed = true, apply_read_generation = generation`)
+
+	// A team with no owner, unless it is closed.
+	role := func(role string) {
+		t.Helper()
+		w.exec(t, w.team, `UPDATE workspace_memberships SET role = $2 WHERE user_id = $1`, w.owner.user, role)
+	}
+	role("admin")
+	both("no owner", "team "+w.team.String()+" has no active owner")
+	execSQL(t, w.pool, `UPDATE contract_workspaces SET status = 'closed' WHERE workspace_id = $1`, w.team)
+	w.finds(t, "closed, with no owner", none)
+	execSQL(t, w.pool, `UPDATE contract_workspaces SET status = 'open' WHERE workspace_id = $1`, w.team)
+	role("owner")
+
+	// A person with no platform account in two teams is one.
+	other := w.opWorld.team(t, map[uuid.UUID]string{w.owner.user: "owner"})
+	execSQL(t, w.pool, `INSERT INTO contract_workspaces (workspace_id, kind, snapshot_ok_at) VALUES ($1, 'team', clock_timestamp())`, other)
+	local := uuid.New()
+	w.account(t, local)
+	for _, team := range []uuid.UUID{w.team, other} {
+		w.exec(t, team, `INSERT INTO workspace_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'member')`, team, local)
+	}
+	both("a person with no platform account", "1 people in teams have no platform account")
+	for _, team := range []uuid.UUID{w.team, other} {
+		w.exec(t, team, `DELETE FROM workspace_memberships WHERE user_id = $1`, local)
+	}
+
+	service := w.service(t, w.team)
+	both("an unknown inviter", "1 service accounts have no known inviter")
+
+	// Kept for its keys: a line, until a person has every one.
+	device := w.number(t, w.team, service)
+	execSQL(t, w.pool, `INSERT INTO contract_kept_services (tenant_id, user_id, sub) VALUES ($1, $2, $3)`, w.team, service.user, w.p.sub)
+	w.finds(t, "kept, and needed", none)
+	w.exec(t, w.team, `INSERT INTO device_key_grants (tenant_id, device_id, user_id, epoch, sealed_dsk) VALUES ($1, $2, $3, 1, 'x')`, w.team, device, w.owner.user)
+	w.exec(t, w.team, `INSERT INTO device_permissions (tenant_id, device_id, user_id, can_read, can_send, can_manage) VALUES ($1, $2, $3, true, false, false)
+			ON CONFLICT (tenant_id, device_id, user_id) DO UPDATE SET can_read = true`, w.team, device, w.owner.user)
+	const canEnd = " keeps: have them open an old message, then contract services end"
+	w.finds(t, "kept, and a person has every key", none, "a person holds every key kept service "+service.user.String()+canEnd)
+	w.observe(t)
+	w.finds(t, "the same, at observe", none, canEnd)
+	execSQL(t, w.pool, `DELETE FROM contract_kept_services`)
+
+	// A mode below the one the installation was last left at (23c).
+	w.finds(t, "observing, none expected", none)
+	expected := config.Contract{ExpectedMode: store.ContractEnforce}
+	w.finds(t, "observing, enforce expected", expected, "the mode is observe, and WS_CONTRACT_EXPECTED_MODE says enforce")
+	w.finds(t, "observing, off expected", config.Contract{ExpectedMode: store.ContractOff})
+	execSQL(t, w.pool, `UPDATE contract_state SET mode = 'off', events_paused_at = clock_timestamp()`)
+	w.finds(t, "off, off expected", config.Contract{ExpectedMode: store.ContractOff})
+	for _, mode := range []string{store.ContractObserve, store.ContractEnforce} {
+		w.finds(t, "off, "+mode+" expected", config.Contract{ExpectedMode: mode}, "the mode is off, and WS_CONTRACT_EXPECTED_MODE says "+mode)
+	}
+}
+
+// TestCheckFindsAClosingNotApplied: a team closed at the platform and still
+// open here is a finding, ten minutes after its document was stored or after
+// the switch, with every document applied; a name that waits is a line.
+func TestCheckFindsAClosingNotApplied(t *testing.T) {
+	w := newReader(t)
+	w.quiet(t)
+	w.enforce(t)
+	for _, p := range []opPerson{w.owner, w.p} {
+		w.apply(t, p)
+	}
+	none := config.Contract{}
+	// The person's apply alone: the team's own failed.
+	w.put(t, w.p, "active", nil, opTeam{id: w.team, role: "member", status: "closed"})
+	if _, err := w.c.ApplyAccount(context.Background(), w.p.sub); err != nil {
+		t.Fatal(err)
+	}
+	stored := func(ago string) {
+		t.Helper()
+		execSQL(t, w.pool, `UPDATE contract_accounts SET applied_at = clock_timestamp() - $2::interval WHERE sub = $1`, w.p.sub, ago)
+	}
+	stored("9 minutes")
+	if out := w.finds(t, "closed for 9 minutes", none); !strings.Contains(out, "applies pending: 0\n") {
+		t.Fatalf("a document waits:\n%s", out)
+	}
+	stored("25 hours")
+	closed := "team " + w.team.String() + " is closed at the platform and still open here, since "
+	w.finds(t, "closed for a day", none, closed)
+	execSQL(t, w.pool, `UPDATE contract_state SET mode_changed_at = clock_timestamp() - interval '9 minutes'`)
+	w.finds(t, "closed for a day, 9 minutes since the switch", none)
+	execSQL(t, w.pool, `UPDATE contract_state SET mode_changed_at = clock_timestamp() - interval '1 day'`)
+	w.observe(t)
+	w.finds(t, "closed for a day, at observe", none)
+	w.enforce(t)
+	// No stored document says the closing any more.
+	w.put(t, w.p, "active", nil)
+	w.apply(t, w.p)
+	w.does(t, 0, words("holds told %s -by ana", w.hold(t)))
+	execSQL(t, w.pool, `UPDATE contract_workspaces SET named_at = clock_timestamp() - interval '2 days' WHERE workspace_id = $1`, w.team)
+	const held = "1 removals held, the oldest since "
+	w.finds(t, "closed, and nobody lists it", none, closed, held)
+	if _, err := w.c.ApplyWorkspace(context.Background(), w.team); err != nil {
+		t.Fatal(err)
+	}
+	w.finds(t, "its closing applied", none, held)
+
+	execSQL(t, w.pool, `UPDATE contract_workspaces SET wversion = wversion + 1, status = 'open' WHERE workspace_id = $1`, w.p.user)
+	if out := w.finds(t, "another's name waits", none, held); strings.Contains(out, "workspaces pending: 0\n") {
+		t.Fatalf("nothing waits:\n%s", out)
+	}
+}
+
+// A part of the memberships' state that cannot be read is a finding, beside
+// what the rest says.
+func TestCheckFindsWhatItCannotRead(t *testing.T) {
+	at := time.Now()
+	st := store.ContractStatus{Now: at, HoldsOpen: 1, HoldsSince: &at}
+	for _, m := range []membersStatus{{holdsErr: errors.New("x")}, {keptErr: errors.New("x")}, {peopleErr: errors.New("x")}} {
+		if got := membersFindings(st, m); len(got) != 2 || !has(got, "the memberships' state could not be read: x") {
+			t.Errorf("%+v: %q", m, got)
+		}
+		var out bytes.Buffer
+		if membersLines(&lines{w: &out}, st, m); !strings.Contains(out.String(), "unreadable: x\n") {
+			t.Errorf("%+v:\n%s", m, out.String())
+		}
 	}
 }

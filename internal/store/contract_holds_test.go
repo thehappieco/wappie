@@ -238,9 +238,10 @@ func (w *applyWorld) acts(t *testing.T) []string {
 	return out
 }
 
-// A held person is out at once: their session, key, assistant, invitation
-// and saved AI key end, their account is refused where their open socket
-// asks, and nothing of theirs is left live.
+// A held person is out at once: their session, key, assistant and
+// invitation end, their account is refused where their open socket asks, and
+// nothing of theirs is left live but the saved AI key, which only a member
+// reads.
 func TestHoldCutsEverything(t *testing.T) {
 	w := newHeldWorld(t)
 	ctx := context.Background()
@@ -259,7 +260,7 @@ func TestHoldCutsEverything(t *testing.T) {
 
 	h, r := w.removed(t, w.p)
 	want := store.Hold{ID: h.ID, Workspace: w.team, Sub: w.p.sub, User: &w.p.user, Role: "member", OpenedAt: h.OpenedAt, Generation: &w.gen,
-		Version: h.Version, Strands: 1, Numbers: 1, Grants: 1}
+		Version: h.Version, Strands: 1, Numbers: 1, Grants: 1, SavedKeys: 1}
 	if *h.User != w.p.user || *h.Generation != w.gen || *h.Version != 1 {
 		t.Fatalf("the hold: %+v", h)
 	}
@@ -280,14 +281,175 @@ func TestHoldCutsEverything(t *testing.T) {
 	if !w.revoked(t, "api_keys", key) || !w.revoked(t, "mcp_connections", conn) {
 		t.Fatal("a key or an assistant still works")
 	}
-	if n := w.count(t, w.team, `SELECT count(*) FROM ai_keychain WHERE id = $1 AND deleted_at IS NOT NULL AND envelope = '\x'`, item); n != 1 {
-		t.Fatal("the saved AI key is not emptied")
+	if got := w.saved(t, w.team, w.p); !slices.Equal(got, []uuid.UUID{item}) {
+		t.Fatalf("the saved AI keys: %v", got)
 	}
 	if n := w.count(t, w.team, `SELECT count(*) FROM invites WHERE created_by = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp()`, w.p.user); n != 0 {
 		t.Fatal("their invitation still works")
 	}
 	if left := w.live(t, w.p); len(left) != 0 {
 		t.Fatalf("live rows left: %v", left)
+	}
+}
+
+// saved are the saved AI keys p has in tenant with an envelope, oldest
+// first; one ended has none.
+func (w *applyWorld) saved(t *testing.T, tenant uuid.UUID, p applyPerson) []uuid.UUID {
+	t.Helper()
+	var ids []uuid.UUID
+	w.in(t, tenant, func(tx pgx.Tx) error {
+		rows, err := tx.Query(context.Background(), `SELECT id FROM ai_keychain WHERE user_id = $1 AND deleted_at IS NULL AND envelope <> '\x' ORDER BY created_at`, p.user)
+		if err != nil {
+			return err
+		}
+		ids, err = pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		return err
+	})
+	if n := w.count(t, tenant, `SELECT count(*) FROM ai_keychain WHERE user_id = $1 AND (deleted_at IS NULL) <> (envelope <> '\x')`, p.user); n != 0 {
+		t.Fatalf("%d saved AI keys half ended", n)
+	}
+	return ids
+}
+
+// A held removal keeps the person's saved AI keys, which Wappie cannot
+// remake, and ends the connection that used one. They are back with the
+// person, and go when the hold ends for good.
+func TestHoldKeepsSavedKeys(t *testing.T) {
+	for name, c := range map[string]struct {
+		grants bool
+		end    func(*testing.T, *heldWorld, store.Hold) store.HoldEnded
+		as     store.HoldEnd
+	}{
+		"listed again": {true, func(t *testing.T, w *heldWorld, h store.Hold) store.HoldEnded {
+			w.lists(t, w.p, "member")
+			if r := w.apply(t, w.p); r.Counts.Returned != 1 {
+				t.Fatalf("the return: %v", kinds(r))
+			}
+			holds, err := w.c.Holds(context.Background(), false)
+			if err != nil || len(holds) != 1 {
+				t.Fatalf("the holds: %+v %v", holds, err)
+			}
+			return store.HoldEnded{Hold: holds[0]}
+		}, store.HoldReturned},
+		"listed again, ended by the recheck": {true, func(t *testing.T, w *heldWorld, h store.Hold) store.HoldEnded {
+			w.lists(t, w.p, "member")
+			return w.recheck(t).Ended[0]
+		}, store.HoldReturned},
+		"lifted": {true, func(t *testing.T, w *heldWorld, h store.Hold) store.HoldEnded {
+			w.exec(t, `UPDATE contract_state SET mode = 'observe'`)
+			e, err := w.c.LiftHold(context.Background(), h.ID, "ana")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return e
+		}, store.HoldReturned},
+		"released": {true, func(t *testing.T, w *heldWorld, h store.Hold) store.HoldEnded {
+			w.answers(t, w.p)
+			e, err := w.c.ReleaseHold(context.Background(), h.ID, "ana", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return e
+		}, store.HoldReleased},
+		"gone": {false, func(t *testing.T, w *heldWorld, h store.Hold) store.HoldEnded {
+			return w.recheck(t).Ended[0]
+		}, store.HoldGone},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newHeldWorld(t)
+			past := w.at(t, "-1 hour")
+			p := w.p
+			if !c.grants {
+				p = w.person(t)
+				w.join(t, w.team, applyMember{p.user, "member", ""})
+			}
+			item, theirs := w.keychain(t, w.team, p.user, past), w.keychain(t, w.team, w.owner.user, past)
+			conn := w.aiConnection(t, w.team, p.user, item, past)
+			w.settle(t, "unconfirmed")
+			h, r := w.removed(t, p)
+			if a := action(t, r, store.ApplyMemberLost); a.Lost.Keychain != 0 || a.Lost.Connections != 1 || h.SavedKeys != 1 {
+				t.Fatalf("the removal: %+v, the hold %+v", a, h)
+			}
+			if !w.revoked(t, "mcp_connections", conn) || !w.revoked(t, "api_keys", w.connectionKey(t, conn)) {
+				t.Fatal("the connection that used it still works")
+			}
+			if got := w.saved(t, w.team, p); !slices.Equal(got, []uuid.UUID{item}) {
+				t.Fatalf("held, the saved AI keys: %v", got)
+			}
+			w.settle(t, "")
+			e := c.end(t, w, h)
+			want, ended := []uuid.UUID{item}, int64(0)
+			if c.as != store.HoldReturned {
+				want, ended = nil, 1
+			}
+			if got := w.saved(t, w.team, p); e.Hold.ClosedAs != c.as || !slices.Equal(got, want) || e.SavedKeys != ended {
+				t.Fatalf("ended as %s with %d emptied, the saved AI keys: %v, want %v", e.Hold.ClosedAs, e.SavedKeys, got, want)
+			}
+			if got := w.saved(t, w.team, w.owner); !slices.Equal(got, []uuid.UUID{theirs}) {
+				t.Fatalf("another person's: %v", got)
+			}
+		})
+	}
+}
+
+// A recovery while the person is held, or of the document that removes them,
+// ends the saved AI keys it names when they are back, whoever brings them
+// back; one made after it stays.
+func TestHeldSavedKeysMeetARecovery(t *testing.T) {
+	for _, together := range []bool{true, false} {
+		for name, back := range map[string]func(*testing.T, *heldWorld, store.Hold, *time.Time){
+			"the document": func(t *testing.T, w *heldWorld, _ store.Hold, at *time.Time) {
+				w.put(t, w.p, docSpec{creds: at, teams: []docTeam{{id: w.team, role: "member"}}})
+				if a := action(t, w.apply(t, w.p), store.ApplyCredentialsStopped); a.Lost != (store.LossCounts{Keychain: 1}) {
+					t.Fatalf("the return: %+v", a)
+				}
+			},
+			"the recheck": func(t *testing.T, w *heldWorld, _ store.Hold, at *time.Time) {
+				w.put(t, w.p, docSpec{creds: at, teams: []docTeam{{id: w.team, role: "member"}}})
+				if r := w.recheck(t); len(r.Ended) != 1 || r.Ended[0].SavedKeys != 1 {
+					t.Fatalf("the recheck: %+v", r)
+				}
+			},
+			"a lift": func(t *testing.T, w *heldWorld, h store.Hold, _ *time.Time) {
+				w.exec(t, `UPDATE contract_state SET mode = 'observe'`)
+				if e, err := w.c.LiftHold(context.Background(), h.ID, "ana"); err != nil || e.SavedKeys != 1 {
+					t.Fatalf("the lift: %+v %v", e, err)
+				}
+			},
+			// The later recovery is not applied at observe: the one applied
+			// still ends what is from before it.
+			"a lift, a later recovery stored": func(t *testing.T, w *heldWorld, h store.Hold, _ *time.Time) {
+				w.exec(t, `UPDATE contract_state SET mode = 'observe'`)
+				later := w.at(t, "-1 minute")
+				w.put(t, w.p, docSpec{creds: &later})
+				if e, err := w.c.LiftHold(context.Background(), h.ID, "ana"); err != nil || e.SavedKeys != 1 {
+					t.Fatalf("the lift: %+v %v", e, err)
+				}
+			},
+		} {
+			t.Run(fmt.Sprintf("%s, together %v", name, together), func(t *testing.T) {
+				w := newHeldWorld(t)
+				at := w.at(t, "-1 hour")
+				w.keychain(t, w.team, w.p.user, w.at(t, "-3 hours"))
+				fresh := w.keychain(t, w.team, w.p.user, w.at(t, "-30 minutes"))
+				if !together {
+					w.removed(t, w.p)
+				}
+				w.put(t, w.p, docSpec{creds: &at})
+				w.apply(t, w.p)
+				open := w.open(t)
+				if len(open) != 1 {
+					t.Fatalf("the holds: %+v", open)
+				}
+				back(t, w, open[0], &at)
+				if role, _ := w.membership(t, w.team, w.p.user); role != "member" {
+					t.Fatalf("back as %q", role)
+				}
+				if got := w.saved(t, w.team, w.p); !slices.Equal(got, []uuid.UUID{fresh}) {
+					t.Fatalf("the saved AI keys: %v, want %v", got, fresh)
+				}
+			})
+		}
 	}
 }
 

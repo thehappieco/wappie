@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"whatserver2/internal/crypto/seal"
+	"whatserver2/internal/mailer"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/migrate"
 	"whatserver2/internal/pg"
@@ -54,8 +55,8 @@ func newOpWorld(t *testing.T) *opWorld {
 	return w
 }
 
-// enforce puts the contract at enforce by SQL, its dry run read: no command
-// does.
+// enforce puts the contract at enforce by SQL, its dry run read, with
+// nothing the command asks for (contract_mode_test.go).
 func (w *opWorld) enforce(t *testing.T) {
 	t.Helper()
 	execSQL(t, w.pool, `UPDATE contract_state SET mode = 'enforce', apply_read_generation = generation, apply_read_at = clock_timestamp(),
@@ -580,10 +581,13 @@ func TestOperatorLiftsAWrongRemoval(t *testing.T) {
 	w.observe(t)
 	w.does(t, 0, words("holds told %s -by ana", h), "told of hold "+h.String())
 	w.does(t, 0, words("holds told %s -by bruno", h), "already told")
-	out := w.does(t, 0, words("holds"), fmt.Sprintf("hold %s workspace=%s sub=%s user=%s role=member for=strands numbers=1 grants=1 opened=", h, w.team, w.p.sub, w.p.user),
+	out := w.does(t, 0, words("holds"), fmt.Sprintf("hold %s workspace=%s sub=%s user=%s role=member for=strands numbers=1 grants=1 saved_ai_keys=0 opened=", h, w.team, w.p.sub, w.p.user),
 		" by=document told=", " answered=", fmt.Sprintf("  %s unreadable", w.device))
 	if strings.Contains(out, "=never") {
 		t.Fatalf("told and answered:\n%s", out)
+	}
+	if !strings.HasSuffix(out, "\n"+mailer.HoldRemovedAnyway+"\n") || strings.Count(out, mailer.HoldRemovedAnyway) != 1 {
+		t.Fatalf("an owner may have confirmed it:\n%s", out)
 	}
 	w.does(t, 0, words("holds lift %s -by ana", h), h.String(), w.p.user.String(), "sessions, API keys and assistants do not come back", "the dry run lists them as lost")
 	if err := w.opens(w.team, w.device, w.p); err != nil {
@@ -593,7 +597,9 @@ func TestOperatorLiftsAWrongRemoval(t *testing.T) {
 	if out := w.does(t, 0, words("holds")); out != "" {
 		t.Fatalf("open holds:\n%s", out)
 	}
-	w.does(t, 0, words("holds -all"), h.String(), " as=returned")
+	if out := w.does(t, 0, words("holds -all"), h.String(), " as=returned"); strings.Contains(out, mailer.HoldRemovedAnyway) {
+		t.Fatalf("no hold is open:\n%s", out)
+	}
 	if got := w.acts(t); !slices.Equal(got, []string{"hold_told ana", "hold_lift ana"}) {
 		t.Fatalf("the acts: %v", got)
 	}
@@ -684,14 +690,14 @@ func TestOperatorLiftsAnUnprovenEnable(t *testing.T) {
 	}
 }
 
-// downStep is 0057's down-step, from its header.
-func downStep(t *testing.T) string {
+// downStep is version's down-step, from its migration's header.
+func downStep(t *testing.T, version int) string {
 	t.Helper()
 	ms, err := migrate.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	i := slices.IndexFunc(ms, func(m migrate.Migration) bool { return m.Version == 57 })
+	i := slices.IndexFunc(ms, func(m migrate.Migration) bool { return m.Version == version })
 	var out []string
 	for line := range strings.SplitSeq(ms[i].SQL, "\n") {
 		text, ok := strings.CutPrefix(line, "--      ")
@@ -718,13 +724,14 @@ func TestOperatorAdoptFreesTheDownStep(t *testing.T) {
 	w.put(t, w.owner, "disabled", &at, opTeam{id: w.team, role: "owner", status: "closed"})
 	w.apply(t, w.owner)
 	w.observe(t)
+	execSQL(t, w.pool, downStep(t, 58))
 	migrateDown := func() error {
 		conn, err := w.pool.Acquire(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer conn.Release()
-		_, err = conn.Exec(context.Background(), downStep(t))
+		_, err = conn.Exec(context.Background(), downStep(t, 57))
 		if err != nil {
 			if _, rerr := conn.Exec(context.Background(), `ROLLBACK`); rerr != nil {
 				t.Fatal(rerr)
@@ -878,7 +885,10 @@ func TestOperatorReleaseWithoutAnAnswer(t *testing.T) {
 	t.Cleanup(func() { releaseAnswerWait = old })
 	releaseAnswerWait = 300 * time.Millisecond
 	w, h := removedReader(t)
-	w.refuses(t, words("holds release %s", h), "nothing undoes it", w.device.String(), "its capture stops", fmt.Sprintf("contract holds release %s -unreadable 1 -by NAME", h))
+	w.exec(t, w.team, `INSERT INTO ai_keychain (id, tenant_id, user_id, provider, label, suffix, envelope)
+		VALUES ($1, $2, $3, 'anthropic', 'Chave', 'abcd', '\x01')`, uuid.New(), w.team, w.p.user)
+	w.does(t, 0, words("holds"), " grants=1 saved_ai_keys=1 opened=")
+	w.refuses(t, words("holds release %s", h), "deletes 1 keys of 1 number and 1 saved AI keys for good; nothing undoes it", w.device.String(), "its capture stops", fmt.Sprintf("contract holds release %s -unreadable 1 -by NAME", h))
 	release := words("holds release %s -unreadable 1 -by ana", h)
 	// Nobody asks the platform, or it is silent.
 	w.refuses(t, release, "no fresh answer from the platform; the hold stays")
@@ -907,6 +917,9 @@ func TestOperatorReleaseWithoutAnAnswer(t *testing.T) {
 	w.does(t, 0, release, "released hold "+h.String(), w.device.String()+" capture stopped")
 	if n := w.count(t, w.team, `SELECT count(*) FROM contract_held_grants`); n != 0 {
 		t.Fatalf("%d held keys after the release", n)
+	}
+	if n := w.count(t, w.team, `SELECT count(*) FROM ai_keychain WHERE deleted_at IS NULL OR envelope <> '\x'`); n != 0 {
+		t.Fatalf("%d saved AI keys after the release", n)
 	}
 	if got := w.acts(t); !slices.Equal(got, []string{"hold_release ana"}) {
 		t.Fatalf("the acts: %v", got)

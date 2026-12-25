@@ -161,7 +161,8 @@ func (a *app) logContractStart(ctx context.Context) {
 // environment, the release as its working directory). check reads no .env
 // and no database; status, diff and mode read the database and never
 // migrate it (contract_status.go), and so do the operator's commands
-// (contract_apply.go, contract_operator.go).
+// (contract_apply.go, contract_operator.go). mode enforce is the only one
+// that puts the contract at enforce.
 func contractCommand(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
 		return usageError{arg: "contract"}
@@ -185,7 +186,7 @@ func contractCommand(args []string, stdout io.Writer) error {
 		return contractCloudCommand(args[1:], stdout)
 	case "assistants":
 		return contractAssistantsCommand(args[1:], stdout)
-	case "apply", "ask", "holds", "member", "account", "team", "services":
+	case "apply", "ask", "holds", "member", "account", "team", "services", "recovery-notice":
 		return contractOperate(args, stdout)
 	}
 	return usageError{arg: "contract " + strings.Join(args, " ")}

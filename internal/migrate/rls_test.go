@@ -245,7 +245,9 @@ func TestContractTablesRLS(t *testing.T) {
 	// 0051's three, 0052's settings tables, 0053's entitlements and usage
 	// tables, 0054's trial key and link checks, 0055's Cloud state and
 	// documents and 0057's holds, services, acts, closings and persons'
-	// notices: none carries row-level security (0053's to 0057's headers).
+	// notices: none carries row-level security (0053's to 0057's headers),
+	// nor do the columns 0058 adds to two of them and to sessions, which has
+	// none either.
 	// The envelopes and flags a hold keeps do (TestHeldTablesRLS).
 	for _, table := range []string{"contract_state", "contract_accounts", "contract_workspaces",
 		"contract_settings_state", "contract_commands", "contract_command_wseq", "contract_sections", "contract_persons",
@@ -254,7 +256,7 @@ func TestContractTablesRLS(t *testing.T) {
 		"contract_trial_key", "contract_trial_key_state", "contract_link_checks",
 		"contract_cloud_state", "contract_cloud_sections",
 		"contract_holds", "contract_kept_services", "contract_service_inviters", "contract_operator_acts",
-		"contract_closings", "contract_person_notices"} {
+		"contract_closings", "contract_person_notices", "sessions"} {
 		if enabled, forced := rls(table); enabled || forced {
 			t.Errorf("%s: row-level security %v, forced %v; it is read across workspaces", table, enabled, forced)
 		}

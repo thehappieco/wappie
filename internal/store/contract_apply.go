@@ -407,6 +407,12 @@ var teamListedSQL = `EXISTS (SELECT 1 FROM contract_accounts la
 		CROSS JOIN LATERAL jsonb_array_elements(la.doc->'workspaces') lw
 		WHERE ` + applicableDocSQL("la") + ` AND lw->>'kind' = 'team' AND (lw->>'id')::uuid = w.workspace_id)`
 
+// workspacePendingSQL holds for a recorded workspace (alias w, beside its
+// tenants row t, if any) whose wversion is ahead of the one applied, or a
+// listed team Wappie has none of.
+var workspacePendingSQL = `((t.id IS NOT NULL AND w.wversion > coalesce(w.applied_wversion, -1))
+		   OR (w.kind = 'team' AND t.id IS NULL AND ` + teamListedSQL + `))`
+
 // accountPendingSQL holds for a contract_accounts row (alias a, beside
 // contract_state s) whose document is not wholly applied: a marker differs,
 // or a part waits.
@@ -455,9 +461,7 @@ func (c *Contract) PendingApply(ctx context.Context, limit int, tried ...uuid.UU
 		return nil, nil, err
 	}
 	rows, err = c.pool.Query(ctx, `SELECT w.workspace_id FROM contract_workspaces w LEFT JOIN tenants t ON t.id = w.workspace_id
-		WHERE ((t.id IS NOT NULL AND w.wversion > coalesce(w.applied_wversion, -1))
-		   OR (w.kind = 'team' AND t.id IS NULL AND `+teamListedSQL+`))
-		  AND NOT w.workspace_id = ANY (coalesce($2, '{}'::uuid[]))
+		WHERE `+workspacePendingSQL+` AND NOT w.workspace_id = ANY (coalesce($2, '{}'::uuid[]))
 		ORDER BY w.workspace_id LIMIT $1`, limit, tried)
 	if err != nil {
 		return nil, nil, err
@@ -490,9 +494,14 @@ func (c *Contract) PendingWorkspacesOf(ctx context.Context, sub uuid.UUID) ([]uu
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }
 
+// closingPendingSQL holds for a recorded team (alias w, beside its tenants
+// row t) that is closed at the platform and still open here, its closing not
+// applied: whoever is in it still has it.
+const closingPendingSQL = `w.kind = 'team' AND w.status = 'closed' AND w.wversion > coalesce(w.applied_wversion, -1) AND t.status = 'active'`
+
 // ClosingPending reports whether a team sub's document names is closed at
-// the platform and still open here, its closing not applied: whoever is in
-// it still has it. A plain read, as ApplyNeeded.
+// the platform and still open here (closingPendingSQL). A plain read, as
+// ApplyNeeded.
 func (c *Contract) ClosingPending(ctx context.Context, sub uuid.UUID) (bool, error) {
 	var closing bool
 	err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM contract_accounts a
@@ -500,8 +509,7 @@ func (c *Contract) ClosingPending(ctx context.Context, sub uuid.UUID) (bool, err
 		CROSS JOIN LATERAL jsonb_array_elements(a.doc->'workspaces') d
 		JOIN contract_workspaces w ON w.workspace_id = (d->>'id')::uuid
 		JOIN tenants t ON t.id = w.workspace_id
-		WHERE a.sub = $1 AND `+applicableDocSQL("a")+` AND w.kind = 'team' AND w.status = 'closed'
-		  AND w.wversion > coalesce(w.applied_wversion, -1) AND t.status = 'active')`, sub).Scan(&closing)
+		WHERE a.sub = $1 AND `+applicableDocSQL("a")+` AND `+closingPendingSQL+`)`, sub).Scan(&closing)
 	return closing, err
 }
 

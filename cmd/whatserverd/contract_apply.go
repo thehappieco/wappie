@@ -19,8 +19,8 @@ import (
 
 // whatserverd contract apply and ask (DS62), and how these and the
 // operator's commands (contract_operator.go) run: as contract status does,
-// with the database alone. None applies a document, and none switches to
-// enforce.
+// with the database alone. None applies a document; the one that switches to
+// enforce is contract mode's (contract_status.go).
 
 // The exit statuses of these commands: 0 done or already so, 1 a failure.
 const (
@@ -43,6 +43,8 @@ var contractOperations = map[string]func(args []string) (contractRun, error){
 	"account":  accountArgs,
 	"team":     teamArgs,
 	"services": servicesArgs,
+
+	"recovery-notice": recoveryNoticeArgs,
 }
 
 // contractOperate runs contractOperations' command args names.
@@ -51,6 +53,11 @@ func contractOperate(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	return runCurrent(run, out)
+}
+
+// runCurrent runs run on the configured database, which it never migrates.
+func runCurrent(run contractRun, out io.Writer) error {
 	ctx := context.Background()
 	a, closeAll, err := setupCurrent(ctx)
 	if err != nil {
@@ -230,23 +237,28 @@ func printPlan(plan store.ApplyPlan, whole bool, out io.Writer) error {
 	return w.err
 }
 
+// planRefusal is refusal for name's command that takes a dry run's digest:
+// every reason it is not ready for, or the dry run as it is now.
+func planRefusal(name string, err error, out io.Writer) error {
+	var not *store.EnforceRefusal
+	if !errors.As(err, &not) {
+		return refusal(name, err, map[error]string{store.ErrApplyBusy: "busy; try again in a minute; nothing changed"})
+	}
+	if not.Plan == nil {
+		return refuse(name, "not ready: %s; nothing changed", strings.Join(not.Reasons, ", "))
+	}
+	if err := printPlan(*not.Plan, true, out); err != nil {
+		return err
+	}
+	return refuse(name, "this is no longer the dry run of that digest, but the one above; nothing changed")
+}
+
 // contractRead records that the dry run of digest was read.
 func contractRead(ctx context.Context, c *store.Contract, digest [32]byte, by string, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, planTimeout)
 	defer cancel()
-	err := c.MarkPlanRead(ctx, digest, by)
-	var not *store.EnforceRefusal
-	if errors.As(err, &not) {
-		if not.Plan != nil {
-			if err := printPlan(*not.Plan, true, out); err != nil {
-				return err
-			}
-			return refuse("apply", "this is no longer the dry run of that digest, but the one above; nothing changed")
-		}
-		return refuse("apply", "not ready: %s; nothing changed", strings.Join(not.Reasons, ", "))
-	}
-	if err != nil {
-		return refusal("apply", err, nil)
+	if err := c.MarkPlanRead(ctx, digest, by); err != nil {
+		return planRefusal("apply", err, out)
 	}
 	w := &lines{w: out}
 	w.f("read: digest %x", digest)

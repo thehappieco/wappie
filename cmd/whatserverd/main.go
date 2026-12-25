@@ -82,7 +82,8 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
                    reader-alert-test ...
        whatserverd datacheck [-workspace ID] [-out FILE] [-objects ...] | compare [-expect E] BEFORE AFTER
        whatserverd contract check [--other|--only-current|--only-other] | status [--check] |
-                   diff [--tenant T] | mode off|observe | settings off|read|on|status |
+                   diff [--tenant T] | mode off|observe |
+                   mode enforce -digest HEX -by NAME | settings off|read|on|status |
                    entitlements off|observe|usage|hold|release|status |
                    trial-key init|check --probe|suspend|resume | cloud on|off|status |
                    assistants on|off|status |
@@ -91,7 +92,8 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
                    member remove -workspace W -sub S|-user U -dry-run|-by NAME |
                    account lift|adopt -sub S -by NAME | team lift|adopt -workspace W -by NAME |
                    services | services end -workspace W -user U [-confirmed -by NAME] |
-                   services inviter -workspace W -user U -sub S|-none -by NAME
+                   services inviter -workspace W -user U -sub S|-none -by NAME |
+                   recovery-notice on|off [-all]|status|closed -sub S
        whatserverd contract-secret seal | promote | unpromote | drop | reset | capabilities ...
 `
 
@@ -884,8 +886,10 @@ func (a *app) begin(ctx context.Context) error {
 	}
 
 	// The operator hears when a number stays offline (docs/deployment.md,
-	// "Number offline alerts"); the log says once whether that is on.
+	// "Number offline alerts") or a removal is held ("Contract hold
+	// alerts"); the log says once whether each is on.
 	a.numberAlerts = numberOfflineAlerts(a.cfg, a.log)
+	a.startHoldAlerts(ctx)
 
 	// And keep trying. One attempt at boot is one too few: a restart overlaps
 	// with the process it replaces, the new one loses the race for the device

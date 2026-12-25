@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -86,7 +87,8 @@ func (w *applyWorld) firstPass(t *testing.T) []string {
 		if e.Hold.ClosedAs == store.HoldReturned {
 			kind = store.ApplyHoldReturned
 		}
-		did.Actions = append(did.Actions, store.ApplyAction{Kind: kind, Hold: e.Hold.ID, Workspace: e.Hold.Workspace, User: *e.Hold.User})
+		did.Actions = append(did.Actions, store.ApplyAction{Kind: kind, Hold: e.Hold.ID, Workspace: e.Hold.Workspace, User: *e.Hold.User,
+			Lost: store.LossCounts{Keychain: e.SavedKeys}})
 	}
 	orphans, err := w.c.SweepOrphanServices(ctx)
 	if err != nil {
@@ -253,7 +255,7 @@ func planCases() []planCase {
 			w.put(t, b, docSpec{})
 			return []string{
 				line("member_added sub=%s user=%s workspace=%s role=member", a.sub, a.user, team),
-				line("hold_ends id=%s workspace=%s user=%s as=returned", holds[0].ID, team, a.user),
+				line("hold_ends id=%s workspace=%s user=%s as=returned keychain=0", holds[0].ID, team, a.user),
 				line("member_lost sub=%s user=%s workspace=%s role=member held=none stranded=0 sessions=0 keys=0 connections=0 grants=1 "+
 					"permissions=1 keychain=0 invites=0", b.sub, b.user, team),
 				line("orphan_service workspace=%s keys=0 grants=1 keychain=0", team),
@@ -332,6 +334,7 @@ func planCases() []planCase {
 				if p != gone {
 					w.reads(t, team, w.number(t, team), p.user)
 				}
+				w.keychain(t, team, p.user, w.at(t, "-1 hour"))
 				w.put(t, p, docSpec{})
 			}
 			w.settle(t, "unconfirmed")
@@ -350,8 +353,8 @@ func planCases() []planCase {
 			}
 			return []string{
 				line("member_added sub=%s user=%s workspace=%s role=admin", back.sub, back.user, team),
-				line("hold_ends id=%s workspace=%s user=%s as=returned", ids[back.sub], team, back.user),
-				line("hold_ends id=%s workspace=%s user=%s as=gone", ids[gone.sub], team, gone.user),
+				line("hold_ends id=%s workspace=%s user=%s as=returned keychain=0", ids[back.sub], team, back.user),
+				line("hold_ends id=%s workspace=%s user=%s as=gone keychain=1", ids[gone.sub], team, gone.user),
 				line("hold_open id=%s workspace=%s user=%s", ids[stays.sub], team, stays.user),
 			}
 		}},
@@ -470,6 +473,40 @@ func TestPlanNamesUnlinkedAndUnknown(t *testing.T) {
 	}
 	if people, actions, held, findings := plan.Counts(); people != 1 || actions != 0 || held != 0 || findings != 3 {
 		t.Fatalf("%d people, %d actions, %d held, %d findings", people, actions, held, findings)
+	}
+}
+
+// TestPeopleReadsLittleBelowEnforce: status reads People in every mode, and
+// below enforce it uses, and pays for, the suspended accounts alone.
+func TestPeopleReadsLittleBelowEnforce(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	member, away, unlinked := w.person(t), w.person(t), w.unlinked(t)
+	team := w.team(t, "Vendas", applyMember{member.user, "member", ""}, applyMember{unlinked, "member", ""})
+	w.put(t, member, docSpec{teams: []docTeam{{id: team, role: "member"}}})
+	past := w.at(t, "-1 hour")
+	svc := w.service(t, team, member.user, past)
+	orphan := w.service(t, team, member.user, past)
+	w.key(t, team, member.user, orphan, past)
+	w.reads(t, team, w.number(t, team), orphan)
+	w.in(t, team, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE user_id = $1`, orphan)
+		return err
+	})
+	w.exec(t, `DELETE FROM contract_service_inviters WHERE user_id = $1`, svc)
+	w.put(t, away, docSpec{status: "disabled", disabled: &past})
+	w.apply(t, away)
+	at, err := w.c.People(ctx)
+	if err != nil || at.Suspended != 1 || !slices.Equal(at.Ownerless, []uuid.UUID{team}) || !slices.Equal(at.Unlinked, []uuid.UUID{unlinked}) ||
+		at.UnknownInviters != 1 || len(at.OrphanKeys) != 1 {
+		t.Fatalf("at enforce: %+v %v", at, err)
+	}
+	for _, mode := range []string{`mode = 'observe'`, `mode = 'off', events_paused_at = clock_timestamp()`} {
+		w.exec(t, `UPDATE contract_state SET `+mode)
+		got, err := w.c.People(ctx)
+		if err != nil || !reflect.DeepEqual(got, store.ContractPeople{Suspended: 1}) {
+			t.Fatalf("%s: %+v %v", mode, got, err)
+		}
 	}
 }
 

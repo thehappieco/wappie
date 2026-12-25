@@ -287,12 +287,14 @@ func (s *planSim) person(r *applyRun) {
 }
 
 // unproven notes, at the end of an account's plan, what the person made in
-// the SessionTTL after a time now applied, when that time is over 30 days
-// old: Housekeeping deletes a session 30 days after its end, and with it
-// what would say that one from before the time made them
-// (oldSessionMadeSQL). Those that some session still explains end, and are
-// not counted.
+// the longest a session from before a time now applied could live after it
+// (its SessionTTL starts up to a ticket's life after its sign-in was
+// verified), when that time is over 30 days old: Housekeeping deletes a
+// session 30 days after its end, and with it what would say that one from
+// before the time made them (oldSessionMadeSQL). Those that some session
+// still explains end, and are not counted.
 func (s *planSim) unproven(ctx context.Context, r *applyRun) error {
+	const lives = SessionTTL + PlatformTicketTTL
 	const made = ` >= $2 AND clock_timestamp() > $2::timestamptz + interval '30 days'`
 	within := func(tenant, at string) string {
 		return at + made + ` AND ` + at + ` < $2::timestamptz + $3::interval AND NOT ` + oldSessionMadeSQL(tenant, at)
@@ -310,12 +312,12 @@ func (s *planSim) unproven(ctx context.Context, r *applyRun) error {
 			UNION SELECT c.tenant_id, c.id, false FROM mcp_connections c
 			WHERE c.created_by = $1 AND c.status IN ('pending', 'active', 'reseal') AND `+within("c.tenant_id", "c.created_at")+`
 			UNION SELECT i.tenant_id, i.id, false FROM invites i WHERE i.created_by = $1 AND i.completed_at IS NULL AND i.revoked_at IS NULL
-			  AND i.expires_at > clock_timestamp() AND `+within("i.tenant_id", "i.created_at"), r.user, at, SessionTTL); err != nil || !recovery {
+			  AND i.expires_at > clock_timestamp() AND `+within("i.tenant_id", "i.created_at"), r.user, at, lives); err != nil || !recovery {
 			return err
 		}
 		if err := read(`SELECT i.tenant_id, i.user_id, false FROM contract_service_inviters i WHERE i.invited_by = $1
 			  AND NOT EXISTS (SELECT 1 FROM contract_kept_services k WHERE k.tenant_id = i.tenant_id AND k.user_id = i.user_id)
-			  AND `+within("i.tenant_id", "i.invited_at"), r.user, at, SessionTTL); err != nil {
+			  AND `+within("i.tenant_id", "i.invited_at"), r.user, at, lives); err != nil {
 			return err
 		}
 		for ws := range r.members {
@@ -323,7 +325,7 @@ func (s *planSim) unproven(ctx context.Context, r *applyRun) error {
 				return err
 			}
 			if err := read(`SELECT k.tenant_id, k.id, false FROM ai_keychain k WHERE k.user_id = $1 AND k.tenant_id = $4 AND k.deleted_at IS NULL
-				  AND `+within("k.tenant_id", "k.created_at"), r.user, at, SessionTTL, ws); err != nil {
+				  AND `+within("k.tenant_id", "k.created_at"), r.user, at, lives, ws); err != nil {
 				return err
 			}
 		}
@@ -493,7 +495,7 @@ func planHoldsTx(ctx context.Context, tx pgx.Tx, st applyState) ([]ApplyAction, 
 			continue
 		}
 		h := heldAccount{Hold: hold, st: st}
-		if _, h.doc, err = accountTx(ctx, tx, st, h.Sub); err != nil {
+		if h.acct, h.doc, err = accountTx(ctx, tx, st, h.Sub); err != nil {
 			return nil, err
 		}
 		if err := scope(ctx, tx, h.Workspace, uuid.Nil); err != nil {
@@ -510,6 +512,13 @@ func planHoldsTx(ctx context.Context, tx pgx.Tx, st applyState) ([]ApplyAction, 
 			st.sim.place(h.Workspace, a.User, simPlace{role: h.role(), account: true})
 		case HoldGone:
 			a.Kind = ApplyHoldGone
+		}
+		if as != "" {
+			items, err := h.savedKeysEndTx(ctx, tx, as)
+			if err != nil {
+				return nil, err
+			}
+			a.Lost.Keychain = int64(len(items))
 		}
 		out = append(out, a)
 	}
@@ -694,7 +703,7 @@ func (a ApplyAction) Line() string {
 		if a.Kind == ApplyHoldGone {
 			as = HoldGone
 		}
-		return fmt.Sprintf("hold_ends id=%s workspace=%s user=%s as=%s", planID(a.Hold), ws, user, as)
+		return fmt.Sprintf("hold_ends id=%s workspace=%s user=%s as=%s keychain=%d", planID(a.Hold), ws, user, as, l.Keychain)
 	case PlanInviterUnknown:
 		return fmt.Sprintf("%s workspace=%s user=%s keys=%d", a.Kind, ws, user, l.Keys)
 	case PlanUnlinkedMember:

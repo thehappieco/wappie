@@ -342,6 +342,59 @@ down, as for the reader clock alerts; and the 30-second pass does not see a
 number that drops and comes back between two passes, which is not an outage
 worth a mail.
 
+### Contract hold alerts
+
+A removal the platform's document asks for, or that an operator makes by
+hand, is **held** when deleting the person's keys could not be undone
+([what enforce adds](contract.md#what-enforce-adds)). The person is out, and
+only an operator ends the hold, so the server mails the operator about it
+(`internal/holdalert`).
+
+**On or off.** As the [number offline alerts](#number-offline-alerts): on
+when `WS_SECURITY_ALERT_EMAIL`, a mail server and `WS_DELETION_LEDGER` are
+set. Each serving start logs `contract hold alerts on` (with the directory)
+or `contract hold alerts off` with the reason, once; a maintenance start
+logs neither and mails nothing. They look at the holds every minute **in
+every mode** of the contract, so a hold still alerts after the way back to
+`observe`. With no hold there is no mail.
+
+**When.**
+
+| Mail | When |
+|---|---|
+| a removal is held | once the hold is open for 5 minutes |
+| a removal is still held | every 24 hours while it is open |
+| a held removal ended | once, for a hold whose first mail went |
+
+A hold that ends before its first mail mails nothing, and nor does one whose
+workspace is deleted. All the holds due at once go in one mail, and each of
+the three kinds goes at most once every 5 minutes.
+
+**The mail.** To `WS_SECURITY_ALERT_EMAIL` alone. Each hold is named by its
+`hold` id, its `workspace` id and the person's `sub`, with why it is held
+(`strands`, `last_owner`, `unsettled`), when it opened, how many numbers and
+keys it keeps, whether another person has every key by the rows, and whether
+the platform was told. It says what `contract holds release` and `contract
+holds lift` each do, and how to record that the platform was told
+([by hand](contract.md#by-hand)). It never carries a name, an address, a
+phone number or a device: the mailer refuses any id that is not a UUID and
+any reason that is not one of those words.
+
+**State.** `hold-alerts.json` in the ledger's directory, mode 0600, under a
+`flock` on `hold-alerts.lock` beside it, holds only when each hold was
+mailed. As with the number offline alerts, a mail is claimed there **before**
+it is sent, so a crash between the two loses that mail rather than sending
+it twice; a send that fails gives its claim back and is tried again after 10
+minutes; and a file that is not this state stops the mail, with a WARN at
+most every 10 minutes, and is never overwritten.
+
+**Logs.** `event=hold_alert` lines: per hold mailed `hold alert`, with
+`kind=open|reminder|closed` and `outcome=sent|failed`; WARN `contract hold
+alerts: could not read the holds`, once for a run of them. The mail is not
+the only way to hear: `contract status --check`, which the daily job runs,
+finds an open hold, and one the platform was not told of, with the mail off
+too.
+
 ## Private hosted product
 
 The private `wappie-cloud` checkout owns `web/`, UI tests, billing, deployment
@@ -383,7 +436,7 @@ policy and is not charged Wappie storage. See [storage](storage.md).
 Retain a matching previous private artifact and database/object backups before
 rollout. Database migrations are forward-only, except for the documented
 down-steps, such as the [remote MCP one](#remote-mcp-connector),
-[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056) and [0057's](#rolling-back-below-0057); verify old binary compatibility
+[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056), [0057's](#rolling-back-below-0057) and [0058's](#rolling-back-below-0058); verify old binary compatibility
 before reverting an executable. Do not restore an older archive over newer
 messages. Restore backups into separate storage when testing rollback. Never
 run two runtimes against the same WhatsApp session. No archive migration or
@@ -960,7 +1013,8 @@ says each one's rules):
   everywhere;
 - `WS_CONTRACT_EXPECTED_MODE`: the mode the installation was last left at
   (`off`, `observe`, `enforce`; empty checks nothing). Write it after each
-  switch, the way back included: a start at a lower mode logs an ERROR, so a
+  switch, the way back included: a start at a lower mode logs an ERROR, and
+  `contract status --check` finds it for as long as it lasts, so a
   database restored from before a switch does not go unnoticed. It never sets
   the mode;
 - `WS_TRIAL_KEY_RETIRED`: the sha256 of every `K_app` envelope recorded as
@@ -1002,6 +1056,7 @@ whatserverd contract check [--other|--only-current|--only-other]
 whatserverd contract status [--check]
 whatserverd contract diff [--tenant T]
 whatserverd contract mode off|observe
+whatserverd contract mode enforce -digest HEX -by NAME
 whatserverd contract settings off|read [--platform-told]
 whatserverd contract settings status [--check]
 whatserverd contract apply -dry-run [-sub S]
@@ -1030,7 +1085,8 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
   answer, `1` otherwise ([checking the secret](contract.md#checking-the-secret-contract-check)).
 - `contract status` prints the mode, the server's loaded secrets beside the
   files', the feed, the round, every platform workspace's snapshot and
-  events, and the pending person invitations; `--check` prints one
+  events, what enforce applied and what waits, the holds, and the pending
+  person invitations; `--check` prints one
   `finding:` line each and exits 1 when there is any, for a daily job that
   adds them to its warnings ([contract status](contract.md#contract-status)).
 - `contract diff` lists what observe found different, by ids.
@@ -1038,6 +1094,9 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
   "contract mode observe: not ready: …", nothing changed) until the
   running server has a transport and a loaded secret; `contract mode off`
   stops it at once ([the mode](contract.md#the-mode)).
+- `contract mode enforce` makes the documents binding, by the digest of the
+  dry run that was read, and `contract mode observe` is its way back, which
+  needs only the database ([below](#turning-enforce-on-and-the-way-back)).
 - `contract settings read` makes the leader send the numbers sections and
   follow the command feed, answering every command `kind_not_accepted`;
   `off` stops both. Each needs the contract on (exit `3`), and the first
@@ -1094,6 +1153,39 @@ workspace, and without a transport or a secret every sign-up is refused
 workspaces of Wappie's choosing. Removing the settings is safe only while
 the contract was never observed (`events_from` unset).
 
+### Turning enforce on, and the way back
+
+The switch lets the documents remove people, end their sessions and keys and
+suspend teams, within seconds. Take a snapshot first, and compare with the
+platform before each switch, the first or a later one. As
+[the contract commands](#contract-commands) run:
+
+1. `whatserverd contract status --check` finds nothing, and mail is
+   configured: a removal that is held alerts by mail.
+2. `whatserverd contract ask`, until it exits `0`.
+3. `whatserverd contract apply -dry-run`. Read every line. The hosted
+   installation switches only at `0 actions, 0 held, 0 findings`: whatever
+   else is there is put right first, here or at the platform, and the dry run
+   read again. The command does not ask for that.
+4. `whatserverd contract mode enforce -digest HEX -by NAME`, with that dry
+   run's digest. Exit `3` changed nothing, and says why
+   ([the reasons](contract.md#the-switch-to-enforce-and-the-way-back)).
+5. Wait for `whatserverd contract status` to print `applies pending: 0`, then
+   set `WS_CONTRACT_EXPECTED_MODE=enforce` in `runtime.env`. The server reads
+   it at its next start; no restart is needed for it.
+6. `whatserverd contract status --check` finds nothing.
+
+**The way back:** `whatserverd contract mode observe`, with the release's own
+binary and `runtime.env` and before any binary changes, since an older one
+refuses the schema. It works with the server stopped, and with no socket, no
+secret and no platform. `busy; run it again` changed nothing: run it until it
+is done. Then set `WS_CONTRACT_EXPECTED_MODE=observe`, or the
+next start and `--check` report it, and tell the platform, which stops
+invitations and names each removal: make each here with `whatserverd contract
+member remove`. What enforce did stays: `whatserverd contract holds` lists
+the held removals, and `holds lift`, `account lift` and `team lift` undo what
+was wrong ([by hand](contract.md#by-hand)).
+
 ### Restoring with the contract
 
 A restore of Wappie's database brings back the contract's state as it was
@@ -1109,6 +1201,18 @@ run `whatserverd contract status --check`:
   snapshot had not delivered yet are sent again, and the platform answers
   `duplicate` for those it holds (within its 30 days).
 
+**The recovery notice's switch comes back as it was too** ([the
+switch](contract.md#the-recovery-notices-switch)), and the record of whose
+document the platform holds with the notice. So whatever the mode, before the
+server starts:
+
+1. `whatserverd contract recovery-notice off -all`. Nothing sends the notice
+   then, and `done` in `recovery-notice status` can be trusted again.
+2. Once the server runs and `whatserverd contract ask` exits `0`, run it once
+   more, for whoever Wappie follows since the snapshot.
+3. Turn it on again only if it was on before the restore and the platform's
+   release still reads the notice. When in doubt it stays off.
+
 **When the contract was at `enforce`**, the restored copy brings back people
 removed since, with their sessions, API keys and assistants, and one from
 before the switch comes back at `observe`, where nothing is applied. A start
@@ -1119,12 +1223,16 @@ between the replay and the first request:
 2. Start `whatserverd` normally, never `-maintenance`: only the leader asks
    and applies.
 3. `whatserverd contract ask`, until it exits `0`.
-4. At `enforce`, wait until `whatserverd contract apply -dry-run` says `0
-   actions`. At `observe`, read that dry run and switch to `enforce` again by
-   its digest, under the same gate as the first time. If the gate refuses,
-   remove by hand each person of a `member_lost` line (`whatserverd contract
-   member remove`), and keep nginx closed while an `account_suspended`,
-   `sessions_ended` or `credentials_stopped` line remains.
+4. At `enforce`, wait until `whatserverd contract status` prints `applies
+   pending: 0`, or as many as its `parts held`, and `whatserverd contract
+   apply -dry-run` then says `0 actions`: what a held part still delays is an
+   action there. At `observe`, read that dry run and switch to `enforce`
+   again by its digest (`whatserverd contract mode enforce`), under the same
+   gate as the first time. If the gate
+   refuses, remove by hand each person of a `member_lost` line (`whatserverd
+   contract member remove`), and keep nginx closed while an
+   `account_suspended`, `sessions_ended` or `credentials_stopped` line
+   remains.
 5. `whatserverd contract status --check`, then open nginx.
 
 A restore of the platform's database is the platform's: Wappie sees its new
@@ -1133,21 +1241,63 @@ rotation happened after the platform's backup, Wappie holds a secret the
 platform no longer has: `contract check` exits `3`, and the owner
 reinstalls it (`contract-secret reset`, then the install).
 
+### Rolling back below 0058
+
+A binary older than 0058 (the switch of the recovery's notice, and when a
+session's sign-in was verified) refuses a database at version 58, so its
+down-step comes first. The two migrations are of one release, and its
+`contract` commands refuse a schema at 57, the ones that clear what stops
+0057's down-step included. So to go below 57 too, first clear, with 0058 still applied, everything [0057's down-step refuses
+for](#rolling-back-below-0057): the contract at `observe`, no open hold
+(`whatserverd contract holds`), and no account or team suspended by a
+document. If 0057's down-step refuses all the same, run `whatserverd
+tenants` of this release, which applies 0058 again and changes nothing else,
+clear the cause, and begin again here. Start no server for it. In this order:
+
+1. `whatserverd contract recovery-notice off`, and wait until `whatserverd
+   contract recovery-notice status` says that the platform holds no document
+   with the notice.
+2. Stop `wappie-billing`, then the server.
+3. The down-step in the header of `0058_recovery_notice.sql`, after checking
+   the file's sha256 against the release's (`migration58_sha256` in a hosted
+   `RELEASE.json`), as the owner of the tables, in its one transaction. It
+   refuses, and a refusal changes nothing, with:
+   - `a migration after 0058 is applied; run its down-step first`;
+   - `the recovery notice is on: run whatserverd contract recovery-notice
+     off first`.
+
+   It says what it drops (`dropping the mark of N documents not yet sent
+   again without the recovery notice`). It comes before 0057's down-step,
+   whose guard refuses while 58 is applied.
+4. Switch back to the older binaries and start them.
+
+What it loses: when the switch was last turned, those marks, and when each
+session's sign-in was verified (`sessions.verified_at`): a "sign out
+everywhere" then ends those sessions by when they began alone. An older
+server never sends the notice, and sends every document again as it starts.
+The notices stay stored, and 0058 applied again starts off, with no mark: run
+`whatserverd contract recovery-notice off -all` then, before `done` is told to
+the platform.
+
 ### Rolling back below 0057
 
 A binary older than 0057 (what `enforce` needs of the schema: the holds, who
 suspended an account, the services kept for their keys) refuses a database
-at version 57, so its down-step comes first. 0057 changes nothing by itself:
+at version 57, so its down-step comes first, after 0058's ([Rolling back
+below 0058](#rolling-back-below-0058)) where 58 is applied. 0057 changes nothing by itself:
 the mode stays what it was. In this order:
 
-1. Take a snapshot: it is what keeps the records the down-step loses. If
-   the contract is at `enforce`, tell the platform, then `whatserverd
-   contract mode observe`.
+1. Before 0058's down-step, since no `contract` command works after it: take a
+   snapshot, which is what keeps the records the down-step loses. If the
+   contract is at `enforce`, tell the platform, then `whatserverd contract
+   mode observe`. Clear what step 3 refuses for.
 2. Stop `wappie-billing`, then the server.
 3. The down-step in the header of `0057_contract_enforce.sql`, after
    checking the file's sha256 against the release's (`migration57_sha256`
    in a hosted `RELEASE.json`), as the owner of the tables, in its one
-   transaction. It refuses, and a refusal changes nothing, with:
+   transaction. It refuses, and a refusal changes nothing (but the schema is
+   then at 57: [the way out](#rolling-back-below-0058) is `whatserverd
+   tenants` of this release), with:
    - `a migration after 0057 is applied; run its down-step first`;
    - `the contract is at enforce: run whatserverd contract mode observe
      first`;

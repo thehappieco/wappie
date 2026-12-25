@@ -45,8 +45,8 @@ const (
 	// named otherwise, and the local workspace is not.
 	DiffTeamClosed = "team_closed"
 	DiffName       = "name"
-	// DiffSessionsWouldEnd: live sessions whose family began before
-	// sessions_revoked_at.
+	// DiffSessionsWouldEnd: live sessions whose family began, or whose
+	// sign-in was verified, before sessions_revoked_at.
 	DiffSessionsWouldEnd = "sessions_would_end"
 	// DiffCredentialsWouldStop: keys, connections, standing service
 	// accounts and pending invitations made before credentials_revoked_at,
