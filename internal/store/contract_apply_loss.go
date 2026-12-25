@@ -111,7 +111,7 @@ func applyMembershipLossTx(ctx context.Context, tx pgx.Tx, tenant, user, sub uui
 	if out.Counts, err = lossCountsTx(ctx, tx, tenant, user, email, by.ended); err != nil {
 		return out, err
 	}
-	keepsSaved := out.Held && !(by.closed && by.settled)
+	keepsSaved := out.Held && (!by.closed || !by.settled)
 	if keepsSaved {
 		out.Counts.Keychain = 0
 	}
