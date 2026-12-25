@@ -96,7 +96,7 @@ their verdict, log "would refuse", and let the act go on
 | `WS_CONTRACT_KMS_KEY_ARN`, `WS_CONTRACT_KMS_REGION` | Wappie's own key, a full key ARN (never an alias), and its region. Required in prod with the transport. |
 | `WS_CONTRACT_LOADED_FILE` | Where the server publishes what it loaded, by default `/var/lib/wappie/contract-secrets.loaded`. |
 | `WS_TRIAL_KEY_RETIRED` | The sha256 (64 hexadecimal characters) of every `K_app` envelope recorded as exposed, separated by commas or spaces: never opened, and `contract trial-key resume` refused while the installed one is listed ([trial codes](#trial-codes-itemlinked-itemidentity_updated-and-the-link-check)). Kept outside the database. |
-| `WS_CONTRACT_EXPECTED_MODE` | The mode the installation was last left at: `off`, `observe` or `enforce`; empty checks nothing. It never sets the mode: a start whose database is at a lower one logs an ERROR and goes on ([Restoring with the contract](deployment.md#restoring-with-the-contract)). |
+| `WS_CONTRACT_EXPECTED_MODE` | The mode the installation was last left at: `off`, `observe` or `enforce`; empty checks nothing. It never sets the mode: a start whose database is at a lower one logs an ERROR and goes on, and [`contract status --check`](#contract-status) finds it ([Restoring with the contract](deployment.md#restoring-with-the-contract)). |
 
 All or nothing, as object storage is: a file or a key without a transport
 is refused, and so are relative paths in prod. **The secret is never a
@@ -1492,8 +1492,8 @@ invitation there would add someone the platform does not know.
   ([rolling back below 0051](deployment.md#rolling-back-below-0051)).
 - Personal workspaces and teams no document names are unchanged.
 - `contract status` prints the pending person invitations of each team
-  here, `open` or `paused (a platform team)`: how each stands below
-  `enforce`. At `enforce` every one of them is refused, whatever it prints.
+  here, `open` or `paused (a platform team)`, and at `enforce` `refused
+  (managed elsewhere)` for every one.
 - At `enforce` the answer is `managed_elsewhere` instead, in every
   workspace ([below](#members-names-and-workspaces-at-enforce)).
 
@@ -1939,6 +1939,19 @@ sealed files; never calls the platform. It prints:
   `published_through`, the feed's last page and a failing run's class;
 - the subs held and followed, the subscriptions, the round (`done` or
   `pending`), a failing run of PUTs, and the last ERROR's class;
+- `apply`: which generation's dry run was read, when and by whom. At
+  enforce, `applies pending`: the documents not wholly applied, when the
+  oldest was stored and, in brackets, why it waits (`apply_failed`, its
+  `apply_held`, or `no failure recorded`); `parts held`, each with its
+  `sub`, its [`apply_held`](#applying-the-documents) and since when;
+  `workspaces pending`, whose name or closing is not applied (a team's may
+  stay, until a stored document has its name); and the orphan service
+  accounts left with a number's last key, which nothing deletes by itself;
+- `holds`: how many are open, the oldest, how many the platform was not told
+  of (the ended ones too), and each open one with why
+  ([by hand](#by-hand));
+- the service accounts kept for their keys, the accounts and teams a
+  document suspended, and the closed accounts seen;
 - each platform workspace: its kind and status, when it was named, the age
   of its last accepted snapshot, its events pending, parked and coalesced,
   and its parks and failing runs;
@@ -1946,7 +1959,8 @@ sealed files; never calls the platform. It prints:
   and the trial key's, the codes switch's and the link checks' ([trial
   codes](#trial-codes-itemlinked-itemidentity_updated-and-the-link-check));
 - Wappie Cloud's lines ([Wappie Cloud's installations section](#wappie-clouds-installations-section));
-- the pending person invitations of each team here.
+- the pending person invitations of each team here: `open`, `paused (a
+  platform team)`, or at enforce `refused (managed elsewhere)`, every one.
 
 No name, no email, no label, no secret, no figure of a report.
 
@@ -1966,6 +1980,38 @@ clean until its bounds pass:
   `ent_feed_silent`, `ent_reset_loop`, `ent_ack_failing`,
   `ent_enforce_in_e0`, `usage_mismatch`, `usage_invalid`, and slice 19's
   `trial_key`, `event_record`, and the apply's `apply_failed`;
+- `the mode is <mode>, and WS_CONTRACT_EXPECTED_MODE says <mode>`, at once,
+  when the database's mode is the lower: a restored copy from before a
+  switch, or a way back that `WS_CONTRACT_EXPECTED_MODE` was not told of;
+- the memberships', in every mode:
+  - `N removals held, the oldest since …: whatserverd contract holds`, at
+    once, while a hold is open;
+  - `N removals held or once held, not told to the platform`, at once, for
+    the ended ones too, until `contract holds told`;
+  - `sub S answers version V, older than the stored W, since …`, when that
+    answer, the last one, came over 10 minutes after W was stored: the
+    platform is behind the document it sent before, as after a restore of it
+    with no new generation. One that came sooner may only have crossed W on
+    its way, and is no finding, however long nobody asks again;
+  - `a person holds every key kept service U keeps: have them open an old
+    message, then contract services end`, at once. Any other kept service is
+    a line and no finding: that state may last;
+  - `the memberships' state could not be read: …`: the rest of the report
+    goes on;
+- the memberships', at enforce only, each time counted from the later of its
+  own and the switch:
+  - `N documents not applied, the oldest stored … (<why>)`, past 10 minutes;
+  - `sub S has a part held since … (<apply_held>)`, past 10 minutes;
+  - `team W is closed at the platform and still open here, since …`, past 10
+    minutes: its closing is not applied, and its members still have it. A
+    name that waits is only in `workspaces pending`;
+  - `the generation was confirmed and its dry run not read: contract apply
+    -dry-run, then -read`, at once: until then every removal is held;
+  - `team W has no active owner`, at once, for a platform team that is not
+    closed;
+  - `N people in teams have no platform account`, and `N service accounts
+    have no known inviter`, at once: the dry run names them
+    (`unlinked_member`, `service_inviter_unknown`);
 - while the contract is on:
   - `the feed was last read … (the platform alerts after 10 minutes)`, past
     5 minutes;
@@ -2421,8 +2467,10 @@ refusal after 5 seconds.
 - **`holds`** lists the open holds, the oldest first, with why, how many
   numbers and keys each keeps, when the platform was told and last
   answered about the person, and what a release would do to each number:
-  `unreadable`, `another person can read it` or `also in hold H`. **`told`**
-  records that the platform was told.
+  `unreadable`, `another person can read it` or `also in hold H`. It ends by
+  saying that an owner may have confirmed such a removal on Members, which no
+  document tells: the platform's activity log shows `member.removed_anyway`.
+  **`told`** records that the platform was told.
 - **`holds lift`** gives the person back their place, flags and keys. At
   enforce it is refused unless the document lists them. At `observe`, while
   the document still leaves them out, the dry run lists them as lost.
@@ -2523,6 +2571,7 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | run backoff | 5 seconds to 1 minute | after a command's run that failed with a store error; after 5 tries it is answered `rate_limited`, `retry_after` 60 |
 | ledger | 30 days | a command's ledger row, from its take, never less and never more |
 | ledger trim | 5 minutes | how often the leader trims the ledger (and every process's hourly maintenance) |
+| check apply | 10 minutes | `--check`: a stored document, a part of one or a team's closing not applied at enforce; and how long after a document an older answer still counts as one that crossed it |
 | check commands | 2 minutes | `--check`: the command feed's last page, while settings are read or on |
 | check results | 5 minutes | `--check`: the oldest result not delivered |
 | check taken | 10 minutes | `--check`: the oldest command with no result |

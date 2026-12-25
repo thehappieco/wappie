@@ -60,6 +60,10 @@ const (
 	// events may stay pending as long, whatever the cause (a sender whose
 	// own store calls fail records no failure on the queue).
 	checkEvents = 60 * time.Minute
+	// checkApply: how long a stored document may wait to be applied, or a
+	// part of one, or a team's closing, at enforce, and how long after a
+	// document was stored an older answer is still one that crossed it.
+	checkApply = 10 * time.Minute
 )
 
 // defaultSealedSecret is where the installer seals the current secret
@@ -104,6 +108,7 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	cst, clerr := c.CloudStatus(ctx)
 	checks, cerr := c.LinkChecks(ctx)
 	terr = errors.Join(terr, cerr)
+	members := readMembers(ctx, c)
 	w := &lines{w: out}
 	s := st.State
 	w.f("mode: %s (since %s)", s.Mode, stamp(s.ModeChangedAt))
@@ -147,6 +152,7 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	} else {
 		w.f("last error: none")
 	}
+	membersLines(w, st, members)
 	w.f("platform workspaces: %d", len(st.Workspaces))
 	for _, ws := range st.Workspaces {
 		state := ws.Status
@@ -201,7 +207,8 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	}
 	// Person invitations into a recorded team are paused (the plan's DB6):
 	// before the switch, B2b reads here how many of a team's will stop
-	// being redeemable once a document names it.
+	// being redeemable once a document names it. At enforce every one is
+	// refused, into any workspace.
 	var invited int64
 	for _, i := range st.Invitations {
 		invited += i.Pending
@@ -209,7 +216,10 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	w.f("person invitations pending: %d in %d local teams", invited, len(st.Invitations))
 	for _, i := range st.Invitations {
 		state := "open"
-		if i.Recorded {
+		switch {
+		case s.Enforcing():
+			state = "refused (managed elsewhere)"
+		case i.Recorded:
 			state = "paused (a platform team)"
 		}
 		w.f("  %s pending %d %s", i.Team, i.Pending, state)
@@ -218,6 +228,7 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 		return w.err
 	}
 	found := statusFindings(st, cfg, loaded, published, lerr, files)
+	found = append(found, membersFindings(st, members)...)
 	if serr != nil {
 		found = append(found, fmt.Sprintf("the settings part's state could not be read: %v", serr))
 	} else {
@@ -258,6 +269,9 @@ func statusFindings(st store.ContractStatus, cfg config.Contract, loaded members
 	older := func(at *time.Time, d time.Duration) bool { return at == nil || now.Sub(*at) > d }
 	if s.ErrorAt != nil && now.Sub(*s.ErrorAt) <= checkErrors {
 		out = append(out, fmt.Sprintf("a contract ERROR in the last day: %s at %s", s.ErrorClass, stamp(*s.ErrorAt)))
+	}
+	if cfg.ModeBelow(s.Mode) {
+		out = append(out, fmt.Sprintf("the mode is %s, and WS_CONTRACT_EXPECTED_MODE says %s", s.Mode, cfg.ExpectedMode))
 	}
 	if s.On() {
 		// Each bound counts from the later of its time and the switch to
@@ -349,6 +363,154 @@ func statusFindings(st store.ContractStatus, cfg config.Contract, loaded members
 		if _, err := os.Lstat(path); err == nil {
 			out = append(out, "contract never observed but a secret is installed")
 		}
+	}
+	return out
+}
+
+// membersStatus is what status reads of the memberships beside
+// store.ContractStatus. Each part that cannot be read is a finding, never
+// the end of the report.
+type membersStatus struct {
+	holds                        []store.Hold
+	kept                         []store.KeptService
+	people                       store.ContractPeople
+	holdsErr, keptErr, peopleErr error
+}
+
+func readMembers(ctx context.Context, c *store.Contract) membersStatus {
+	var m membersStatus
+	m.holds, m.holdsErr = c.Holds(ctx, true)
+	m.kept, m.keptErr = c.KeptServices(ctx)
+	m.people, m.peopleErr = c.People(ctx)
+	return m
+}
+
+// membersLines are the apply's lines, the open holds', the kept service
+// accounts' and what a document suspended. Below enforce nothing is applied,
+// so what waits is not said.
+func membersLines(w *lines, st store.ContractStatus, m membersStatus) {
+	if st.ApplyReadGeneration == nil {
+		w.f("apply: no dry run read")
+	} else {
+		w.f("apply: dry run read for %s at %s by %s", st.ApplyReadGeneration, stamp(*st.ApplyReadAt), st.ApplyReadBy)
+	}
+	if st.State.Enforcing() {
+		oldest := ""
+		if st.ApplyPendingSince != nil {
+			oldest = fmt.Sprintf(", the oldest since %s (%s)", stamp(*st.ApplyPendingSince), applyWhy(st))
+		}
+		w.f("applies pending: %d%s", st.ApplyPending, oldest)
+		w.f("parts held: %d", len(st.ApplyParts))
+		for _, p := range st.ApplyParts {
+			w.f("  sub=%s for=%s since=%s", p.Sub, p.Reason, stamp(p.Since))
+		}
+		w.f("workspaces pending: %d", st.ApplyWorkspaces)
+		if m.peopleErr == nil && len(m.people.OrphanKeys) > 0 {
+			w.f("orphan service accounts with a number's last key: %d", len(m.people.OrphanKeys))
+			for _, o := range m.people.OrphanKeys {
+				w.f("  service workspace=%s user=%s numbers=%d", o.Workspace, o.User, o.Count)
+			}
+		}
+	}
+	oldest := ""
+	if st.HoldsOpen > 0 {
+		oldest = ", oldest " + age(st.Now, st.HoldsSince)
+	}
+	w.f("holds: %d open%s; %d not told to the platform", st.HoldsOpen, oldest, st.HoldsUntold)
+	if m.holdsErr != nil {
+		w.f("holds: unreadable: %v", m.holdsErr)
+	}
+	for _, h := range m.holds {
+		w.f("  hold %s workspace=%s for=%s opened=%s told=%s", h.ID, h.Workspace, h.Reasons(), age(st.Now, &h.OpenedAt), age(st.Now, h.ToldAt))
+	}
+	if m.keptErr != nil {
+		w.f("kept services: unreadable: %v", m.keptErr)
+	} else {
+		w.f("kept services: %d", len(m.kept))
+		for _, k := range m.kept {
+			w.f("  service workspace=%s user=%s since %s", k.Workspace, k.User, stamp(k.KeptAt))
+		}
+	}
+	if m.peopleErr != nil {
+		w.f("members: unreadable: %v", m.peopleErr)
+	} else {
+		w.f("suspended by a document: %d accounts, %d teams", m.people.Suspended, st.TeamsSuspended)
+	}
+	w.f("closings seen: %d", st.ClosingsSeen)
+}
+
+// applyWhy is the class a pending apply is named with.
+func applyWhy(st store.ContractStatus) string {
+	if st.ApplyError == "" {
+		return "no failure recorded"
+	}
+	return st.ApplyError
+}
+
+// membersFindings are --check's of the memberships: by ids, counts and times
+// only.
+func membersFindings(st store.ContractStatus, m membersStatus) []string {
+	var out []string
+	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
+	s, now := st.State, st.Now
+	if st.HoldsOpen > 0 {
+		add("%d removals held, the oldest since %s: whatserverd contract holds", st.HoldsOpen, stamp(*st.HoldsSince))
+	}
+	if st.HoldsUntold > 0 {
+		add("%d removals held or once held, not told to the platform", st.HoldsUntold)
+	}
+	for _, a := range st.AnswersBehind {
+		// Between the two, never from now: an answer computed before the
+		// document may come just after it, and stays the last one until
+		// somebody asks again, which may be days.
+		if a.At.Sub(a.StoredAt) > checkApply {
+			add("sub %s answers version %d, older than the stored %d, since %s", a.Sub, a.Version, a.Stored, stamp(a.At))
+		}
+	}
+	for _, k := range m.kept {
+		if k.CanEnd {
+			add("a person holds every key kept service %s keeps: have them open an old message, then contract services end", k.User)
+		}
+	}
+	for _, err := range []error{m.holdsErr, m.keptErr, m.peopleErr} {
+		if err != nil {
+			add("the memberships' state could not be read: %v", err)
+		}
+	}
+	if !s.Enforcing() {
+		return out
+	}
+	// What waits counts from the switch to enforce, if that is later.
+	late := func(at time.Time) bool {
+		if at.Before(s.ModeChangedAt) {
+			at = s.ModeChangedAt
+		}
+		return now.Sub(at) > checkApply
+	}
+	if st.ApplyPendingSince != nil && late(*st.ApplyPendingSince) {
+		add("%d documents not applied, the oldest stored %s (%s)", st.ApplyPending, stamp(*st.ApplyPendingSince), applyWhy(st))
+	}
+	for _, p := range st.ApplyParts {
+		if late(p.Since) {
+			add("sub %s has a part held since %s (%s)", p.Sub, stamp(p.Since), p.Reason)
+		}
+	}
+	for _, c := range st.ApplyClosings {
+		if late(c.Since) {
+			add("team %s is closed at the platform and still open here, since %s", c.Team, stamp(c.Since))
+		}
+	}
+	if s.GenerationConfirmed && s.Generation != nil && (st.ApplyReadGeneration == nil || *st.ApplyReadGeneration != *s.Generation) {
+		add("the generation was confirmed and its dry run not read: contract apply -dry-run, then -read")
+	}
+	for _, team := range m.people.Ownerless {
+		add("team %s has no active owner", team)
+	}
+	if n := len(m.people.Unlinked); n > 0 {
+		add("%d people in teams have no platform account", n)
+	}
+	if m.people.UnknownInviters > 0 {
+		add("%d service accounts have no known inviter", m.people.UnknownInviters)
 	}
 	return out
 }

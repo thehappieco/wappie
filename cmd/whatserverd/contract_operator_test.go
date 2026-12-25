@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"whatserver2/internal/crypto/seal"
+	"whatserver2/internal/mailer"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/migrate"
 	"whatserver2/internal/pg"
@@ -585,6 +586,9 @@ func TestOperatorLiftsAWrongRemoval(t *testing.T) {
 	if strings.Contains(out, "=never") {
 		t.Fatalf("told and answered:\n%s", out)
 	}
+	if !strings.HasSuffix(out, "\n"+mailer.HoldRemovedAnyway+"\n") || strings.Count(out, mailer.HoldRemovedAnyway) != 1 {
+		t.Fatalf("an owner may have confirmed it:\n%s", out)
+	}
 	w.does(t, 0, words("holds lift %s -by ana", h), h.String(), w.p.user.String(), "sessions, API keys and assistants do not come back", "the dry run lists them as lost")
 	if err := w.opens(w.team, w.device, w.p); err != nil {
 		t.Fatalf("after the lift: %v", err)
@@ -593,7 +597,9 @@ func TestOperatorLiftsAWrongRemoval(t *testing.T) {
 	if out := w.does(t, 0, words("holds")); out != "" {
 		t.Fatalf("open holds:\n%s", out)
 	}
-	w.does(t, 0, words("holds -all"), h.String(), " as=returned")
+	if out := w.does(t, 0, words("holds -all"), h.String(), " as=returned"); strings.Contains(out, mailer.HoldRemovedAnyway) {
+		t.Fatalf("no hold is open:\n%s", out)
+	}
 	if got := w.acts(t); !slices.Equal(got, []string{"hold_told ana", "hold_lift ana"}) {
 		t.Fatalf("the acts: %v", got)
 	}

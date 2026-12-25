@@ -537,6 +537,61 @@ type ContractStatus struct {
 	// in id order: B2b reports how many stop being redeemable once a
 	// document names their team (the plan's DB6).
 	Invitations []ContractTeamInvitations
+	// ApplyReadGeneration is the generation whose dry run an operator read,
+	// at ApplyReadAt, by ApplyReadBy; nil while none was.
+	ApplyReadGeneration *uuid.UUID
+	ApplyReadAt         *time.Time
+	ApplyReadBy         string
+	// ApplyPending are the documents not wholly applied, as
+	// CountPendingApply counts them, and ApplyPendingSince when the oldest
+	// of them was stored. ApplyError is why it waits: ContractErrorApplyFailed
+	// when the leader recorded one since then and the switch to the mode,
+	// else what that document's apply_held says, "" for neither. Below
+	// enforce nothing is applied, so they say nothing.
+	ApplyPending      int
+	ApplyPendingSince *time.Time
+	ApplyError        string
+	// ApplyWorkspaces are the workspaces whose name or closing is not
+	// applied. A team's may stay, until a stored document has its name.
+	ApplyWorkspaces int
+	// ApplyClosings are the teams among them that are closed at the platform
+	// and still open here, in id order.
+	ApplyClosings []ContractClosingBehind
+	// ApplyParts are the parts of documents that wait, the oldest first.
+	ApplyParts []ContractApplyPart
+	// AnswersBehind are the people whose last answer is of a version older
+	// than the document that was stored when it came.
+	AnswersBehind []ContractAnswerBehind
+	// HoldsOpen are the held removals, the oldest since HoldsSince;
+	// HoldsUntold those the platform was not told of, the ended ones too.
+	HoldsOpen, HoldsUntold int
+	HoldsSince             *time.Time
+	// TeamsSuspended are the teams a document suspended, ClosingsSeen the
+	// closed accounts seen.
+	TeamsSuspended, ClosingsSeen int
+}
+
+// ContractApplyPart is a part of sub's document that waits (apply_held).
+type ContractApplyPart struct {
+	Sub    uuid.UUID
+	Reason string
+	Since  time.Time
+}
+
+// ContractClosingBehind is a team whose closing, stored at Since, is not
+// applied. Since is when Wappie first heard of the team where no stored
+// document says the closing any more.
+type ContractClosingBehind struct {
+	Team  uuid.UUID
+	Since time.Time
+}
+
+// ContractAnswerBehind is a held sub whose last answer, of Version at At, is
+// older than the document stored at StoredAt, of Stored.
+type ContractAnswerBehind struct {
+	Sub             uuid.UUID
+	Version, Stored int64
+	At, StoredAt    time.Time
 }
 
 // ContractTeamInvitations is one local team's pending person invitations:
@@ -616,7 +671,136 @@ func (c *Contract) Status(ctx context.Context) (ContractStatus, error) {
 			err := row.Scan(&i.Team, &i.Pending, &i.Recorded)
 			return i, err
 		})
+		if err != nil {
+			return err
+		}
+		return applyStatusTx(ctx, tx, &out)
+	})
+	return out, err
+}
+
+// applyStatusTx reads the apply's and the holds' part of Status.
+func applyStatusTx(ctx context.Context, tx pgx.Tx, out *ContractStatus) error {
+	held := ""
+	if err := tx.QueryRow(ctx, `SELECT s.apply_read_generation, s.apply_read_at, coalesce(s.apply_read_by, ''),
+			p.n, p.since, coalesce(p.held, ''),
+			(SELECT count(*) FROM contract_workspaces w LEFT JOIN tenants t ON t.id = w.workspace_id WHERE `+workspacePendingSQL+`),
+			h.open, h.untold, h.since,
+			(SELECT count(*) FROM contract_workspaces WHERE applied_status = 'closed'),
+			(SELECT count(*) FROM contract_closings)
+		FROM contract_state s
+		CROSS JOIN LATERAL (SELECT count(*) AS n, min(a.applied_at) AS since, (array_agg(a.apply_held ORDER BY a.applied_at, a.sub))[1] AS held
+			FROM contract_accounts a JOIN platform_identities pi ON pi.sub = a.sub WHERE `+accountPendingSQL+`) p
+		CROSS JOIN (SELECT count(*) FILTER (WHERE closed_at IS NULL) AS open, count(*) FILTER (WHERE told_at IS NULL) AS untold,
+				min(opened_at) FILTER (WHERE closed_at IS NULL) AS since
+			FROM contract_holds) h`).Scan(&out.ApplyReadGeneration, &out.ApplyReadAt, &out.ApplyReadBy,
+		&out.ApplyPending, &out.ApplyPendingSince, &held, &out.ApplyWorkspaces,
+		&out.HoldsOpen, &out.HoldsUntold, &out.HoldsSince, &out.TeamsSuspended, &out.ClosingsSeen); err != nil {
 		return err
+	}
+	if out.ApplyPending > 0 {
+		out.ApplyError = held
+		if s := out.State; s.ErrorClass == ContractErrorApplyFailed && s.ErrorAt != nil && s.ErrorAt.After(s.ModeChangedAt) &&
+			(out.ApplyPendingSince == nil || s.ErrorAt.After(*out.ApplyPendingSince)) {
+			out.ApplyError = ContractErrorApplyFailed
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT a.sub, a.apply_held, a.apply_held_since FROM contract_accounts a
+		JOIN platform_identities pi ON pi.sub = a.sub CROSS JOIN contract_state s
+		WHERE a.apply_held IS NOT NULL AND `+accountPendingSQL+` ORDER BY a.apply_held_since, a.sub`)
+	if err != nil {
+		return err
+	}
+	if out.ApplyParts, err = pgx.CollectRows(rows, pgx.RowToStructByPos[ContractApplyPart]); err != nil {
+		return err
+	}
+	rows, err = tx.Query(ctx, `SELECT w.workspace_id, coalesce((SELECT min(a.applied_at) FROM contract_accounts a
+			JOIN platform_identities pi ON pi.sub = a.sub JOIN contract_state s ON s.generation = a.generation
+			CROSS JOIN LATERAL jsonb_array_elements(a.doc->'workspaces') d
+			WHERE (d->>'id')::uuid = w.workspace_id AND (d->>'wversion')::bigint = w.wversion), w.named_at)
+		FROM contract_workspaces w JOIN tenants t ON t.id = w.workspace_id WHERE `+closingPendingSQL+` ORDER BY w.workspace_id`)
+	if err != nil {
+		return err
+	}
+	if out.ApplyClosings, err = pgx.CollectRows(rows, pgx.RowToStructByPos[ContractClosingBehind]); err != nil {
+		return err
+	}
+	// An answer from before the document was stored is only one the feed was
+	// ahead of.
+	rows, err = tx.Query(ctx, `SELECT a.sub, a.answer_version, a.version, a.answer_at, a.applied_at FROM contract_accounts a
+		JOIN platform_identities pi ON pi.sub = a.sub JOIN contract_state s ON s.generation = a.generation
+		WHERE a.answer_version < a.version AND a.answer_at >= a.applied_at ORDER BY a.sub`)
+	if err != nil {
+		return err
+	}
+	out.AnswersBehind, err = pgx.CollectRows(rows, pgx.RowToStructByPos[ContractAnswerBehind])
+	return err
+}
+
+// ContractPeople is what Wappie's rows say of the people and service
+// accounts that enforce depends on.
+type ContractPeople struct {
+	// Suspended are the accounts a document suspended.
+	Suspended int
+	// Ownerless are the platform's open teams with no active owner here,
+	// Unlinked the people in its teams with no sub, UnknownInviters the
+	// standing service accounts nobody knows the inviter of.
+	Ownerless, Unlinked []uuid.UUID
+	UnknownInviters     int
+	// OrphanKeys are the orphan service accounts whose keys stay, since no
+	// person reads their numbers, each an ApplyHeld of HeldOrphanLastKey.
+	OrphanKeys []ApplyAction
+}
+
+// People reads ContractPeople as things are now, in one read-only
+// transaction: what a dry run lists beside what it would do.
+func (c *Contract) People(ctx context.Context) (ContractPeople, error) {
+	var out ContractPeople
+	err := readOnly(ctx, c, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id FROM tenants ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		workspaces, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		if err != nil {
+			return err
+		}
+		for _, ws := range workspaces {
+			if err := scope(ctx, tx, ws, uuid.Nil); err != nil {
+				return err
+			}
+			var n int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM users WHERE tenant_id = $1 AND disabled_by = 'contract'`, ws).Scan(&n); err != nil {
+				return err
+			}
+			out.Suspended += n
+		}
+		found, err := planFindingsTx(ctx, tx, newPlanSim(), []uuid.UUID{})
+		if err != nil {
+			return err
+		}
+		people := map[uuid.UUID]bool{}
+		for _, f := range found {
+			switch f.Kind {
+			case PlanTeamOwnerless:
+				out.Ownerless = append(out.Ownerless, f.Workspace)
+			case PlanUnlinkedMember:
+				people[f.User] = true
+			case PlanInviterUnknown:
+				out.UnknownInviters++
+			}
+		}
+		out.Unlinked = sortedIDs(people)
+		orphans, err := planOrphansTx(ctx, tx, newPlanSim())
+		if err != nil {
+			return err
+		}
+		for _, o := range orphans {
+			if o.Kind == ApplyHeld {
+				out.OrphanKeys = append(out.OrphanKeys, o)
+			}
+		}
+		return nil
 	})
 	return out, err
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/mailer"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 )
@@ -110,7 +111,8 @@ func holdsArgs(args []string) (contractRun, error) {
 }
 
 // listHolds prints the open holds, or all of them, the oldest first, each
-// with its numbers.
+// with its numbers, and after them what the documents cannot tell of an open
+// one.
 func listHolds(ctx context.Context, c *store.Contract, all bool, out io.Writer) error {
 	holds, err := c.Holds(ctx, !all)
 	if err != nil {
@@ -128,7 +130,7 @@ func listHolds(ctx context.Context, c *store.Contract, all bool, out io.Writer) 
 	for _, a := range answers {
 		answered[a.Sub] = a.At
 	}
-	w := &lines{w: out}
+	w, open := &lines{w: out}, false
 	for _, h := range holds {
 		user, by, ended := "none", "document", ""
 		if h.User != nil {
@@ -145,6 +147,7 @@ func listHolds(ctx context.Context, c *store.Contract, all bool, out io.Writer) 
 		if h.ClosedAt != nil {
 			continue
 		}
+		open = true
 		kept, err := c.HoldNumbers(ctx, h.ID)
 		if err != nil {
 			return err
@@ -155,6 +158,9 @@ func listHolds(ctx context.Context, c *store.Contract, all bool, out io.Writer) 
 		if h.Covered {
 			w.f("  covered by its rows; ask one of them to open an old message before releasing")
 		}
+	}
+	if open {
+		w.f("%s", mailer.HoldRemovedAnyway)
 	}
 	return w.err
 }

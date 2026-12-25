@@ -342,6 +342,59 @@ down, as for the reader clock alerts; and the 30-second pass does not see a
 number that drops and comes back between two passes, which is not an outage
 worth a mail.
 
+### Contract hold alerts
+
+A removal the platform's document asks for, or that an operator makes by
+hand, is **held** when deleting the person's keys could not be undone
+([what enforce adds](contract.md#what-enforce-adds)). The person is out, and
+only an operator ends the hold, so the server mails the operator about it
+(`internal/holdalert`).
+
+**On or off.** As the [number offline alerts](#number-offline-alerts): on
+when `WS_SECURITY_ALERT_EMAIL`, a mail server and `WS_DELETION_LEDGER` are
+set. Each serving start logs `contract hold alerts on` (with the directory)
+or `contract hold alerts off` with the reason, once; a maintenance start
+logs neither and mails nothing. They look at the holds every minute **in
+every mode** of the contract, so a hold still alerts after the way back to
+`observe`. With no hold there is no mail.
+
+**When.**
+
+| Mail | When |
+|---|---|
+| a removal is held | once the hold is open for 5 minutes |
+| a removal is still held | every 24 hours while it is open |
+| a held removal ended | once, for a hold whose first mail went |
+
+A hold that ends before its first mail mails nothing, and nor does one whose
+workspace is deleted. All the holds due at once go in one mail, and each of
+the three kinds goes at most once every 5 minutes.
+
+**The mail.** To `WS_SECURITY_ALERT_EMAIL` alone. Each hold is named by its
+`hold` id, its `workspace` id and the person's `sub`, with why it is held
+(`strands`, `last_owner`, `unsettled`), when it opened, how many numbers and
+keys it keeps, whether another person has every key by the rows, and whether
+the platform was told. It says what `contract holds release` and `contract
+holds lift` each do, and how to record that the platform was told
+([by hand](contract.md#by-hand)). It never carries a name, an address, a
+phone number or a device: the mailer refuses any id that is not a UUID and
+any reason that is not one of those words.
+
+**State.** `hold-alerts.json` in the ledger's directory, mode 0600, under a
+`flock` on `hold-alerts.lock` beside it, holds only when each hold was
+mailed. As with the number offline alerts, a mail is claimed there **before**
+it is sent, so a crash between the two loses that mail rather than sending
+it twice; a send that fails gives its claim back and is tried again after 10
+minutes; and a file that is not this state stops the mail, with a WARN at
+most every 10 minutes, and is never overwritten.
+
+**Logs.** `event=hold_alert` lines: per hold mailed `hold alert`, with
+`kind=open|reminder|closed` and `outcome=sent|failed`; WARN `contract hold
+alerts: could not read the holds`, once for a run of them. The mail is not
+the only way to hear: `contract status --check`, which the daily job runs,
+finds an open hold, and one the platform was not told of, with the mail off
+too.
+
 ## Private hosted product
 
 The private `wappie-cloud` checkout owns `web/`, UI tests, billing, deployment
@@ -960,7 +1013,8 @@ says each one's rules):
   everywhere;
 - `WS_CONTRACT_EXPECTED_MODE`: the mode the installation was last left at
   (`off`, `observe`, `enforce`; empty checks nothing). Write it after each
-  switch, the way back included: a start at a lower mode logs an ERROR, so a
+  switch, the way back included: a start at a lower mode logs an ERROR, and
+  `contract status --check` finds it for as long as it lasts, so a
   database restored from before a switch does not go unnoticed. It never sets
   the mode;
 - `WS_TRIAL_KEY_RETIRED`: the sha256 of every `K_app` envelope recorded as
@@ -1030,7 +1084,8 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
   answer, `1` otherwise ([checking the secret](contract.md#checking-the-secret-contract-check)).
 - `contract status` prints the mode, the server's loaded secrets beside the
   files', the feed, the round, every platform workspace's snapshot and
-  events, and the pending person invitations; `--check` prints one
+  events, what enforce applied and what waits, the holds, and the pending
+  person invitations; `--check` prints one
   `finding:` line each and exits 1 when there is any, for a daily job that
   adds them to its warnings ([contract status](contract.md#contract-status)).
 - `contract diff` lists what observe found different, by ids.
@@ -1119,12 +1174,15 @@ between the replay and the first request:
 2. Start `whatserverd` normally, never `-maintenance`: only the leader asks
    and applies.
 3. `whatserverd contract ask`, until it exits `0`.
-4. At `enforce`, wait until `whatserverd contract apply -dry-run` says `0
-   actions`. At `observe`, read that dry run and switch to `enforce` again by
-   its digest, under the same gate as the first time. If the gate refuses,
-   remove by hand each person of a `member_lost` line (`whatserverd contract
-   member remove`), and keep nginx closed while an `account_suspended`,
-   `sessions_ended` or `credentials_stopped` line remains.
+4. At `enforce`, wait until `whatserverd contract status` prints `applies
+   pending: 0`, or as many as its `parts held`, and `whatserverd contract
+   apply -dry-run` then says `0 actions`: what a held part still delays is an
+   action there. At `observe`, read that dry run and switch to `enforce`
+   again by its digest, under the same gate as the first time. If the gate
+   refuses, remove by hand each person of a `member_lost` line (`whatserverd
+   contract member remove`), and keep nginx closed while an
+   `account_suspended`, `sessions_ended` or `credentials_stopped` line
+   remains.
 5. `whatserverd contract status --check`, then open nginx.
 
 A restore of the platform's database is the platform's: Wappie sees its new

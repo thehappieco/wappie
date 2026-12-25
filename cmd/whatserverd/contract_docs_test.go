@@ -17,6 +17,8 @@ import (
 	kc "github.com/thehappieco/kit/contract"
 
 	"whatserver2/internal/config"
+	"whatserver2/internal/holdalert"
+	"whatserver2/internal/mailer"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/membership/membershiptest"
 	"whatserver2/internal/numberacts"
@@ -609,6 +611,21 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			": the leader runs them whatever the assistants switch, and 0056's down-step refuses while one is open",
 			"section is not sent: Wappie would not send it (",
 			"; a switch's result shows only once it is accepted",
+			", and WS_CONTRACT_EXPECTED_MODE says ",
+			"removals held, the oldest since ",
+			": whatserverd contract holds",
+			"removals held or once held, not told to the platform",
+			", older than the stored ",
+			"a person holds every key kept service ",
+			" keeps: have them open an old message, then contract services end",
+			"the memberships' state could not be read: ",
+			"documents not applied, the oldest stored ",
+			" has a part held since ",
+			" is closed at the platform and still open here, since ",
+			"the generation was confirmed and its dry run not read: contract apply -dry-run, then -read",
+			" has no active owner",
+			"people in teams have no platform account",
+			"service accounts have no known inviter",
 		} {
 			codeSays(f)
 			if strings.Contains(f, "%d") {
@@ -638,6 +655,11 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			says("contract.md", strings.TrimSpace(f))
 		}
 		says("deployment.md", "contract never observed but a secret is installed")
+		for _, line := range []string{"applies pending: ", "refused (managed elsewhere)", "workspaces pending: ", "parts held: "} {
+			codeSays(line)
+			says("contract.md", strings.TrimSuffix(line, ": "))
+		}
+		says("deployment.md", "`applies pending: 0`")
 		for _, class := range []string{store.ContractErrorFeedSilent, store.ContractErrorPublishedAhead, store.ContractErrorDocumentInvalid,
 			store.ContractErrorKindChanged, store.ContractErrorAnswerConflict, store.ContractErrorRoundIncomplete, store.ContractErrorSnapshotParked,
 			store.ContractErrorSnapshotInvalid, store.ContractErrorEventParked, store.ContractErrorEventsRefused, store.ContractErrorEventActor,
@@ -650,6 +672,18 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 		says("contract-events.md", "`"+store.ContractErrorEventActor+"`")
 		says("contract-events.md", "`"+store.ContractErrorEventParked+"`")
+	})
+
+	t.Run("the hold alerts", func(t *testing.T) {
+		for _, line := range []string{"contract hold alerts on", "contract hold alerts off", "contract hold alerts: could not read the holds"} {
+			codeSays(line)
+			says("deployment.md", line)
+		}
+		says("deployment.md", "`"+holdalert.StateFile+"`")
+		for reason := range mailer.HoldAlertReasons {
+			says("deployment.md", "`"+reason+"`")
+		}
+		says("deployment.md", "`kind="+mailer.HoldAlertOpen+"|"+mailer.HoldAlertReminder+"|"+mailer.HoldAlertClosed+"`")
 	})
 
 	t.Run("the members list's override fields", func(t *testing.T) {
@@ -1058,6 +1092,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			"section not found":       spoken(store.SectionNotFoundFor),
 			"run backoff":             spoken(store.CommandRunBackoffMin) + " to " + spoken(store.CommandRunBackoffMax),
 			"ledger":                  spoken(store.CommandRetention),
+			"check apply":             spoken(checkApply),
 			"check commands":          spoken(checkCommands),
 			"check results":           spoken(checkResults),
 			"check taken":             spoken(checkTaken),
