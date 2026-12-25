@@ -83,7 +83,6 @@ func TestContractAsk(t *testing.T) {
 
 	lower := w.last[w.p.sub]
 	w.put(t, w.p, "active", nil, opTeam{id: w.team, role: "member"})
-	answers := map[uuid.UUID]store.ContractDoc{w.owner.sub: w.last[w.owner.sub], w.p.sub: w.last[w.p.sub]}
 	replies := make(chan map[uuid.UUID]store.ContractDoc, 1)
 	w.answering(t, func(payload string) {
 		if payload != membership.AskAll {
@@ -96,12 +95,12 @@ func TestContractAsk(t *testing.T) {
 			}
 		}
 	})
-	replies <- answers
+	// A new map each time: the one that answers may still be reading the last.
+	replies <- map[uuid.UUID]store.ContractDoc{w.owner.sub: w.last[w.owner.sub], w.p.sub: w.last[w.p.sub]}
 	if out := w.does(t, 0, words("ask -wait 20s")); out != "asked 2, answered 2\n" {
 		t.Fatalf("it says:\n%s", out)
 	}
-	answers[w.p.sub] = lower
-	replies <- answers
+	replies <- map[uuid.UUID]store.ContractDoc{w.owner.sub: w.last[w.owner.sub], w.p.sub: lower}
 	w.does(t, 1, words("ask -wait 20s"), fmt.Sprintf("behind: sub %s answers version 1, stored 2\n", w.p.sub), "asked 2, answered 2\n")
 
 	// Told at once, not at the end of the wait.
