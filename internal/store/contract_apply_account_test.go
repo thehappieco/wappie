@@ -1051,8 +1051,9 @@ func TestRecoveryNoticeOfADisabledAccount(t *testing.T) {
 	}
 }
 
-// The notice is stored and not sent: the person's document is the same with
-// it and without it, and is not marked truncated.
+// With the switch off, as it starts, the notice is stored and not sent: the
+// person's document is the same with it and without it. On, it carries what
+// the recoveries stored, two not seen yet as one.
 func TestRecoveryNoticeIsNotSent(t *testing.T) {
 	w := newApplyWorld(t)
 	ctx := context.Background()
@@ -1077,6 +1078,31 @@ func TestRecoveryNoticeIsNotSent(t *testing.T) {
 	}
 	if after := document(); len(after.Notices) != len(before.Notices) || len(after.Notices) != 0 {
 		t.Fatalf("the person's document: %+v", after)
+	}
+	if change, err := w.c.SetRecoveryNotice(ctx, store.RecoveryNoticeOn); err != nil || change.Due != 1 {
+		t.Fatalf("on: %+v %v", change, err)
+	}
+	var first store.RecoveryCounts
+	for version := int64(1); version <= 2; version++ {
+		if version == 2 {
+			w.key(t, p.personal, p.user, uuid.Nil, w.at(t, "-40 minutes"))
+			at = w.at(t, "-30 minutes")
+			w.put(t, p, docSpec{creds: &at})
+			w.apply(t, p)
+		}
+		after := document()
+		if len(after.Notices) != 1 || after.Notices[0].Recovery == nil {
+			t.Fatalf("on, recovery %d: %+v", version, after.Notices)
+		}
+		stored, n := w.notices(t, p)[0], after.Notices[0]
+		if r := n.Recovery; n.ID != stored.ID || r.Counts != stored.Counts || !r.RecoveredAt.Equal(at) || r.Version != version {
+			t.Fatalf("on, recovery %d: %+v %+v, stored %+v", version, n, r, stored)
+		}
+		if version == 1 {
+			first = n.Recovery.Counts
+		} else if n.Recovery.Counts.APIKeys != first.APIKeys+1 {
+			t.Fatalf("folded: %+v, first %+v", n.Recovery.Counts, first)
+		}
 	}
 }
 

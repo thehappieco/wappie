@@ -1,0 +1,55 @@
+-- The switch of a recovery's notice (0057's contract_person_notices) in the
+-- person's document. The platform's older releases refuse a whole document
+-- that carries one, so an operator turns the sending on once the platform's
+-- release reads it, and off before that release is rolled back (whatserverd
+-- contract recovery-notice on|off).
+--
+--   contract_settings_state.recovery_notice  the switch, off until an
+--                       operator turns it on: a person's document carries no
+--                       such notice, and says nothing of it.
+--   contract_settings_state.recovery_notice_at
+--                       when it was last turned, NULL before.
+--   contract_persons.recovery_notice_seq
+--                       the last document made with the notice, NULL once one
+--                       without it is accepted: whose document the platform
+--                       may still hold with it.
+--
+-- No table is added, no row-level security changes and no row changes.
+--
+-- Down-step (additive migration; `migrate.Run` refuses a binary that does not
+-- know version 58, so rolling back below it needs this first). Run only with
+-- `wappie-api` and `wappie-billing` stopped, after `whatserverd contract
+-- recovery-notice off`, after checking this file against `migration58_sha256`
+-- in the release's RELEASE.json, as the table owner. It refuses while a
+-- version above 58 is applied or the switch is on; a refusal changes nothing.
+-- It loses which documents the platform may still hold with the notice,
+-- counted: an older leader never sends one, and sends every document again as
+-- it starts. The notices stay, unsent, and after a later re-up the switch
+-- starts off and every mark is gone (whatserverd contract recovery-notice off
+-- -all marks every document again).
+--
+--      BEGIN;
+--      SELECT pg_advisory_xact_lock(6289348710053007958);
+--      DO $$
+--      BEGIN
+--        IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > 58) THEN
+--          RAISE EXCEPTION 'a migration after 0058 is applied; run its down-step first';
+--        END IF;
+--        IF (SELECT recovery_notice FROM contract_settings_state) <> 'off' THEN
+--          RAISE EXCEPTION 'the recovery notice is on: run whatserverd contract recovery-notice off first';
+--        END IF;
+--        RAISE NOTICE 'dropping the mark of % documents not yet sent again without the recovery notice',
+--          (SELECT count(*) FROM contract_persons WHERE recovery_notice_seq IS NOT NULL);
+--      END $$;
+--      ALTER TABLE contract_persons DROP COLUMN recovery_notice_seq;
+--      ALTER TABLE contract_settings_state DROP COLUMN recovery_notice_at, DROP COLUMN recovery_notice;
+--      DELETE FROM schema_migrations WHERE version = 58;
+--      COMMIT;
+--
+-- It runs first: 0058 down, then 0057 down (whose guard refuses while 58 is
+-- applied), and so on.
+
+ALTER TABLE contract_settings_state
+    ADD COLUMN recovery_notice text NOT NULL DEFAULT 'off' CHECK (recovery_notice IN ('off', 'on')),
+    ADD COLUMN recovery_notice_at timestamptz;
+ALTER TABLE contract_persons ADD COLUMN recovery_notice_seq bigint CHECK (recovery_notice_seq >= 1);

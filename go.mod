@@ -16,7 +16,7 @@ require (
 	github.com/prometheus/client_golang v1.24.1
 	github.com/purpshell/meowcaller v0.0.0-20260811012811-27a3c6b18657
 	github.com/rs/zerolog v1.35.1
-	github.com/thehappieco/kit v0.12.0
+	github.com/thehappieco/kit v0.13.0
 	go.mau.fi/libsignal v0.2.3
 	go.mau.fi/whatsmeow v0.0.0-20261202155347-f9f3b1a41006
 	golang.org/x/crypto v0.60.0

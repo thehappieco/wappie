@@ -910,6 +910,9 @@ func TestMigration0042DownStep(t *testing.T) {
 	// 0050 (deleted numbers), 0049 (the end of the sign-in's rollback
 	// window, its ledger row only), 0048 (platform sign-in) and 0047 (fewer
 	// steps).
+	if _, err := f.pool.Exec(ctx, downStep(t, 58)); err != nil {
+		t.Fatalf("0058 down-step: %v", err)
+	}
 	if _, err := f.pool.Exec(ctx, downStep(t, 57)); err != nil {
 		t.Fatalf("0057 down-step: %v", err)
 	}
@@ -1052,6 +1055,9 @@ func TestMigration0042DownStepDropsProvisionalInvites(t *testing.T) {
 	// 0050 (deleted numbers), 0049 (the end of the sign-in's rollback
 	// window, its ledger row only), 0048 (platform sign-in) and 0047 (fewer
 	// steps).
+	if _, err := f.pool.Exec(ctx, downStep(t, 58)); err != nil {
+		t.Fatalf("0058 down-step: %v", err)
+	}
 	if _, err := f.pool.Exec(ctx, downStep(t, 57)); err != nil {
 		t.Fatalf("0057 down-step: %v", err)
 	}

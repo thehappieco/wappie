@@ -436,7 +436,7 @@ policy and is not charged Wappie storage. See [storage](storage.md).
 Retain a matching previous private artifact and database/object backups before
 rollout. Database migrations are forward-only, except for the documented
 down-steps, such as the [remote MCP one](#remote-mcp-connector),
-[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056) and [0057's](#rolling-back-below-0057); verify old binary compatibility
+[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056), [0057's](#rolling-back-below-0057) and [0058's](#rolling-back-below-0058); verify old binary compatibility
 before reverting an executable. Do not restore an older archive over newer
 messages. Restore backups into separate storage when testing rollback. Never
 run two runtimes against the same WhatsApp session. No archive migration or
@@ -1201,6 +1201,18 @@ run `whatserverd contract status --check`:
   snapshot had not delivered yet are sent again, and the platform answers
   `duplicate` for those it holds (within its 30 days).
 
+**The recovery notice's switch comes back as it was too** ([the
+switch](contract.md#the-recovery-notices-switch)), and the record of whose
+document the platform holds with the notice. So whatever the mode, before the
+server starts:
+
+1. `whatserverd contract recovery-notice off -all`. Nothing sends the notice
+   then, and `done` in `recovery-notice status` can be trusted again.
+2. Once the server runs and `whatserverd contract ask` exits `0`, run it once
+   more, for whoever Wappie follows since the snapshot.
+3. Turn it on again only if it was on before the restore and the platform's
+   release still reads the notice. When in doubt it stays off.
+
 **When the contract was at `enforce`**, the restored copy brings back people
 removed since, with their sessions, API keys and assistants, and one from
 before the switch comes back at `observe`, where nothing is applied. A start
@@ -1229,11 +1241,40 @@ rotation happened after the platform's backup, Wappie holds a secret the
 platform no longer has: `contract check` exits `3`, and the owner
 reinstalls it (`contract-secret reset`, then the install).
 
+### Rolling back below 0058
+
+A binary older than 0058 (the switch of the recovery's notice) refuses a
+database at version 58, so its down-step comes first. In this order:
+
+1. `whatserverd contract recovery-notice off`, and wait until `whatserverd
+   contract recovery-notice status` says that the platform holds no document
+   with the notice.
+2. Stop `wappie-billing`, then the server.
+3. The down-step in the header of `0058_recovery_notice.sql`, after checking
+   the file's sha256 against the release's (`migration58_sha256` in a hosted
+   `RELEASE.json`), as the owner of the tables, in its one transaction. It
+   refuses, and a refusal changes nothing, with:
+   - `a migration after 0058 is applied; run its down-step first`;
+   - `the recovery notice is on: run whatserverd contract recovery-notice
+     off first`.
+
+   It says what it drops (`dropping the mark of N documents not yet sent
+   again without the recovery notice`). It comes before 0057's down-step,
+   whose guard refuses while 58 is applied.
+4. Switch back to the older binaries and start them.
+
+What it loses: when the switch was last turned, and those marks. An older
+server never sends the notice, and sends every document again as it starts.
+The notices stay stored, and 0058 applied again starts off, with no mark: run
+`whatserverd contract recovery-notice off -all` then, before `done` is told to
+the platform.
+
 ### Rolling back below 0057
 
 A binary older than 0057 (what `enforce` needs of the schema: the holds, who
 suspended an account, the services kept for their keys) refuses a database
-at version 57, so its down-step comes first. 0057 changes nothing by itself:
+at version 57, so its down-step comes first, after 0058's ([Rolling back
+below 0058](#rolling-back-below-0058)) where 58 is applied. 0057 changes nothing by itself:
 the mode stays what it was. In this order:
 
 1. Take a snapshot: it is what keeps the records the down-step loses. If

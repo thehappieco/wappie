@@ -1743,7 +1743,7 @@ console alike; a key keeps Manage.
 ## The contract's settings part (2026-11-08)
 
 Step 12a puts Wappie's `numbers` section in the platform's console through
-the contract's settings part (kit v0.10.1, now v0.12.0; the platform's spec, section 14).
+the contract's settings part (kit v0.10.1, now v0.13.0; the platform's spec, section 14).
 It ships in two releases: "read" sends the sections with `accepts: []`,
 follows the command feed and answers every command `kind_not_accepted`;
 "commands" runs the kinds. One migration, 0052, holds the schema of both.
@@ -3759,3 +3759,46 @@ What else it names has ended already.
 
 Tests: `contract_operator_test.go` in `cmd/whatserverd`, where a person
 signs in and opens an old message after each lift.
+
+**DS64. The recovery's notice has its own switch.** The platform's releases
+before kit v0.13.0 refuse a whole person's document over a notice they do not
+know, pauses and all. So Wappie sends it only while an operator's switch is
+on, apart from every other switch and off by default.
+
+*Off can be proven.* The platform goes back below its release only once no
+document it holds carries the notice, and "everyone was made due" does not
+say that. So each person's row keeps the number of the last document made
+with the notice, written in the transaction that makes it, before anything is
+sent, and only an accepted later one without it clears the mark. The mark may
+say "perhaps" of a document that never left, never "no" of one that did.
+
+*Off comes first.* A document reads the switch and holds its row to its
+commit, so turning it off waits for the ones being made and finds their
+marks; one that read the switch before and comes after runs again.
+
+*A separate migration, 0058.* Nothing in 0057 could hold either, and 0057 may
+be applied already. No new table: a column for the switch, its time, and the
+mark.
+
+*A refusal after off does not park.* The older platform refuses the document
+that was in flight when the switch went off. Parked, the person would get no
+document at all, so that refusal leaves them due, to be sent again without
+the notice.
+
+*What the record cannot say, an operator does.* A restored copy's marks say
+nothing of what was sent since, so `off -all` marks everyone. A closed
+account is sent nothing that could end its mark, so `closed -sub` ends it
+once the platform gave its word. Neither is guessed from a time.
+
+*The kit's address book is left alone.* Kit v0.13.0 reads a new member of the
+account's document, `address_book`. Nothing here uses it, so `DocOf` drops it
+and `contract_accounts.doc` holds what it held with v0.12.0. One thing does
+change, in every mode: a malformed `address_book` was ignored and now refuses
+the account's whole document, as any other malformed member does.
+
+*A disabled account's notice waits*, as its workspaces' notices do, and goes
+when the account is active again.
+
+Tests: `contract_person_notices_test.go` in `internal/store`,
+`recovery_notice_test.go` in `internal/membership` and `internal/migrate`,
+`contract_recovery_notice_test.go` in `cmd/whatserverd`.

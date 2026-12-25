@@ -92,7 +92,8 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
                    member remove -workspace W -sub S|-user U -dry-run|-by NAME |
                    account lift|adopt -sub S -by NAME | team lift|adopt -workspace W -by NAME |
                    services | services end -workspace W -user U [-confirmed -by NAME] |
-                   services inviter -workspace W -user U -sub S|-none -by NAME
+                   services inviter -workspace W -user U -sub S|-none -by NAME |
+                   recovery-notice on|off [-all]|status|closed -sub S
        whatserverd contract-secret seal | promote | unpromote | drop | reset | capabilities ...
 `
 

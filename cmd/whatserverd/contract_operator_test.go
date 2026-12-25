@@ -690,14 +690,14 @@ func TestOperatorLiftsAnUnprovenEnable(t *testing.T) {
 	}
 }
 
-// downStep is 0057's down-step, from its header.
-func downStep(t *testing.T) string {
+// downStep is version's down-step, from its migration's header.
+func downStep(t *testing.T, version int) string {
 	t.Helper()
 	ms, err := migrate.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	i := slices.IndexFunc(ms, func(m migrate.Migration) bool { return m.Version == 57 })
+	i := slices.IndexFunc(ms, func(m migrate.Migration) bool { return m.Version == version })
 	var out []string
 	for line := range strings.SplitSeq(ms[i].SQL, "\n") {
 		text, ok := strings.CutPrefix(line, "--      ")
@@ -724,13 +724,14 @@ func TestOperatorAdoptFreesTheDownStep(t *testing.T) {
 	w.put(t, w.owner, "disabled", &at, opTeam{id: w.team, role: "owner", status: "closed"})
 	w.apply(t, w.owner)
 	w.observe(t)
+	execSQL(t, w.pool, downStep(t, 58))
 	migrateDown := func() error {
 		conn, err := w.pool.Acquire(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer conn.Release()
-		_, err = conn.Exec(context.Background(), downStep(t))
+		_, err = conn.Exec(context.Background(), downStep(t, 57))
 		if err != nil {
 			if _, rerr := conn.Exec(context.Background(), `ROLLBACK`); rerr != nil {
 				t.Fatal(rerr)

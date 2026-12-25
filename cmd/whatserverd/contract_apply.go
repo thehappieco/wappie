@@ -43,6 +43,8 @@ var contractOperations = map[string]func(args []string) (contractRun, error){
 	"account":  accountArgs,
 	"team":     teamArgs,
 	"services": servicesArgs,
+
+	"recovery-notice": recoveryNoticeArgs,
 }
 
 // contractOperate runs contractOperations' command args names.

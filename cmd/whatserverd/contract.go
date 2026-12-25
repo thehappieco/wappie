@@ -186,7 +186,7 @@ func contractCommand(args []string, stdout io.Writer) error {
 		return contractCloudCommand(args[1:], stdout)
 	case "assistants":
 		return contractAssistantsCommand(args[1:], stdout)
-	case "apply", "ask", "holds", "member", "account", "team", "services":
+	case "apply", "ask", "holds", "member", "account", "team", "services", "recovery-notice":
 		return contractOperate(args, stdout)
 	}
 	return usageError{arg: "contract " + strings.Join(args, " ")}

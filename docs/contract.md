@@ -1321,7 +1321,7 @@ check that fails answering it with the seq it was judged on (DS5, DS15):
 | `item.flags_drop` | as the raise | as the raise | `last_reader` (the number, a deleted one included, would be left with no reader) | the flags `before` has and `after` has not are taken from the stored ones, so one raised since stays; a drop of read deletes every grant of the person on the number at every epoch, even when the flag was already gone; when Read goes or no flag is left (a drop of send or manage that takes the last one, with Read gone already, too: it deletes no grant), it ends whole (`access_lost`) every MCP connection of the person, metadata or content, and every AI integration they created that held the number, one holding other numbers too, and tells their readers after the commit (DS47, the platform's 0061); it runs on a deleted number of the workspace (DS21); a person with no membership row at all is `ran`, a suspended one's flags and grants go all the same (DS22) |
 | `item.access_remove` | as the raise | as the raise | `last_reader` | every flag false with the row kept, so a key shared later gives no read or send; every grant of the person on the number deleted, a key holder's without read too; the person's own MCP connections and AI integrations that held the number end whole, as a drop of read's (DS47); the number and the membership as the drop's (DS20) |
 | `person.sign_out_everywhere` | the actor | the actor | none | every session family of the actor begun before `issued_at` ends, its workspace sessions with it (the sockets close within a second), never a later one, an API key, an MCP or AI connection; `sessions_ended` counts the live sessions ended (DS11) |
-| `person.notices_dismiss` | the actor's own notices | the actor | `state_changed` (a pause notice whose version rose stays; every other one is dismissed) | Wappie's own "seen", at the version shown |
+| `person.notices_dismiss` | the actor's own notices | the actor | `state_changed` (a pause notice, or a recovery's, whose version rose stays; every other one is dismissed) | Wappie's own "seen", at the version shown |
 | `ai.provider_key_delete` | the key's own person (Wappie's AI tab: only its owner deletes a key) | any role, and the actor is the key's person | `not_authorized` (another person's key, a deleted one included: the owner is judged before `deleted_at`, the platform's P7; or no role in the document) | `DeleteKeychainItem`'s write: the envelope emptied, the key marked deleted, every live AI integration that names it ended `ai_key_deleted` and its reader told after the commit; a deleted key of the actor's is `ran` with nothing written |
 | `ai.integration_narrow` | its creator, an owner or an admin | its creator with any role, else owner or admin | `invalid_value` (a cap of 0, judged before anything of the target, the platform's P3), `not_found` (a connection of another kind) | `SetAIControls`'s narrowing: `paused` false to true sets the pause, `function:<id>` true to false switches the function off, `cap` sets a cap below the one the row shows (the least of its own and the sealed budget); one already paused, off or at or below that cap, and an ended integration, is `ran` with nothing written |
 | `ai.integration_revoke` | its creator, an owner or an admin | its creator with any role, else owner or admin | `not_found` (a connection of another kind) | `RevokeAI`'s write: a live integration ended `revoked`, reason `console`, its reader told after the commit; with `delete_results` its stored results deleted, an ended one's too, as Wappie's AI tab deletes them |
@@ -1501,10 +1501,10 @@ own clock (`contract_persons.seq`), as a section is sent (DS12):
 |---|---|
 | `accepts` | `[]` in `read`; in `on` the person's two kinds |
 | `signed_out_everywhere_at` | the latest `issued_at` of a `person.sign_out_everywhere` that ran |
-| `notices` | the person's unseen notices of the platform workspaces where Wappie lets them in (the membership, the account and the workspace active, the membership not expired), never a local-only workspace's, the newest 300, as Wappie's own page lists them; with more, the document is `truncated` (a list cut to fit, the spec's 14.2), with no ERROR |
-| `notices[].id`, `version` | the row's id in decimal; the pauses folded in for `sync_paused`, else 1 |
+| `notices` | the person's unseen notices of the platform workspaces where Wappie lets them in (the membership, the account and the workspace active, the membership not expired), never a local-only workspace's, the newest 300, as Wappie's own page lists them; with more, the document is `truncated` (a list cut to fit, the spec's 14.2), with no ERROR; among them, only while [its switch](#the-recovery-notices-switch) is on, the recovery's notice of the person's own account, while that account is active |
+| `notices[].id`, `version` | the row's id in decimal; the pauses folded in for `sync_paused`, the recoveries for `credentials_revoked`, else 1 |
 | `notices[].label` | the label stored with it; one stored before the label cutover only when today's rule gives the same text of the number now, else `null` |
-| `notices[].params` | `actor` the sub of who raised it, `null` for someone with none, never a name |
+| `notices[].params` | `actor` the sub of who raised it, `null` for someone with none, never a name; a `credentials_revoked` has no actor, only `recovered_at` and the eight counts, and `null` for its workspace, item, label and hint |
 
 A notice the wire refuses is left out and the document marked
 `truncated`, with an ERROR once. It is sent 2 seconds after one of the
@@ -1521,6 +1521,57 @@ resumed when its frame's mark was lost (DS17); a workspace with none to
 mark takes no lock for it. The time is beyond the frame's own resume,
 which may retry its connect for a minute and a half and then put the pause
 back.
+
+### The recovery notice's switch
+
+A platform release before kit v0.13.0 does not know `credentials_revoked`,
+and refuses the whole document that carries it. So the notice has a switch
+of its own (`contract_settings_state.recovery_notice`, migration 0058, DS64),
+which starts `off` and stays as it was left over a restart:
+
+```
+whatserverd contract recovery-notice on|off [-all]|status|closed -sub S
+```
+
+- **On** makes due now the document of everyone with a notice not seen yet.
+  Turn it on once the platform says that its release reads the notice.
+- **Off** stops the sending first, waiting for a document in the making, and
+  then makes due now every document the platform may hold with the notice,
+  so that each is sent again without it. A refusal of the notice that
+  arrives after it does not park the person.
+- **`off -all`** takes every document as one the platform may hold with the
+  notice, whatever Wappie recorded: after a restore.
+- **`closed -sub S`** takes a closed account off the list, once the platform
+  said that it holds no document of theirs with the notice. Wappie sends it
+  no document, so nothing else does.
+- `on` and `off` print how many documents they made due, a parked one too
+  for one try, and then what `status` prints. Run again the same way, they
+  make due what is left.
+- **`status`** prints the switch and since when, how many people have a
+  notice not seen, and `documents the platform may hold with the notice: N`.
+  While it is off, each of those is listed with why it is still there (due,
+  failing, parked, or its account closed), and the last line is `not yet:
+  the platform must not go back below its release that reads the notice`, or
+  `done: the platform holds no document with the notice` once the platform
+  accepted one without it for each. A line before it says so while settings
+  are off.
+
+Before the platform goes back below that release it asks for the switch off
+and waits for `done`. The running server sends the documents, and only while
+settings are `read` or `on`. A dismiss of a notice works with the switch off
+too.
+
+**After a restore, of Wappie's database or of the platform's, do not trust
+`done` until `off -all` was run.** A restored copy of Wappie's has the switch
+and the marks as they were then: it may say `done` while the platform holds
+a notice sent since, or send the notice again to a platform that went back
+([Restoring with the contract](deployment.md#restoring-with-the-contract)).
+The platform's older copies may carry a notice Wappie took back since: with
+the switch off, run `off -all` once Wappie follows the new generation, and
+wait for `done`. The same after 0058 was taken down and applied again.
+
+The way back below 0058 is its down-step ([Rolling back below
+0058](deployment.md#rolling-back-below-0058)), with the switch off.
 
 ### contract settings status
 
@@ -2381,9 +2432,9 @@ in counts only (`contract_person_notices`, kind `credentials_revoked`):
 sessions, API keys (the stopped service accounts' included), assistants,
 AI connections, saved AI keys, service accounts removed and kept, and
 invitations. A recovery that ended nothing stores none. One not seen yet
-takes the next one's counts, and its version rises. It is **stored and not
-sent**: the person's document does not carry it, or say it is missing.
-Housekeeping deletes it 30 days after it was seen.
+takes the next one's counts, and its version rises. The person's document
+carries it only while [its switch](#the-recovery-notices-switch) is on; off,
+it says nothing of it. Housekeeping deletes it 30 days after it was seen.
 
 **Orphans.** A sweep revokes the API keys acting as a service account with
 no membership in the workspace (`orphan_service`), and deletes the key
@@ -2572,7 +2623,6 @@ refusal after 5 seconds.
 ### Not in this release
 
 - a closed account's confirmation, and the purge of its personal workspace;
-- the recovery's notice in the person's document;
 - the reconciliation of the pilot's team and the retirement of the teams no
   document names.
 

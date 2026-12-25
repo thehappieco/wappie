@@ -1083,6 +1083,44 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		says("contract.md", "[Rolling back below 0057](deployment.md#rolling-back-below-0057)")
 	})
 
+	t.Run("the 0058 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0058_recovery_notice.sql")
+		for _, msg := range []string{
+			"a migration after 0058 is applied; run its down-step first",
+			"the recovery notice is on: run whatserverd contract recovery-notice off first",
+			"dropping the mark of % documents not yet sent again without the recovery notice",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0058's down-step no longer says %q", msg)
+			}
+			says("deployment.md", strings.ReplaceAll(msg, "%", "N"))
+		}
+		if !strings.Contains(sql, "It runs first: 0058 down, then 0057 down") {
+			t.Error("0058's header no longer says it comes down before 0057")
+		}
+		says("deployment.md", "`migration58_sha256`")
+		says("deployment.md", "`0058_recovery_notice.sql`")
+		says("deployment.md", "It comes before 0057's down-step, whose guard refuses while 58 is applied")
+		says("deployment.md", "[Rolling back below 0058](#rolling-back-below-0058)")
+		says("contract.md", "[Rolling back below 0058](deployment.md#rolling-back-below-0058)")
+	})
+
+	t.Run("the recovery notice", func(t *testing.T) {
+		for _, line := range []string{"done: the platform holds no document with the notice",
+			"not yet: the platform must not go back below its release that reads the notice",
+			"documents the platform may hold with the notice: "} {
+			if !strings.Contains(docText(t, "contract_recovery_notice.go"), line) {
+				t.Errorf("contract recovery-notice no longer says %q", line)
+			}
+			says("contract.md", line)
+		}
+		says("contract.md", "whatserverd contract recovery-notice on|off [-all]|status|closed -sub S")
+		says("contract.md", "do not trust `done` until `off -all` was run")
+		says("contract.md", "[Restoring with the contract](deployment.md#restoring-with-the-contract)")
+		says("deployment.md", "before the server starts: 1. `whatserverd contract recovery-notice off -all`")
+		says("deployment.md", "Turn it on again only if it was on before the restore and the platform's release still reads the notice")
+	})
+
 	t.Run("the event example", func(t *testing.T) {
 		golden, err := os.ReadFile("../../internal/membership/testdata/events/deleted.json")
 		if err != nil {
