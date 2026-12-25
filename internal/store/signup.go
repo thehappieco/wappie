@@ -124,9 +124,9 @@ func lockSignupInvite(ctx context.Context, tx pgx.Tx, secret, email string, serv
 	if (inv.Role == RoleService) != service {
 		return inv, nil, ErrInviteInvalid
 	}
-	// A person invitation into a team the platform names is refused before
-	// anything is spent, an invitation issued before the record included:
-	// its code stays unspent (the plan's DB6).
+	// A person invitation into a team the platform names, or anywhere at
+	// enforce, is refused before anything is spent, one issued before
+	// included: its code stays unspent (the plan's DB6).
 	if err = invitationsPausedTx(ctx, tx, inv.TenantID, inv.Role); err != nil {
 		return inv, nil, err
 	}
@@ -187,7 +187,7 @@ func (u *Users) Signup(ctx context.Context, in NewUser, invite, verification str
 				return e
 			}
 			if _, e = tx.Exec(ctx, `INSERT INTO workspace_memberships(tenant_id,user_id,role) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, inv.TenantID, out.ID, inv.Role); e != nil {
-				return e
+				return membershipHeld(e)
 			}
 			if _, e = tx.Exec(ctx, `UPDATE invites SET completed_at=now(),claimed_by=$2 WHERE invite_id=$1`, digest, out.ID); e != nil {
 				return e

@@ -49,6 +49,8 @@ func TestContractTimingsMatchTheDocs(t *testing.T) {
 	ours := map[string]string{
 		"call bound":       spoken(callBound),
 		"mode cache":       spoken(stateFor),
+		"stale retry":      spoken(staleRetry),
+		"shared GET":       spoken(flightBound),
 		"pace":             spoken(roundPace),
 		"sweep":            spoken(sweepEvery),
 		"round":            spoken(roundEvery),

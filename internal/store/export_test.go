@@ -101,3 +101,74 @@ func ReplayRecoveryPlacedForTest(ctx context.Context, tx pgx.Tx, device uuid.UUI
 	_, err := tx.Exec(ctx, replayPlacedSQL, device, occurred)
 	return err
 }
+
+// SetApplyFaultForTest makes every apply fail once it ended n memberships,
+// until the test ends or it is set back to 0.
+func SetApplyFaultForTest(t testing.TB, n int) {
+	applyFaultAfter = n
+	t.Cleanup(func() { applyFaultAfter = 0 })
+}
+
+// PlanForTest is what applying sub would do now, with nothing written: the
+// engine's plan, in a read-only transaction and any mode.
+func (c *Contract) PlanForTest(ctx context.Context, sub uuid.UUID) (ApplyResult, error) {
+	var out ApplyResult
+	err := readOnly(ctx, c, func(tx pgx.Tx) error {
+		st, err := applyStateTx(ctx, tx, false, false)
+		if err != nil {
+			return err
+		}
+		out, err = applyAccountTx(ctx, tx, st, sub)
+		return err
+	})
+	return out, err
+}
+
+// PlanWorkspaceForTest is PlanForTest of one workspace.
+func (c *Contract) PlanWorkspaceForTest(ctx context.Context, id uuid.UUID) (ApplyResult, error) {
+	var out ApplyResult
+	err := readOnly(ctx, c, func(tx pgx.Tx) error {
+		st, err := applyStateTx(ctx, tx, false, false)
+		if err != nil {
+			return err
+		}
+		out, err = applyWorkspaceTx(ctx, tx, st, id)
+		return err
+	})
+	return out, err
+}
+
+// RemoveByOperatorForTest is a removal by an operator's name, as the
+// operator's command will make it.
+func (c *Contract) RemoveByOperatorForTest(ctx context.Context, tenant, user, sub uuid.UUID, by string) (MembershipLoss, error) {
+	var out ApplyResult
+	err := c.applyTx(ctx, operatorLockTimeout, false, func(ctx context.Context, tx pgx.Tx, st applyState) error {
+		out = ApplyResult{Sub: sub}
+		if _, _, err := accountTx(ctx, tx, st, sub); err != nil {
+			return err
+		}
+		if err := scope(ctx, tx, tenant, uuid.Nil); err != nil {
+			return err
+		}
+		if err := lockWorkspaceAccess(ctx, tx, tenant); err != nil {
+			return err
+		}
+		l, err := applyMembershipLossTx(ctx, tx, tenant, user, sub, "", lossBy{operator: by}, true)
+		if err == nil {
+			l.report(&out, tenant, user)
+		}
+		return err
+	})
+	if err != nil {
+		return MembershipLoss{}, err
+	}
+	return out.Losses[0], nil
+}
+
+// SetApplyLockTimeoutsForTest sets how long an apply waits for a
+// workspace's row and for any other lock, until the test ends.
+func SetApplyLockTimeoutsForTest(t testing.TB, workspace, lock time.Duration) {
+	was := [2]time.Duration{workspaceLockTimeout, applyLockTimeout}
+	workspaceLockTimeout, applyLockTimeout = workspace, lock
+	t.Cleanup(func() { workspaceLockTimeout, applyLockTimeout = was[0], was[1] })
+}

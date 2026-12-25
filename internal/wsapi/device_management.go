@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 	"whatserver2/internal/wa"
 )
@@ -71,6 +72,19 @@ func (s *session) handleDeviceStart(ctx context.Context, f Frame) {
 	if dev.Status == wa.StatusLoggedOut || dev.Status == wa.StatusBanned {
 		s.replyError(f.ReqID, ErrCodeConflict, "the WhatsApp session is no longer available")
 		return
+	}
+	// A person's resume asks the freshness hook (freshness.go); an API key's
+	// and a sync now never do. The hook may wait on the platform for seconds,
+	// so the number is read again after it: one gone is not found, and one
+	// resumed meanwhile goes on as a sync now.
+	if who := s.actor(); dev.Paused && who.person {
+		if !s.fresh(ctx, f.ReqID, TypeDeviceStart, person(who, membership.IfStale)) {
+			return
+		}
+		if dev, err = s.srv.cfg.Devices.Get(ctx, tenant, ref.DeviceID); err != nil {
+			s.replyError(f.ReqID, ErrCodeNotFound, "no such device")
+			return
+		}
 	}
 	// A sync now (a number that was not paused) lifts nothing: a stop that
 	// lands meanwhile stays, and the check after the start below stops the

@@ -258,7 +258,9 @@ func objectKeysWhere(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([
 	return out, rows.Err()
 }
 
-// Housekeeping forgets sessions and invites that have been dead for a while.
+// Housekeeping forgets sessions and invites that have been dead for a while,
+// the held removals that ended over HoldRetention ago, and the person notices
+// seen over PersonNoticeRetention ago.
 //
 // A revoked or expired session is kept for a grace period so "who was signed
 // in last week" can still be answered, then goes: it holds a user agent and a
@@ -286,6 +288,12 @@ func Housekeeping(ctx context.Context, pool *pgxpool.Pool, grace time.Duration) 
 	if _, err = pool.Exec(ctx, `DELETE FROM email_signup_verifications v WHERE v.expires_at<$1
 		AND (v.completed_at IS NULL OR NOT EXISTS(SELECT 1 FROM user_logins l WHERE l.email=v.email))`, cutoff); err != nil {
 		return sessions, invites, fmt.Errorf("store: housekeeping email verifications: %w", err)
+	}
+	if _, err = NewContract(pool).RetainHolds(ctx); err != nil {
+		return sessions, invites, fmt.Errorf("store: housekeeping ended holds: %w", err)
+	}
+	if _, err = NewContract(pool).RetainPersonNotices(ctx); err != nil {
+		return sessions, invites, fmt.Errorf("store: housekeeping person notices: %w", err)
 	}
 	return sessions, invites, nil
 }

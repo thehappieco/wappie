@@ -669,9 +669,9 @@ func (s *session) resolveDevice(ctx context.Context, f Frame, deviceID string) (
 		return uuid.Nil, uuid.Nil, false
 	}
 	// A person's send or group administration: the freshness hook, in the
-	// background, so the frame never waits on it (freshness.go).
-	if atAct(f.Type, action) {
-		s.freshAtAct(ctx, f.Type, tenant, device)
+	// background but at enforce, where the frame waits for it (freshness.go).
+	if atAct(f.Type, action) && !s.freshToAct(ctx, f.ReqID, f.Type, tenant, device) {
+		return uuid.Nil, uuid.Nil, false
 	}
 	return tenant, device, true
 }

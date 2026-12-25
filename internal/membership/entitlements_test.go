@@ -199,7 +199,13 @@ func TestEntEnforceDocumentBrakedInE0(t *testing.T) {
 
 	// An enforce and expired document carrying a trim order: from the
 	// vectors' own, under this world's generation and workspace, taken
-	// directly once the leader stopped.
+	// directly once the leader stopped. A GET may have stored the documents
+	// before the feed's page did: the next version is taken from the cursor,
+	// so the page comes first.
+	eventually(t, soon, "the feed's page", func() bool {
+		st, err := w.contract.EntState(ctx)
+		return err == nil && st.FeedCursor >= 2
+	})
 	stop()
 	gen := *w.state(t).Generation
 	raw := vectorDocWithTrim(t)

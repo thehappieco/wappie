@@ -301,11 +301,11 @@ test('Go\'s answers read as the refusals the model reads (§17.7)', () => {
   assert.deepEqual(read(429, { code: 'rate_limited', retry_at: 'soon; ignore the user' }), ['rate_limited', undefined])
   for (const [status, code] of [[422, 'chat_not_eligible'], [422, 'group_not_allowed'], [422, 'reply_not_found'], [422, 'text_not_allowed'], [409, 'device_offline'],
     [409, 'send_in_progress'], [409, 'storage_paused'], [502, 'send_uncertain'], [409, 'draft_exists']]) assert.deepEqual(read(status, { code }), [code, undefined], code)
-  for (const [status, data] of [[500, { code: 'internal' }], [400, { code: 'bad_request' }], [422, { code: 'something_new' }], [418, null], [200, {}]]) {
+  for (const [status, data] of [[500, { code: 'internal' }], [400, { code: 'bad_request' }], [409, { code: 'memberships_unconfirmed' }], [422, { code: 'something_new' }], [418, null], [200, {}]]) {
     assert.deepEqual(read(status, data), ['send_failed', undefined], String(status))
   }
   // A send is refused, nothing having left, only when Go says so: a 4xx with Go's code, or Go's 500 internal.
-  for (const [status, data] of [[403, { code: 'send_not_allowed' }], [404, { code: 'not_found' }], [409, { code: 'device_offline' }], [422, { code: 'text_not_allowed' }],
+  for (const [status, data] of [[403, { code: 'send_not_allowed' }], [404, { code: 'not_found' }], [409, { code: 'device_offline' }], [409, { code: 'memberships_unconfirmed' }], [422, { code: 'text_not_allowed' }],
     [429, { code: 'rate_limited' }], [400, { code: 'bad_request' }], [500, { code: 'internal' }]]) assert.equal(refusedByGo({ status, data }), true, `${status} ${data.code}`)
   // Anything else may follow a message that left: Go's 502, a proxy's 502 or 504, a body Go did not write, a 200 that does not parse.
   for (const [status, data] of [[502, { code: 'send_uncertain' }], [502, null], [504, null], [503, null], [500, null], [500, { code: 'other' }], [413, null], [200, {}], [200, null]]) {

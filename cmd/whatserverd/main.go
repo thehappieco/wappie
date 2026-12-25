@@ -630,7 +630,7 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 		// their reply goes.
 		ExportLedger: a.exportLedger,
 		// Every act README 7.1 gates asks the contract's freshness first;
-		// release B only logs the verdicts.
+		// below enforce the verdicts are only logged.
 		Membership: a.members,
 		// A pairing's item.linked, placed_at and link check, and a move's
 		// check (E0 slice 19).
@@ -1360,7 +1360,8 @@ func issueKey(args []string) error {
 	return nil
 }
 
-// bootstrap creates a tenant and prints an API key.
+// bootstrap creates a tenant and prints an API key. Refused with the
+// contract at enforce, or when its state cannot be read.
 func bootstrap(args []string) error {
 	fs := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
 	name := fs.String("tenant", "", "tenant name (required)")
@@ -1382,6 +1383,17 @@ func bootstrap(args []string) error {
 		return err
 	}
 	defer closeAll()
+
+	// At enforce workspaces come from the platform. There is no row to lock:
+	// a tenant made as the contract switches is one no document names, which
+	// "whatserverd tenants" shows.
+	contract, err := store.NewContract(a.pools.API).State(ctx)
+	if err != nil {
+		return fmt.Errorf("bootstrap: read the contract's state: %w", err)
+	}
+	if contract.Enforcing() {
+		return errors.New("bootstrap: workspaces come from The Happie Co while the contract is at enforce; create it there")
+	}
 
 	// Names are not unique — two real companies may share one — but creating a
 	// second tenant with the same name is almost always a mistake reaching for

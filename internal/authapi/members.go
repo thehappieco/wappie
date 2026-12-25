@@ -10,6 +10,10 @@ import (
 	"whatserver2/internal/store"
 )
 
+// serviceKeptMessage answers a change of a service account kept only for
+// its keys, which the server's operator alone ends.
+const serviceKeptMessage = "this service account is kept only for the keys of its numbers; ask the server's operator to end it"
+
 func (h *Handler) memberError(w http.ResponseWriter, err error) {
 	var deleted *store.ErrLastReaderOfDeleted
 	switch {
@@ -50,6 +54,8 @@ func (h *Handler) memberError(w http.ResponseWriter, err error) {
 		fail(w, http.StatusConflict, "last_owner", "the workspace must retain an active owner")
 	case errors.Is(err, store.ErrLastDeviceReader):
 		fail(w, http.StatusConflict, "last_device_reader", "give another active member read access to this number before removing its last reader")
+	case errors.Is(err, store.ErrServiceKept):
+		fail(w, http.StatusConflict, "service_kept", serviceKeptMessage)
 	case errors.Is(err, store.ErrInvalidMembership):
 		fail(w, http.StatusBadRequest, "bad_request", "invalid role, status or invitation address")
 	case errors.Is(err, store.ErrNotFound):
@@ -131,8 +137,19 @@ func (h *Handler) updateMember(w http.ResponseWriter, r *http.Request) {
 // step-up. The store checks the live role again under the workspace's
 // lock, and lets the override through only where the platform will mail
 // the other owners; elsewhere it answers last_reader_of_deleted, as
-// without the flag.
+// without the flag. Where the platform manages the members nobody is asked
+// for a step-up: managed_elsewhere comes first, and the store decides that
+// again under the lock too.
 func (h *Handler) strandOverride(w http.ResponseWriter, r *http.Request, session store.Session, user store.User) bool {
+	managed, err := h.Users.MembersManaged(r.Context(), user.TenantID)
+	if err != nil {
+		h.memberError(w, err)
+		return false
+	}
+	if managed {
+		managedElsewhere(w)
+		return false
+	}
 	if user.Role != "owner" {
 		h.memberError(w, store.ErrOwnerOnly)
 		return false

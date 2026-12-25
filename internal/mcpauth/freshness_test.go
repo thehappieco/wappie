@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,16 +16,18 @@ import (
 
 	"whatserver2/internal/membership"
 	"whatserver2/internal/pg"
+	"whatserver2/internal/store"
 )
 
 // Test 45, the connector's part (the plan's 4.12): a connection's, an AI
 // authorization's and a token's creation ask the freshness hook for the
 // person IfStale, a renewal always with a fresh GET, each before the store
 // and before any bundle reaches the reader (a NOWAIT probe from inside the
-// hook finds the workspace unlocked); a connection's send is checked in
-// the background on the consenting person's stored freshness and never
-// waits or is refused; with the enforce flag the rare acts are refused 503
-// memberships_unconfirmed and change nothing.
+// hook finds the workspace unlocked); a connection's send is, below
+// enforce, checked in the background on the consenting person's stored
+// freshness and never waits or is refused; a refusal, which only enforce
+// makes, is 503 memberships_unconfirmed and changes nothing, and a send's
+// is 409.
 
 type hookCall struct {
 	kind    string
@@ -40,6 +44,8 @@ type hookRecorder struct {
 	refuse error
 	// hold, while set, keeps a Stored call waiting.
 	hold chan struct{}
+	// binding is enforce: a send waits for its verdict.
+	binding atomic.Bool
 }
 
 func (r *hookRecorder) RequireFresh(ctx context.Context, act string, tenant uuid.UUID, parties ...membership.Party) (membership.Verdict, error) {
@@ -76,6 +82,8 @@ func (r *hookRecorder) RequireMover(context.Context, uuid.UUID, uuid.UUID) (memb
 	panic("the connector moves no number")
 }
 
+func (r *hookRecorder) Binding(context.Context) bool { return r.binding.Load() }
+
 func (r *hookRecorder) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -102,8 +110,9 @@ func (r *hookRecorder) one(t *testing.T, n int, act string, tenant uuid.UUID, pa
 	if len(calls) != 1 || calls[0].act != act || calls[0].tenant != tenant || !slices.Equal(calls[0].parties, parties) || calls[0].probe != nil {
 		t.Fatalf("%s: %+v, want one with %+v", act, calls, parties)
 	}
-	// A send is a team number's act; every other widens access.
-	if want := map[bool]string{true: "fresh", false: "widening"}[act == "mcp.send"]; calls[0].kind != want {
+	// A send and sending resumed are a team number's acts; every other
+	// widens access.
+	if want := map[bool]string{true: "fresh", false: "widening"}[act == "mcp.send" || act == "mcp.send_resume"]; calls[0].kind != want {
 		t.Fatalf("%s asked %s, want %s", act, calls[0].kind, want)
 	}
 }
@@ -154,7 +163,8 @@ func TestFreshnessHook(t *testing.T) {
 		if got := rec.count(); got != n {
 			t.Fatalf("a second send within the minute was checked: %d calls", got-n)
 		}
-		// The enforce flag: a new connection is refused, a send goes on.
+		// Refused: a new connection is not made, and a send goes on whatever
+		// its background check says.
 		rec.setRefuse(membership.ErrMembershipsUnconfirmed)
 		before := h.connections(t)
 		requestID, service, _, prefix := h.prepareContent(t, h.owner.ID)
@@ -164,6 +174,126 @@ func TestFreshnessHook(t *testing.T) {
 			t.Fatalf("a refused consent made a connection: %d, %d", before, after)
 		}
 		expect(t, h.selfSend(t, c, clientRef(), "another note"), http.StatusOK, "")
+	})
+
+	// At enforce a send waits for its verdict, before the ledger: refused,
+	// it leaves no row and spends no limit, so the same reference is sent
+	// once the person is confirmed; and what was recorded is answered,
+	// however stale the person, with no question asked.
+	t.Run("a send at enforce", func(t *testing.T) {
+		h := newSendHarness(t)
+		rec := &hookRecorder{pool: h.pool}
+		c := h.consentSending(t, h.ownerToken, nil)
+		h.handler.Membership = rec
+		h.handler.SendLimits = store.SendLimits{MinInterval: time.Hour}
+		rec.binding.Store(true)
+		rec.setRefuse(membership.ErrMembershipsUnconfirmed)
+		ref := clientRef()
+		for range 2 {
+			n := rec.count()
+			expect(t, h.selfSend(t, c, ref, "a note"), http.StatusConflict, "memberships_unconfirmed")
+			rec.one(t, n, "mcp.send", h.tenant, ifStale(h.owner.ID))
+		}
+		if got := h.ledger(t, c.id); len(got) != 0 || len(h.sender.sent()) != 0 {
+			t.Fatalf("a refused send: ledger %v, %d sent", got, len(h.sender.sent()))
+		}
+		rec.setRefuse(nil)
+		// Within the interval, had the refusals counted.
+		expect(t, h.selfSend(t, c, ref, "a note"), http.StatusOK, "")
+		rec.setRefuse(membership.ErrMembershipsUnconfirmed)
+		n := rec.count()
+		r := h.selfSend(t, c, ref, "a note")
+		expect(t, r, http.StatusOK, "")
+		if !strings.Contains(string(r.body), `"duplicate":true`) || len(h.sender.sent()) != 1 || rec.count() != n {
+			t.Fatalf("a repeated reference: %s, %d sent, %d questions", r.body, len(h.sender.sent()), rec.count()-n)
+		}
+		expect(t, h.selfSend(t, c, clientRef(), "another note"), http.StatusConflict, "memberships_unconfirmed")
+		if got := h.ledger(t, c.id); !equalRows(got, [][2]string{{"sent", ""}}) {
+			t.Fatalf("ledger = %v", got)
+		}
+		// The record cannot be read: whether that message left is unknown,
+		// so the send is not called unconfirmed, and nobody is asked for.
+		rename := func(from, to string) {
+			t.Helper()
+			if _, err := h.pool.Exec(context.Background(), `ALTER TABLE `+from+` RENAME TO `+to); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rename("mcp_outbound", "mcp_outbound_away")
+		n = rec.count()
+		expect(t, h.selfSend(t, c, ref, "a note"), http.StatusInternalServerError, "internal")
+		if len(h.sender.sent()) != 1 || rec.count() != n {
+			t.Fatalf("an unread record: %d sent, %d questions", len(h.sender.sent()), rec.count()-n)
+		}
+		rename("mcp_outbound_away", "mcp_outbound")
+	})
+
+	// Sending resumed asks for the person who resumes it; a pause never.
+	t.Run("sending paused and resumed", func(t *testing.T) {
+		h := newSendHarness(t)
+		c := h.consentSending(t, h.ownerToken, nil)
+		rec := &hookRecorder{pool: h.pool}
+		h.handler.Membership = rec
+		rec.setRefuse(membership.ErrMembershipsUnconfirmed)
+		pause := func(paused any) reply {
+			return h.call(t, http.MethodPatch, "/v1/mcp/connections/"+c.id+"/send", map[string]any{"paused": paused}, bearer(h.ownerToken))
+		}
+		expect(t, pause(true), http.StatusOK, "")
+		expect(t, pause("no"), http.StatusBadRequest, "bad_request")
+		if n := rec.count(); n != 0 {
+			t.Fatalf("a pause asked: %d calls", n)
+		}
+		expect(t, pause(false), http.StatusServiceUnavailable, "memberships_unconfirmed")
+		rec.one(t, 0, "mcp.send_resume", h.tenant, ifStale(h.owner.ID))
+		expect(t, h.selfSend(t, c, clientRef(), "still paused"), http.StatusForbidden, "send_not_allowed")
+		rec.setRefuse(nil)
+		expect(t, pause(false), http.StatusOK, "")
+	})
+
+	// A switch turned on asks for the owner, one never set counting as off;
+	// a change that turns none on, and one by nobody who may, asks nothing.
+	t.Run("the assistants' switches", func(t *testing.T) {
+		h, _ := switchesHarness(t, true)
+		owner, admin := h.session(t, h.owner), h.session(t, h.person(t, "admin"))
+		rec := &hookRecorder{pool: h.pool}
+		h.handler.Membership = rec
+		put := func(token string, text, media, send, ai bool) reply {
+			return h.call(t, http.MethodPut, "/v1/mcp/workspace", map[string]any{"text": text, "media": media, "send": send, "ai": ai}, bearer(token))
+		}
+		asks := func(what string, want bool, r reply, status int, code string) {
+			t.Helper()
+			expect(t, r, status, code)
+			if want {
+				rec.one(t, 0, "mcp.switch_on", h.tenant, ifStale(h.owner.ID))
+			} else if n := rec.count(); n != 0 {
+				t.Fatalf("%s asked: %d calls", what, n)
+			}
+			rec.mu.Lock()
+			rec.calls = nil
+			rec.mu.Unlock()
+		}
+		rec.setRefuse(membership.ErrMembershipsUnconfirmed)
+		asks("an admin's change", false, put(admin, true, true, true, true), http.StatusForbidden, "not_authorized")
+		asks("the first change, on", true, put(owner, true, false, false, false), http.StatusServiceUnavailable, "memberships_unconfirmed")
+		if got := readSwitches(t, h, owner); got.Switches.Text != nil {
+			t.Fatalf("a refused change was stored: %+v", got)
+		}
+		asks("the first change, all off", false, put(owner, false, false, false, false), http.StatusOK, "")
+		rec.setRefuse(nil)
+		asks("one turned on", true, put(owner, true, true, false, false), http.StatusOK, "")
+		rec.setRefuse(membership.ErrMembershipsUnconfirmed)
+		asks("nothing changed", false, put(owner, true, true, false, false), http.StatusOK, "")
+		asks("one off, one on", true, put(owner, true, false, true, false), http.StatusServiceUnavailable, "memberships_unconfirmed")
+		asks("one off", false, put(owner, true, false, false, false), http.StatusOK, "")
+		if got := readSwitches(t, h, owner); !*got.Switches.Text || *got.Switches.Media || *got.Switches.Send {
+			t.Fatalf("the switches at the end: %+v", got)
+		}
+		// The switches cannot be read: what is asked for counts as turned
+		// on, one that was on already included.
+		if _, err := h.pool.Exec(context.Background(), `ALTER TABLE tenants RENAME COLUMN mcp_text TO mcp_text_away`); err != nil {
+			t.Fatal(err)
+		}
+		asks("the switches unread", true, put(owner, true, false, false, false), http.StatusServiceUnavailable, "memberships_unconfirmed")
 	})
 
 	t.Run("an AI authorization", func(t *testing.T) {
@@ -232,7 +362,7 @@ func TestFreshnessHook(t *testing.T) {
 				"renewal_id": renewalID, "key_prefix": prefix, "service_user_id": service.String(), "kid": enclaveRenewalKID, "sealed": sealed(t),
 			}, bearer(owner))
 		}
-		// The enforce flag: refused before the bundle reaches the reader.
+		// Refused before the bundle reaches the reader.
 		rec.setRefuse(membership.ErrMembershipsUnconfirmed)
 		renewalID := prepare()
 		n := rec.count()

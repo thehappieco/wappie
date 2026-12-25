@@ -69,7 +69,7 @@ func (w *eventWorld) holder(t *testing.T, device, user uuid.UUID) {
 // linking or sending from a number) are not gated there at all. An act
 // that widens access is: only the actor's own stored status counts, with
 // no call, however stale; a document that says disabled is a would-refuse
-// there, as in a team, and with the enforce flag a refusal. No sub, or no
+// there, as in a team, and at enforce a refusal. No sub, or no
 // stored document, is nothing to check (fail-static).
 func TestFreshnessPersonalWorkspace(t *testing.T) {
 	w := newEventWorld(t)
@@ -123,7 +123,7 @@ func TestFreshnessPersonalWorkspace(t *testing.T) {
 		t.Fatalf("a disabled document from a GET: %+v %v", v, err)
 	}
 	before = calls()
-	w.members.Enforce = true
+	w.enforce(t)
 	if _, err := w.members.RequireWidening(ctx, "apikeys.create", w.home, Party{User: w.owner, How: IfStale}); !errors.Is(err, ErrMembershipsUnconfirmed) || calls() != before {
 		t.Fatalf("enforce at home: %v, %d calls", err, calls()-before)
 	}
@@ -132,7 +132,7 @@ func TestFreshnessPersonalWorkspace(t *testing.T) {
 			t.Fatalf("enforce, %s at home: %+v %v", act, v, err)
 		}
 	}
-	// Fail-static at home, even with the enforce flag: a person linked to a
+	// Fail-static at home, even at enforce: a person linked to a
 	// sub Wappie has no document for, and one with no link.
 	linked, unlinked := w.localPerson(t), w.localPerson(t)
 	w.exec(ctx, t, `INSERT INTO platform_identities (sub, user_id, email, linked_from) VALUES ($1, $2, $3, 'legacy')`,
@@ -142,7 +142,7 @@ func TestFreshnessPersonalWorkspace(t *testing.T) {
 			t.Fatalf("%s at home: %+v %v", name, v, err)
 		}
 	}
-	w.members.Enforce = false
+	w.observe(t)
 	// A person with no sub, at a home that is no platform workspace: nothing.
 	stranger := w.localPerson(t)
 	if v, err := w.members.RequireWidening(ctx, "apikeys.create", uuid.New(), Party{User: stranger, How: Always}); err != nil || v.Checked {
@@ -271,7 +271,10 @@ func TestFreshnessBudget(t *testing.T) {
 		tenants: map[uuid.UUID]*bucket{}, now: time.Now}
 	parties := []Party{{User: w.owner, How: Always}, {User: w.second, How: Always}}
 	for range 2 {
-		user, _, _ := w.heldAtHome(t)
+		user, sub, _ := w.heldAtHome(t)
+		if err := w.fake.SetRole(w.team.String(), sub.String(), kc.RoleMember); err != nil {
+			t.Fatal(err)
+		}
 		w.localTeam(t, w.team, "", member{user, "member", "active"})
 		parties = append(parties, Party{User: user, How: Always})
 	}
@@ -302,45 +305,45 @@ func TestFreshnessBudgetBuckets(t *testing.T) {
 	c.now = func() time.Time { return now }
 	team, other := uuid.New(), uuid.New()
 	for i := range tenantBurst {
-		if err := c.take(ctx, now, team); err != nil {
-			t.Fatalf("take %d of the burst: %v", i, err)
+		if waited, err := c.take(ctx, now, team); err != nil || waited {
+			t.Fatalf("take %d of the burst: %v, waited %v", i, err, waited)
 		}
 	}
 	// The next token comes in a fifth of a second: past a sooner deadline,
 	// throttled, and nothing spent.
-	if err := c.take(ctx, now.Add(100*time.Millisecond), team); !errors.Is(err, errThrottled) {
+	if _, err := c.take(ctx, now.Add(100*time.Millisecond), team); !errors.Is(err, errThrottled) {
 		t.Fatalf("past the burst: %v", err)
 	}
 	// The process's bucket is empty too: another workspace waits for it.
-	if err := c.take(ctx, now, other); !errors.Is(err, errThrottled) {
+	if _, err := c.take(ctx, now, other); !errors.Is(err, errThrottled) {
 		t.Fatalf("the process's bucket: %v", err)
 	}
 	// A second on: the process has 10 more, the team 5 of them.
 	now = now.Add(time.Second)
 	for i := range tenantPerSecond {
-		if err := c.take(ctx, now, team); err != nil {
+		if _, err := c.take(ctx, now, team); err != nil {
 			t.Fatalf("take %d after a second: %v (a throttled take spent a token)", i, err)
 		}
 	}
-	if err := c.take(ctx, now.Add(100*time.Millisecond), team); !errors.Is(err, errThrottled) {
+	if _, err := c.take(ctx, now.Add(100*time.Millisecond), team); !errors.Is(err, errThrottled) {
 		t.Fatalf("past the team's rate: %v", err)
 	}
 	for i := range hookPerSecond - tenantPerSecond {
-		if err := c.take(ctx, now, other); err != nil {
+		if _, err := c.take(ctx, now, other); err != nil {
 			t.Fatalf("the other workspace's take %d: %v", i, err)
 		}
 	}
-	if err := c.take(ctx, now, other); !errors.Is(err, errThrottled) {
+	if _, err := c.take(ctx, now, other); !errors.Is(err, errThrottled) {
 		t.Fatalf("past the process's rate: %v", err)
 	}
 	// Within the bound, a take waits for its token.
 	start := time.Now()
-	if err := c.take(ctx, now.Add(time.Second), other); err != nil || time.Since(start) < 50*time.Millisecond {
+	if waited, err := c.take(ctx, now.Add(time.Second), other); err != nil || !waited || time.Since(start) < 50*time.Millisecond {
 		t.Fatalf("a take within the bound: %v after %s", err, time.Since(start))
 	}
 	// Two minutes on, a third workspace's take sweeps the quiet ones.
 	now = now.Add(2 * time.Minute)
-	if err := c.take(ctx, now, uuid.New()); err != nil || len(c.tenants) != 1 {
+	if _, err := c.take(ctx, now, uuid.New()); err != nil || len(c.tenants) != 1 {
 		t.Fatalf("the sweep: %v, %d workspaces", err, len(c.tenants))
 	}
 }
@@ -351,7 +354,7 @@ func TestFreshnessBudgetBuckets(t *testing.T) {
 // a minute old that is active and lists the team; each older one is asked
 // for, the one losing the key never; a holder with no sub has no document
 // and is no backup. With no confirmed backup left the verdict is a
-// would-refuse, all within one call's bound, and only the enforce flag
+// would-refuse, all within one call's bound, and only enforce
 // refuses; one confirmed backup is enough.
 func TestFreshnessBackups(t *testing.T) {
 	w := newEventWorld(t)
@@ -396,11 +399,11 @@ func TestFreshnessBackups(t *testing.T) {
 		w.sub.String()+":unavailable", "user "+local.String()+":no_sub")); n != 1 {
 		t.Fatalf("%d would-refuse lines:\n%s", n, w.logs.String())
 	}
-	w.members.Enforce = true
+	w.enforce(t)
 	if _, err := w.members.RequireBackups(ctx, "grant.revoke", w.team, w.device, w.second); !errors.Is(err, ErrMembershipsUnconfirmed) {
 		t.Fatalf("enforce: %v", err)
 	}
-	w.members.Enforce = false
+	w.observe(t)
 	// One confirmed backup is enough: the owner fresh within the minute,
 	// the other holder unanswered.
 	w.fake.SetDown(false)
@@ -613,8 +616,7 @@ func TestFreshnessKeepsLateAnswers(t *testing.T) {
 // A move out of a team (README 7.1, "always with a fresh GET"; decision
 // 0043): the mover's document is asked for whatever its freshness, and
 // must list them as the team's only owner; one that does not, or none, is
-// logged "transfer: would refuse" and the move goes on, unless the
-// enforce flag is set.
+// logged "transfer: would refuse" and the move goes on, but at enforce.
 func TestFreshnessMover(t *testing.T) {
 	w := newEventWorld(t)
 	ctx := context.Background()
@@ -628,18 +630,18 @@ func TestFreshnessMover(t *testing.T) {
 		t.Fatalf("a would-refuse for the only owner:\n%s", w.logs.String())
 	}
 	// The only owner, disabled: their document lists them so, and it is
-	// not active; with the enforce flag a refusal.
+	// not active; at enforce a refusal.
 	if err := w.fake.Disable(w.sub.String(), dbNow(t, w.pool, "-1 minute")); err != nil {
 		t.Fatal(err)
 	}
 	if v, err := w.members.RequireMover(ctx, w.team, w.owner); err != nil || !v.Refuse || v.Reasons[w.owner] != "account_disabled" {
 		t.Fatalf("a disabled only owner: %+v %v", v, err)
 	}
-	w.members.Enforce = true
+	w.enforce(t)
 	if _, err := w.members.RequireMover(ctx, w.team, w.owner); !errors.Is(err, ErrMembershipsUnconfirmed) {
 		t.Fatalf("enforce, a disabled only owner: %v", err)
 	}
-	w.members.Enforce = false
+	w.observe(t)
 	if err := w.fake.Enable(w.sub.String()); err != nil {
 		t.Fatal(err)
 	}
@@ -653,6 +655,11 @@ func TestFreshnessMover(t *testing.T) {
 	if n := len(w.logs.Lines("transfer: would refuse", "reason=owners_2", w.team.String(), w.sub.String())); n != 1 {
 		t.Fatalf("%d would-refuse lines:\n%s", n, w.logs.String())
 	}
+	w.enforce(t)
+	if v, err := w.members.RequireMover(ctx, w.team, w.owner); !errors.Is(err, ErrNotTheOnlyOwner) || !v.Refuse {
+		t.Fatalf("enforce, two owners: %+v %v", v, err)
+	}
+	w.observe(t)
 	// The mover is an admin there now.
 	if err := w.fake.SetRole(w.team.String(), w.sub.String(), kc.RoleAdmin); err != nil {
 		t.Fatal(err)
@@ -660,16 +667,22 @@ func TestFreshnessMover(t *testing.T) {
 	if v, err := w.members.RequireMover(ctx, w.team, w.owner); err != nil || v.Mover != "role_admin" {
 		t.Fatalf("an admin: %+v %v", v, err)
 	}
-	w.members.Enforce = true
-	if _, err := w.members.RequireMover(ctx, w.team, w.owner); !errors.Is(err, ErrNotTheOnlyOwner) {
-		t.Fatalf("enforce, an admin: %v", err)
+	w.enforce(t)
+	if v, err := w.members.RequireMover(ctx, w.team, w.owner); !errors.Is(err, ErrMoverNotOwner) || !v.Refuse {
+		t.Fatalf("enforce, an admin: %+v %v", v, err)
+	}
+	if err := w.fake.SetRole(w.team.String(), w.sub.String(), kc.RoleMember); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := w.members.RequireMover(ctx, w.team, w.owner); !errors.Is(err, ErrMoverNotOwner) || v.Mover != "role_member" {
+		t.Fatalf("enforce, a member: %+v %v", v, err)
 	}
 	// No document.
 	w.fake.SetDown(true)
 	if _, err := w.members.RequireMover(ctx, w.team, w.owner); !errors.Is(err, ErrMembershipsUnconfirmed) {
 		t.Fatalf("enforce, no answer: %v", err)
 	}
-	w.members.Enforce = false
+	w.observe(t)
 	if v, err := w.members.RequireMover(ctx, w.team, w.owner); err != nil || v.Mover != "no_document:unavailable" {
 		t.Fatalf("no answer: %+v %v", v, err)
 	}
@@ -681,11 +694,11 @@ func TestFreshnessMover(t *testing.T) {
 	if v, err := w.members.RequireMover(ctx, w.team, w.owner); err != nil || v.Mover != "not_a_member" {
 		t.Fatalf("removed: %+v %v", v, err)
 	}
-	w.members.Enforce = true
+	w.enforce(t)
 	if _, err := w.members.RequireMover(ctx, w.team, w.owner); !errors.Is(err, ErrNotTheOnlyOwner) {
 		t.Fatalf("enforce, removed: %v", err)
 	}
-	w.members.Enforce = false
+	w.observe(t)
 	// No team, no mover check.
 	if v, err := w.members.RequireMover(ctx, w.home, w.owner); err != nil || v.Mover != "" {
 		t.Fatalf("at home: %+v %v", v, err)

@@ -447,12 +447,14 @@ func (c *Contract) RunMCPSwitchOff(ctx context.Context, run ContractRun, name st
 // holds a grant for at an epoch not retired, a person (no service
 // account) holds the key at that epoch: an active account with an active,
 // deadline-free membership and Read. sole_key_holders alone is not
-// enough: a second standing account counts there as a backup.
+// enough: a second standing account counts there as a backup. One a
+// recovery kept for its keys goes by its own command alone (EndKeptService).
 const legacyAccountRemovableSQL = `SELECT u.role = $4
 	AND EXISTS (SELECT 1 FROM workspace_memberships m WHERE m.tenant_id = $1 AND m.user_id = $2 AND m.role = $4)
 	AND NOT EXISTS (SELECT 1 FROM api_keys o WHERE o.tenant_id = $1 AND o.acts_as = $2 AND o.id <> $3 AND o.revoked_at IS NULL
 		AND (o.expires_at IS NULL OR o.expires_at > now()))
 	AND NOT EXISTS (SELECT 1 FROM mcp_connections c WHERE c.tenant_id = $1 AND c.service_user_id = $2)
+	AND NOT EXISTS (SELECT 1 FROM contract_kept_services s WHERE s.tenant_id = $1 AND s.user_id = $2)
 	AND NOT EXISTS (
 		SELECT 1 FROM device_key_grants g
 		JOIN device_archive_keys ak ON ak.device_id = g.device_id AND ak.epoch = g.epoch AND ak.retired_at IS NULL

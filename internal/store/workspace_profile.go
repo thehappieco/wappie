@@ -65,6 +65,7 @@ func normalizeWorkspaceAvatar(value string) (string, error) {
 // UpdateWorkspaceProfile uses the same workspace lock as role changes, so a
 // concurrent demotion cannot authorize a stale manager. The workspace comes
 // from the immutable authenticated session, never from the request body.
+// Where the platform decides the name it is ErrManagedElsewhere (managedTx).
 func (u *Users) UpdateWorkspaceProfile(ctx context.Context, tenant, actor uuid.UUID, name, avatar string) (Workspace, error) {
 	name = strings.TrimSpace(name)
 	if !utf8.ValidString(name) || utf8.RuneCountInString(name) < 1 || utf8.RuneCountInString(name) > 80 || strings.ContainsFunc(name, unicode.IsControl) {
@@ -79,6 +80,13 @@ func (u *Users) UpdateWorkspaceProfile(ctx context.Context, tenant, actor uuid.U
 		role, err := lockWorkspaceManager(ctx, tx, tenant, actor)
 		if err != nil {
 			return err
+		}
+		managed, err := managedTx(ctx, tx, tenant)
+		if err != nil {
+			return err
+		}
+		if managed {
+			return ErrManagedElsewhere
 		}
 		space.Role = role
 		return tx.QueryRow(ctx, `UPDATE tenants SET name=$2,avatar=$3 WHERE id=$1

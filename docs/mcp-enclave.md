@@ -4372,7 +4372,7 @@ authorizes a send: §17.5 is.
 | Method and path | Body (strict) | Success | Other statuses |
 |---|---|---|---|
 | `POST /v1/mcp/enclave/connections/{id}/drafts` | `{"id","device_id","chat_key","reply_to_uid"?,"epoch","sealed"}` (`sealed` unpadded base64url of at most 16,384 bytes) | 201 `{"id","expires_at"}` | 403 `send_not_allowed`; 404; 409 `connection_state`, `draft_exists`; 422 `chat_not_eligible`, `group_not_allowed`, `reply_not_found`; 429 `rate_limited` `{"retry_at"}` |
-| `POST /v1/mcp/enclave/connections/{id}/send` | `{"client_ref","kind":"self"}` plus `"device_id","text"`; S3 adds `{"kind":"send","chat_key","reply_to_uid"?,"reply_body"?}` | 200 `{"id","message_uid"\|null,"wa_id","timestamp","duplicate"}` | 403 `send_not_allowed`; 404; 409 `connection_state`, `device_offline`, `send_in_progress`; 422 `chat_not_eligible`, `chat_not_allowed`, `group_not_allowed`, `text_not_allowed`, `reply_not_found`; 429 `rate_limited` `{"retry_at"}`; 502 `send_uncertain` |
+| `POST /v1/mcp/enclave/connections/{id}/send` | `{"client_ref","kind":"self"}` plus `"device_id","text"`; S3 adds `{"kind":"send","chat_key","reply_to_uid"?,"reply_body"?}` | 200 `{"id","message_uid"\|null,"wa_id","timestamp","duplicate"}` | 403 `send_not_allowed`; 404; 409 `connection_state`, `device_offline`, `send_in_progress`, `memberships_unconfirmed` (§17.19); 422 `chat_not_eligible`, `chat_not_allowed`, `group_not_allowed`, `text_not_allowed`, `reply_not_found`; 429 `rate_limited` `{"retry_at"}`; 502 `send_uncertain` |
 | `POST /v1/mcp/enclave/connections/{id}/refusals` | `{"kind":"draft"\|"self"\|"send","device_id","chat_key","code"}` (`chat_key` absent for `self`, required otherwise), `code` one of `text_not_allowed`, `cross_chat_blocked`, `chat_not_allowed`, `recipient_mismatch`, `rate_limited`, `chat_not_eligible`, `group_not_allowed` | 204 | 400; 404 |
 | `GET /v1/mcp/enclave/connections/{id}/outbound?limit=&before=&status=&device_id=` | none; `limit` 1 to 50 (default 20), `before` a previous `next` | 200 `{"items":[{"id","kind","status","code","device_id","chat_key","reply_to_uid","created_at","decided_at","edited","message_uid"}],"next"}` (never `sealed`) | 400; 404 |
 
@@ -4389,7 +4389,7 @@ enclave opened, is at most `REPLY_BODY_MAX_CHARS` (1,024 code units).
 | `GET /v1/mcp/connections/{id}/drafts?status=pending` | `created_by` | 200 `{"drafts":[…as above, oldest first…]}`, at most 20 | 403 for an owner or an admin; 404 |
 | `POST /v1/mcp/drafts/{id}/discard` | `created_by` | 204 | 404; 409 `draft_state` |
 | `GET /v1/mcp/connections/{id}/outbound?limit=&before=` | `created_by`, an owner or an admin | 200 as the enclave's listing, plus `decided_by` | 404 |
-| `PATCH /v1/mcp/connections/{id}/send` | `{"paused": true}`: `created_by`, an owner or an admin; `{"paused": false}`: `created_by` only; S3 `{"remove_chats": [{device_id, chat_key}]}`: `created_by`, an owner or an admin | 200 the listing row | 400; 403 for an owner or an admin; 404; 409 `connection_state` (not live, or no sending) |
+| `PATCH /v1/mcp/connections/{id}/send` | `{"paused": true}`: `created_by`, an owner or an admin; `{"paused": false}`: `created_by` only; S3 `{"remove_chats": [{device_id, chat_key}]}`: `created_by`, an owner or an admin | 200 the listing row | 400; 403 for an owner or an admin; 404; 409 `connection_state` (not live, or no sending); 503 `memberships_unconfirmed` (`{"paused": false}` only, [freshness](contract.md#freshness)) |
 | `GET /v1/mcp/outbound/messages?device_id=&uids=` | a person who reads the device; `uids` 1 to 100 | 200 `{"items":[{"message_uid","connection_id","client_name","kind"}]}`: every connection's to an owner or an admin, the person's own connections' to anyone else | 400, 403 |
 
 The last route feeds the conversation's "via {client_name}" label (§17.13).
@@ -5264,6 +5264,13 @@ open; each binds S1 as the rest of §17 does.
   `text_not_allowed`. A replayed `sent` answers its `decided_at` as
   `timestamp`, which Go records as WhatsApp's send time. Times carry
   microseconds.
+- **Memberships not confirmed.** With the contract at `enforce`
+  ([freshness](contract.md#freshness)), a send whose consenting person's
+  memberships cannot be confirmed answers 409 `memberships_unconfirmed`
+  before the ledger: no row, no limit spent. It is not a 503, which the
+  reader would read as a send that may have left; a coded 4xx it reads as
+  not sent, and answers the model `send_failed`. A `client_ref` already
+  recorded answers its record first, with no such check.
 - **Text rules** (§17.10). The shared vectors are
   `packages/mcp-http/enclave/test/send-text-vectors.json`, printable ASCII
   with every other character escaped. A text is refused, in this order, for

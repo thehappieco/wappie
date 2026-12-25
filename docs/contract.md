@@ -501,7 +501,7 @@ difference as a group `d1`, `d2`, … of ids, roles, statuses and counts.
 | `team_closed` | the platform's team is closed and Wappie's is not |
 | `name` | the platform's team has another name (never logged) |
 | `sessions_would_end` | live sessions that began before the document's `sessions_revoked_at` |
-| `credentials_would_stop` | API keys, connections and standing service accounts created before its `credentials_revoked_at` |
+| `credentials_would_stop` | what enforce ends at its `credentials_revoked_at`: API keys, connections, saved AI keys, pending invitations and standing service accounts made before it, or after it by a session that began before it |
 | `unnamed_tenant` | (`contract diff` only) a team here that no document names |
 
 ```
@@ -535,15 +535,19 @@ transaction):
 | `RequireBackups` | an act that narrows who holds a number's key, in a recorded team | the minute rule: a remaining key holder counts as a backup only on a document that is active, lists the team, and is fresh within a minute as stored or comes from a GET; holders left and none confirmed is a would-refuse (`no_confirmed_backup`) |
 | `RequireMover` | a move out of a team | the mover's document from a fresh GET, listing them as the team's owner with an owner count of 1 (decision 0043) |
 
+Each reads the mode once, first, so a switch never splits an act: at `off` it
+checks nothing, and a mode this process never read counts as `enforce`.
+
 | Act (its name in the logs) | Hook | Parties |
 |---|---|---|
 | `device.delete`, `device.recover`, `device.purge` | `RequireFresh` | the owner, `IfStale` (`device.purge` is an owner's purge at once, [devices](devices.md#purging-at-once)) |
 | `device.stop` by a person | `RequireFresh` | the person, `IfStale` (an API key's stop is never gated) |
+| `device.start` of a paused number by a person | `RequireFresh` | the person, `IfStale` (a sync now and an API key's resume are never gated); the number is read again after it |
 | `pair` | `RequireFresh` | the person `IfStale`, each other account the pairing's grants give the key to `Always` (a key's pairing is never gated) |
-| `device.transfer.preview` | `RequireFresh` | the mover, `Stored` |
+| `device.transfer.preview` | `RequireFresh` | the mover, `Stored`; at `enforce`, `IfStale` |
 | `device.transfer` | `RequireMover` | the mover, once the preview finds the move possible |
-| a person's sends and group administration (every frame that needs Send but `calls.list`, and `group.create`, `group.participants.update`, `group.leave`, `group.join`) | `RequireFresh` | the person, `Stored`, in the background |
-| `mcp.send` | `RequireFresh` | the consenting person, `Stored`, in the background |
+| a person's sends and group administration (every frame that needs Send but `calls.list`, and `group.create`, `group.participants.update`, `group.leave`, `group.join`) | `RequireFresh` | the person, `Stored`, in the background; at `enforce`, `IfStale` before the act, but `call.reject`, `call.hangup` and `call.media` are not gated and `chat.presence` stays `Stored` |
+| `mcp.send` | `RequireFresh` | the consenting person, `Stored`, in the background; at `enforce`, `IfStale` before the ledger, a reference already recorded answering its record first |
 | `grant.add` | `RequireWidening` | the actor `IfStale`, a person recipient `Always` |
 | `apikeys.create` | `RequireWidening` | the actor, `IfStale` |
 | `permission.raise` | `RequireWidening` | the actor and the recipient, `IfStale`, when a flag goes from false to true |
@@ -553,15 +557,16 @@ transaction):
 | `grant.revoke`, `permission.withhold_read` | `RequireBackups` | the number's other key holders |
 | the console's `item.sync_stop`, `item.sync_resume`, `item.relink` | `RequireFresh` | the actor, `IfStale` (the relink as the socket's relink asks `freshPairing`) |
 | the console's `item.flags_raise` | `RequireWidening` | the actor and the target, `IfStale` (a target not active locally is `not_found` before it) |
-| the console's `mcp.send_resume` | `RequireFresh` | the actor, `IfStale` |
-| the console's `mcp.switch_on` | `RequireWidening` | the actor, `IfStale` (it widens what assistants read) |
+| `mcp.send_resume`, the platform console's and Wappie's own | `RequireFresh` | the actor, `IfStale` (a pause is never gated) |
+| `mcp.switch_on`, the platform console's, and Wappie's own change that turns a switch on | `RequireWidening` | the actor, `IfStale` (it widens what assistants read) |
 | the console's `item.flags_drop` of read, `item.access_remove` | `RequireBackups` | the number's other key holders, when the target reads the number or holds its key |
 
 - **Parties.** Only a member of the workspace who is a person counts: a
   service identity, a membership with a deadline or a connection's account
   is left out before any read or call. A party with no sub, a stale
-  `Stored` party, a party whose GET got no document, and a document that is
-  not active make the verdict a refusal.
+  `Stored` party, a party whose GET got no document, and a document, stored
+  or a GET's, that is not active or does not list the team make the verdict
+  a refusal.
 - **Calls.** An act's GETs run at once, at most 4 in flight, within one
   5-second bound, and each first takes a token from the process's budget
   (10 a second, bursts of 20) and its workspace's (5 a second, bursts of
@@ -570,25 +575,38 @@ transaction):
   calls a second, 40 in a second that starts with the budget full, under
   the platform's 50 for all of an app's calls, sign-ins and the feed
   included.
-- **The hot paths** never wait: a send's or a group act's check runs in
-  the background on the stored freshness, at most once a minute per
-  session, act and number (per connection and number for `mcp.send`). Two
-  bounds, each per process, keep them few: at most 16 at once for the
-  socket's sends and group acts, and 16 at once for `mcp.send`; the rest
-  are skipped. They make no contract call.
+- **At enforce the acts of one stale person share their GET** (`IfStale`):
+  those at once wait for the one in flight, so twenty sends cost one call;
+  and after a GET that got no document they are refused for the same reason
+  for 10 seconds, with no call. An `Always` party neither shares a GET nor
+  skips one. A `throttled` GET is not remembered, nor one that ran out of
+  time after it waited for its token.
+- **The hot paths**, below enforce, never wait: a send's or a group act's
+  check runs in the background on the stored freshness, at most once a
+  minute per session, act and number (per connection and number for
+  `mcp.send`). Two bounds, each per process, keep them few: at most 16 at
+  once for the socket's sends and group acts, and 16 at once for `mcp.send`;
+  the rest are skipped. They make no contract call. At enforce each waits
+  for its verdict instead: a fresh person's costs no call.
 - **The step-up's GET.** After a step-up at id., a stale person's document
   is asked for, so an act right after it finds them fresh; its failure
   changes nothing.
 - **At observe nothing is refused** (the owner's decision, 2026-10-14): a
   verdict is logged WARN "freshness: would refuse" (act, workspace, user,
   sub, reason: `no_sub`, `account_disabled`, `account_closed`,
-  `refused:<code>`, `unverified`, `unavailable`, `throttled`, `not_stored`,
-  or `no_confirmed_backup` with each holder's), a `Stored` party's
-  staleness INFO "freshness: stale at act", a mover's verdict WARN
-  "transfer: would refuse" (`no_document`, `not_a_member`, `role_<role>`,
-  `owners_<n>`), and the act goes on, a failure to read included. Enforce
-  answers a refusal with `memberships_unconfirmed` (503 over HTTP, with
-  `Retry-After: 60`; the socket's error code) and changes nothing.
+  `not_a_member`, `refused:<code>`, `unverified`, `unavailable`,
+  `throttled`, `not_stored`, or `no_confirmed_backup` with each holder's), a
+  `Stored` party's staleness INFO "freshness: stale at act", a mover's
+  verdict WARN "transfer: would refuse" (`no_document`, `not_a_member`,
+  `role_<role>`, `owners_<n>`), and the act goes on, a failure to read
+  included.
+- **At enforce a refusal** changes nothing and is answered
+  `memberships_unconfirmed` (503 over HTTP, with `Retry-After: 60`; the
+  socket's error code). A connection's signed send answers 409
+  `memberships_unconfirmed`, which the reader reads as not sent: it has no
+  ledger row and spends no limit. A mover the document lists as an admin or
+  a member is answered `owner_only`, and one who is not the only owner
+  `conflict`.
 - The local sole-owner check of a move, and every other refusal of
   Wappie's own, decide as before ([moving a number](device-personal-transfer.md)).
 
@@ -1463,7 +1481,53 @@ invitation there would add someone the platform does not know.
   ([rolling back below 0051](deployment.md#rolling-back-below-0051)).
 - Personal workspaces and teams no document names are unchanged.
 - `contract status` prints the pending person invitations of each team
-  here, `open` or `paused (a platform team)`.
+  here, `open` or `paused (a platform team)`: how each stands below
+  `enforce`. At `enforce` every one of them is refused, whatever it prints.
+- At `enforce` the answer is `managed_elsewhere` instead, in every
+  workspace ([below](#members-names-and-workspaces-at-enforce)).
+
+## Members, names and workspaces at enforce
+
+With the mode at `enforce` the platform decides who is in a workspace it
+names, their roles and its name, so these acts answer
+`409 managed_elsewhere` ("The Happie Co's console manages this workspace's
+name, people and invitations; make this change there"). Nothing is written,
+no code is spent and no step-up is asked. At `off` and `observe` none of
+this binds.
+
+- **In a workspace a document names** (a `contract_workspaces` row, team or
+  personal), for every account: a person's role or status
+  (`PUT /v1/auth/workspaces/members/{id}`, one that changes nothing
+  included), a person's removal, either with `strand_deleted` whoever it
+  names, and the workspace's name and avatar
+  (`PUT /v1/auth/workspaces/current`). The members list answers with no
+  `strand_override`. In a workspace no document names these work as before,
+  for clean-up.
+- **In every workspace, named or not:** issuing, regenerating or revealing
+  a person's invitation, accepting one, an invited sign-up, and creating a
+  workspace (`POST /v1/auth/workspaces`). A pending code stays unspent and
+  can still be revoked.
+- **The operator's commands:** `whatserverd invite` for a person ("invite:
+  people join through The Happie Co's console (a service invitation still
+  works: -role service)") and `whatserverd bootstrap` ("bootstrap:
+  workspaces come from The Happie Co while the contract is at enforce;
+  create it there"), which also refuses when it cannot read the mode.
+- **Service accounts stay Wappie's:** they are invited, registered,
+  disabled and removed as before. So are numbers and their permissions, and
+  a person's own profile.
+- **`GET /v1/auth/workspaces`** says `"managed": true` for each workspace
+  the first point covers. The member is absent otherwise, in every other
+  mode too.
+- **The mode is read under the workspace's lock**, so a change that races
+  the switch is either refused or committed before the first pass over that
+  workspace, which corrects the members, their roles and a team's name. The
+  documents carry no avatar and no personal workspace's name to apply, so
+  one of those saved in that moment stays.
+
+Back at `observe` all of it works again, but person invitations into
+recorded teams, which are `invitations_paused` as before. In the hosted
+build a platform account's own new workspaces and person invitations answer
+`managed_elsewhere` in every mode (DS53 in [decisions](decisions.md)).
 
 ## The owners' acts
 
@@ -1473,8 +1537,10 @@ events above (spec 9.1):
 - **The strand override** ([workspaces](workspaces.md#phase-2-membership-management-and-live-revocation)):
   an owner may remove or disable the last key holder of a deleted number
   anyway (`strand_deleted`), only where the platform mails the other
-  owners: while the contract is on, in a recorded team that is not closed.
-  Anywhere else the flag changes nothing. Each number stranded writes an
+  owners: at `observe`, in a recorded team that is not closed. At `enforce`
+  it is `managed_elsewhere` in every recorded workspace
+  ([above](#members-names-and-workspaces-at-enforce)). Anywhere else the
+  flag changes nothing. Each number stranded writes an
   `item.stranded` event and the other owners' `number_stranded` notice.
 - **A move to Personal** stays the team's only owner's, when nobody else
   has access to the number (decision 0043). Its `item.moved_out` mails the
@@ -2028,19 +2094,171 @@ SHARE`, behind a purge's `FOR UPDATE`), then its `item_events` rows in
 
 ## What enforce adds
 
-Nothing below ships in this release:
+The engine that applies the documents is in the code (`internal/store`,
+DS61 in [decisions](decisions.md)), and nothing calls it yet: no pass
+runs it, no command switches to enforce, and every apply refuses in any
+other mode with nothing written.
 
-- applying the documents: memberships and roles, a removal (a stranding
-  one held until the platform's generation is confirmed), a disable
-  (suspend, keys kept), a session or credential revocation, a team's closure
-  and rename, an account's closing;
-- `409 managed_elsewhere` for member changes, accept-invite and the
-  last-owner checks in platform teams, in place of `invitations_paused`.
-  A platform account's workspace creation and person invitations already
-  answer it in the hosted build (DS53 in [decisions](decisions.md)), in
-  every mode;
-- the freshness refusals made binding, the hot paths given a synchronous
-  GET, and the mover's owner count of 1 checked beside the local one;
+### Applying the documents
+
+What a stored document of the current generation says of one person is
+made so in one transaction per account:
+
+- a team it lists that Wappie lacks is created, with the platform's id and
+  name; the person is in each listed team with the document's role, active.
+  A demotion ends their sessions there and expires the invitations they
+  made, the last owner's too;
+- their membership in a recorded workspace it does not list goes, with
+  every effect of a removal and their saved AI keys there; for a closed
+  account, in every team. Never their personal workspace, a service
+  account's place or a membership with a deadline;
+- a team's name follows the document at the highest `wversion`, and its
+  closure suspends it; open again it is active only if the contract
+  suspended it. A personal workspace is never renamed. The document that
+  raised a team's `wversion` may be replaced before it is applied: while
+  the documents that list the team are all older, `applied_wversion` stays
+  at theirs and the team stays pending, so the name is not lost.
+
+Nothing is applied from an absence: no document, one of another
+generation, or one that does not name exactly one personal workspace,
+first, changes nobody. No freshness is asked: a stored removal applies
+however old it is.
+
+A document applies whole but for what must wait, which
+`contract_accounts.apply_held` names and the next pass takes again:
+
+| `apply_held` | What waits |
+|---|---|
+| `workspace_moving` | the change in a workspace a number is moving out of |
+| `workspace_busy` | the change in a workspace whose row another transaction keeps |
+| `return_unsettled` | the return of a held person in a generation that is not settled |
+| `no_tenant` | a listed team with no workspace here yet |
+| `enable_unproven` | an account the document makes active without the disable Wappie saw |
+| `personal_mismatch` | the personal workspace, when the document names another than the local one |
+
+An apply holds the contract's state while it runs, and storing a document
+waits for it, so its waits are short: 500 milliseconds for a workspace's
+row, then it does without that workspace; 2 seconds for any other lock and
+10 seconds in all, then it writes nothing and the next pass tries again. An
+operator's command waits 5 seconds for a lock.
+
+### Suspension, recovery and closing
+
+- **`status` other than `active`** disables the person as the contract's
+  (`users.disabled_by`). Every session, API key, assistant, AI connection
+  and pending invitation of theirs ends, in every workspace. Memberships,
+  flags and key envelopes stay: they still count as a holder of their
+  numbers, and nothing is held for a suspension.
+- **`active`** enables the person only if the contract disabled them, and
+  only when the document carries the latest `disabled_at` Wappie saw or a
+  later one: one of a platform restored to before the disable has none, and
+  waits (`enable_unproven`). Nothing that ended comes back. An operator's
+  own disable is never lifted. A disable and an enable between two passes
+  still end what the person began or made before that disable.
+- **`sessions_revoked_at`** ends each session whose family began before it,
+  and nothing else.
+- **`credentials_revoked_at`** (a recovery) ends, beside that, what the
+  person made before it: API keys, assistants, AI connections (reason
+  `credentials_revoked`), saved AI keys, pending invitations, and the
+  standing service accounts they invited. Something made after it counts
+  too when a session of theirs from before it was alive in that workspace
+  then: such a session goes on making things until the recovery is applied.
+  Who invited a service account is kept for as long as the account
+  (`contract_service_inviters`), and not only while its invitation is.
+- **`closed`** suspends the person, takes them out of every team and
+  records the closing once (`contract_closings`). Nothing else happens to
+  it in this release: their personal workspace, its numbers and the person
+  stay. Any other status deletes the record.
+
+In a workspace the pass had to leave (`workspace_busy`,
+`workspace_moving`), sessions and API keys end all the same, a
+connection's key included; only a key whose row another transaction holds
+at that moment, as a move does with those of its person, waits too. The
+rest waits, and the revocation time is not marked applied until all of it
+is done.
+
+A person removed by the console keeps their saved AI keys there. When a
+document puts them back, those made before the latest
+`credentials_revoked_at` end with the return, as a recovery's.
+
+**A service account a recovery stops** loses every API key acting as it.
+It is then removed, unless it holds the key of a number and epoch, a
+deleted number's too, that no active person holds with Read. Such a one is
+**kept**: a member with its key envelopes and Read alone, no key and no way
+to get one, and no new number (`contract_kept_services`). It counts in the
+item's `other_backups`, but not for Wappie's own refusals: nobody opens
+anything with it, so the last person beside it is the number's last reader
+(`last_device_reader`). Nothing removes it by itself, and the console
+cannot either: a removal, a disable, a revoked key and any change of its
+flags answer 409 `service_kept` (`conflict` on the socket). An operator
+ends it, and is refused while a key it keeps has no active person. A row
+that says one has it proves nothing, so a person first opens an old message
+of each number.
+
+**The recovery's notice.** What a recovery ended is stored for its person,
+in counts only (`contract_person_notices`, kind `credentials_revoked`):
+sessions, API keys (the stopped service accounts' included), assistants,
+AI connections, saved AI keys, service accounts removed and kept, and
+invitations. A recovery that ended nothing stores none. One not seen yet
+takes the next one's counts, and its version rises. It is **stored and not
+sent**: the person's document does not carry it, or say it is missing.
+Housekeeping deletes it 30 days after it was seen.
+
+**Orphans.** A sweep revokes the API keys acting as a service account with
+no membership in the workspace (`orphan_service`), and deletes the key
+envelopes and empties the saved AI keys it still has there, one workspace
+at a time. It never touches a person, nor an account that nothing shows to
+be a service. The envelopes of a number, deleted or not, that no active
+person holds with Read stay, and each sweep reports how many numbers they
+are (`orphan_last_key`), for an operator.
+
+An operator can lift a suspension, whoever made it, or make a document's
+their own so that no document lifts it; the same of a closed team. At
+enforce a lift is refused while the document still asks for the
+suspension.
+
+### Held removals
+
+A removal is never refused for what it leaves behind. The person goes at
+once, and their key envelopes and flags in the workspace are kept aside,
+sealed, in a hold (`contract_holds`), when:
+
+- a number, live or deleted, would be left with no person able to read it
+  (`strands`): a service account's key is no person's;
+- the team would have no active owner (`last_owner`);
+- the generation is not settled (`unsettled`): not confirmed, or its dry
+  run not read by an operator. An operator's own removal never is.
+
+A held person is not a member, reader, key holder or backup anywhere, and
+no other way in works while the hold is open. The numbers go on capturing.
+For each number stranded, `item.stranded` is recorded with the removal,
+once, by the app, with no cause; the team's other active owners get a
+`number_stranded` notice of a deleted one. A hold's end sends nothing.
+
+A hold ends as:
+
+- `returned`: a settled document lists the person again, or an operator
+  lifts it. Every envelope and flag is back as it was. At enforce a lift
+  needs the document to list the person, and gives its role; at `observe`
+  and `off` it gives back the role they had;
+- `released`: an operator deletes the keys for good. It needs a confirmed
+  generation (at enforce, a settled one), a signed answer of the platform
+  newer than the hold and at most 5 minutes old that is the stored document
+  and leaves the person out, and the right count of the numbers that become
+  unreadable. A live number nobody can read any more, and whose current key
+  no other open hold keeps, stops, with the cause `no_reader`;
+- `gone`: no key was left to keep. The pass ends such a hold by itself once
+  the generation is settled, but never the last owner's.
+
+Nothing deletes a held key by itself, but its number's purge: another
+person's row for the key proves nothing. An ended hold's row, ids and
+counts only, is deleted after 13 months. Each command that changed
+something records who ran it (`contract_operator_acts`).
+
+### Not in this release
+
+- a closed account's confirmation, and the purge of its personal workspace;
+- the recovery's notice in the person's document;
 - the reconciliation of the pilot's team and the retirement of the teams no
   document names.
 
@@ -2058,9 +2276,11 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | call timeout | 15 seconds | the kit's bound on every other call |
 | feed grace | 15 seconds | the kit's bound on a long-poll, past its wait |
 | peer checks | 1 minute | a socket that failed its peer checks gets no request |
-| hot path | 1 minute | a send's or a group act's background check, at most once per session, act and number (per connection and number for `mcp.send`) |
+| hot path | 1 minute | below enforce, a send's or a group act's background check, at most once per session, act and number (per connection and number for `mcp.send`) |
 | hot path bound | 5 seconds | one such background check, which reads the stored freshness only |
 | mode cache | 5 seconds | how long a process trusts the mode it read; past it, only while the read fails |
+| stale retry | 10 seconds | at enforce, a stale person's acts after a GET that got no document, refused with no call |
+| shared GET | 30 seconds | at enforce, a GET a stale person's acts share, its document's storing included |
 | pace | 100 milliseconds | between two of the leader's calls, whichever they are: the round's PUTs, the sweep's DELETEs and the senders' calls take turns |
 | orphan | 15 minutes | a subscription of a sub Wappie does not hold, before the sweep |
 | sweep | 5 minutes | how often the sweep runs |

@@ -244,6 +244,9 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 				"settings: off with it",
 				"invite: this team's people join through The Happie Co; person invitations are paused here " +
 					"until Wappie applies the platform's members (a service invitation still works: -role service)",
+				"The Happie Co's console manages this workspace's name, people and invitations; make this change there",
+				"invite: people join through The Happie Co's console (a service invitation still works: -role service)",
+				"bootstrap: workspaces come from The Happie Co while the contract is at enforce; create it there",
 			},
 			"contract-events.md": {
 				"contract: an event's actor has no platform sub; it is sent with actor null",
@@ -264,7 +267,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			},
 			"accounts-workspaces.md": {
 				"people join this team through The Happie Co; person invitations are paused here until Wappie applies the platform's members",
-				"The Happie Co's console manages this account's workspaces and members; create workspaces and invite people there",
+				"The Happie Co's console manages this workspace's name, people and invitations; make this change there",
 			},
 		} {
 			for _, line := range lines {
@@ -506,6 +509,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		codeSays(`http.StatusServiceUnavailable, "memberships_unconfirmed"`)
 		codeSays(`"memberships_unconfirmed"`)
 		says("contract.md", "`memberships_unconfirmed` (503 over HTTP, with `Retry-After: 60`")
+		codeSays(`http.StatusConflict, "memberships_unconfirmed"`)
+		says("contract.md", "409 `memberships_unconfirmed`")
 		codeSays(`Set("Retry-After", "60")`)
 		codeSays(`Set("Retry-After", "2")`)
 		says("workspaces.md", "`503 workspace_busy` with `Retry-After: 2`")
@@ -696,8 +701,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		for _, c := range []string{`"account_" + st.Status`, `"refused:" + RefusalCode(err)`, `"role_" + w.Role`, `fmt.Sprintf("owners_%d", n)`} {
 			codeSays(c)
 		}
-		says("contract.md", "reason: `no_sub`, `account_"+kc.AccountDisabled+"`, `account_"+kc.AccountClosed+"`, `refused:<code>`, "+
-			"`unverified`, `unavailable`, `throttled`, `not_stored`, or `no_confirmed_backup` with each holder's)")
+		says("contract.md", "reason: `no_sub`, `account_"+kc.AccountDisabled+"`, `account_"+kc.AccountClosed+"`, `not_a_member`, "+
+			"`refused:<code>`, `unverified`, `unavailable`, `throttled`, `not_stored`, or `no_confirmed_backup` with each holder's)")
 		says("contract.md", `"transfer: would refuse" (`+"`no_document`, `not_a_member`, `role_<role>`, `owners_<n>`)")
 		codeSays(`"contract: sign-in would refuse", "sub", sub, "reason", "stale"`)
 		says("contract.md", "`account_"+kc.AccountDisabled+"`, `account_"+kc.AccountClosed+"` or `stale`), and the sign-in goes on")
@@ -1043,7 +1048,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 		// The rows the membership package checks (TestContractTimingsMatchTheDocs,
 		// which lists these as checked here), and wsapi's and mcpauth's.
-		elsewhere := []string{"call bound", "mode cache", "pace", "sweep", "round", "leader retry", "peer checks",
+		elsewhere := []string{"call bound", "mode cache", "stale retry", "shared GET", "pace", "sweep", "round", "leader retry", "peer checks",
 			"feed backoff", "feed silent", "warn", "round failing", "debounce", "snapshot", "snapshot backoff", "labels",
 			"event backoff", "event scan", "load retry", "load retry for", "load retry late", "hot path", "hot path bound",
 			"command long-poll", "command backoff", "reset floor", "section debounce", "connection debounce", "section",

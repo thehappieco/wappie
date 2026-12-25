@@ -505,6 +505,43 @@ func TestGrantingAndRevoking(t *testing.T) {
 	}
 }
 
+// A service account kept only for its keys takes no key and no grant, and
+// loses none, with an answer that says so.
+func TestKeptServiceIsRefusedOnTheSocket(t *testing.T) {
+	c := newConsole(t)
+	token := c.account(t, "owner@acme.test", "owner")
+	reader := c.accountID(t, "reader@acme.test", "member")
+	account, err := c.users.CreateService(t.Context(), c.tenant, "erp-sync", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := account.ID
+	dev := c.deviceWithKey(t, "phone")
+	number := uuid.MustParse(dev)
+	keys := store.NewKeys(c.pool)
+	fingerprint := grantFingerprint(t, keys, c.tenant, number, 1)
+	for _, who := range []uuid.UUID{reader, service} {
+		if err := keys.PutGrant(t.Context(), store.Grant{TenantID: c.tenant, DeviceID: number, UserID: who, Epoch: 1,
+			SealedDSK: []byte("sealed"), Fingerprint: fingerprint}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.pool.Exec(t.Context(), `INSERT INTO contract_kept_services (tenant_id, user_id, sub) VALUES ($1, $2, $3)`,
+		c.tenant, service, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range map[string]wsapi.Frame{
+		"a revoke": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeGrantRevoke, wsapi.GrantRevoke{DeviceID: dev, UserID: service.String()}),
+		"a grant": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeGrantAdd, wsapi.GrantRequest{
+			DeviceID: dev, UserID: service.String(), Epoch: 1, SealedDSK: []byte("sealed"), Fingerprint: fingerprint}),
+		"a key": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeKeyCreate, wsapi.APIKeyRequest{Name: "erp", Scope: "read", ActsAs: service.String()}),
+	} {
+		if e := wantError(t, f, wsapi.ErrCodeConflict); !strings.Contains(e.Message, "kept only for the keys") {
+			t.Errorf("%s: %q", name, e.Message)
+		}
+	}
+}
+
 func TestAnAPIKeyCannotGrant(t *testing.T) {
 	c := newConsole(t)
 	other := c.accountID(t, "reader@acme.test", "member")

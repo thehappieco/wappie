@@ -207,7 +207,7 @@ func TestMCPSendResumeFreshness(t *testing.T) {
 	on := w.executorOf(t, store.SettingsOn, &membershiptest.Logs{})
 	on.cfg.Assistants = mcpOn()
 	on.setAssistants(ctx, store.AssistantsOn)
-	w.members.Enforce = true
+	w.enforce(t)
 	var id uuid.UUID
 	w.inTenant(t, w.team, func(tx pgx.Tx) error {
 		service := uuid.New()
@@ -255,6 +255,7 @@ func TestMCPSendResumeFreshness(t *testing.T) {
 	paused("after the refused resume", true)
 
 	w.fake.SetDown(false)
+	w.later(staleRetry)
 	before := asked.of(w.sub)
 	w.judge(t, "a resume, the actor confirmed", on, act(kc.OpMCPSendResume, mcpResume), "")
 	paused("after the resume", false)

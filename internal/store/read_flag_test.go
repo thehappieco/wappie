@@ -24,8 +24,10 @@ import (
 // touching a flag (a move to Personal), or deletes whole rows after the
 // person's connections ended (a member disabled or removed, a
 // connection's account removed, the others' rows on a move to Personal).
-// A new path that clears the flag must end the connections too, and
-// change this test.
+// One insert gives the flag as it was: a held removal's return (DS61), into
+// no row, for a person whose connections there the removal ended. A new
+// path that clears the flag must end the connections too, and change this
+// test.
 //
 // It reads every string literal of the module's Go code, as the Go
 // scanner reads them, and every migration statement. A statement whose
@@ -84,6 +86,7 @@ func TestReadFlagClearedOnlyBySetDevicePermission(t *testing.T) {
 
 	write := regexp.MustCompile(`(?is)\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+device_permissions\b`)
 	setsRead := regexp.MustCompile(`(?i)\bcan_read\s*=`)
+	returns := regexp.MustCompile(`(?is)\bFROM\s+contract_held_permissions\s+WHERE\s+hold_id\s*=\s*\$1\s+ON\s+CONFLICT\s+DO\s+NOTHING\s*$`)
 	moves := regexp.MustCompile(`(?is)^\s*UPDATE\s+device_permissions\s+SET\s+tenant_id\s*=\s*\$\d+\s+WHERE\s+device_id\s*=\s*\$\d+\s*$`)
 	values := regexp.MustCompile(`(?is)INSERT\s+INTO\s+device_permissions\s*\(([^)]*)\)\s*VALUES\s*\(([^)]*)\)`)
 	selects := regexp.MustCompile(`(?is)INSERT\s+INTO\s+device_permissions\s*\(([^)]*)\)\s*SELECT\s+(?:DISTINCT\s+)?(.*?)\s+FROM\b`)
@@ -112,6 +115,9 @@ func TestReadFlagClearedOnlyBySetDevicePermission(t *testing.T) {
 			// true, or a new row without it, and never changes a row.
 			if regexp.MustCompile(`(?i)DO\s+UPDATE`).MatchString(sql) {
 				t.Errorf("%s upserts device_permissions: %s", base, sql)
+			}
+			if base == "contract_holds.go" && returns.MatchString(sql) {
+				continue
 			}
 			forms := values.FindAllStringSubmatch(sql, -1)
 			forms = append(forms, selects.FindAllStringSubmatch(sql, -1)...)

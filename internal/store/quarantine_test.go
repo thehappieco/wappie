@@ -818,6 +818,12 @@ func TestQuarantineScopeHasOneDoor(t *testing.T) {
 		// The owner's purge now (acts-pilot): a deleted number's date moved
 		// earlier, read and written while its recovery is open, as Recover does.
 		"Devices.PurgeNow": true,
+		// The holds (DS61): the event of a deleted number a removal leaves
+		// with nobody able to read it, and the keys of one given back.
+		"strandByAppTx": true, "readmitTx": true,
+		// A service account kept for its keys has Read alone on a deleted
+		// number too.
+		"keepServiceTx": true,
 	}
 	const guc = "app.device_quarantine"
 	var found []string

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"whatserver2/internal/mcpview"
+	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 )
 
@@ -247,6 +248,27 @@ func (h *Handler) mountWorkspaceSwitches(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/mcp/workspace", h.workspaceSwitches)
 }
 
+// freshSwitches asks the freshness hook before an owner's change that turns
+// a switch on, which widens what assistants read; one that turns none on
+// asks nothing, and nor does a caller who is no owner, whom the store
+// refuses. A switch never set is not on, whatever the server's default, and
+// when the switches cannot be read each one asked for counts as turned on.
+// False when it is refused, which is answered.
+func (h *Handler) freshSwitches(ctx context.Context, w http.ResponseWriter, user store.User, req switchesBody) bool {
+	if h.Membership == nil || user.Role != "owner" {
+		return true
+	}
+	was, err := h.Connections.WorkspaceSwitchesOf(ctx, user.TenantID)
+	if err != nil {
+		was = store.AssistantSwitches{}
+	}
+	turnsOn := func(was, now *bool) bool { return *now && (was == nil || !*was) }
+	if !turnsOn(was.Text, req.Text) && !turnsOn(was.Media, req.Media) && !turnsOn(was.Send, req.Send) && !turnsOn(was.AI, req.AI) {
+		return true
+	}
+	return h.fresh(ctx, w, actSwitchOn, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale})
+}
+
 // workspaceSwitches shows the session's workspace's switches to any member,
 // and lets its owner change them. Turning text off stops every assistant's
 // text in the workspace within the readers' minute; the consents survive,
@@ -275,6 +297,9 @@ func (h *Handler) workspaceSwitches(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Text == nil || req.Media == nil || req.Send == nil || req.AI == nil {
 			fail(w, http.StatusBadRequest, "bad_request", "text, media, send and ai must each be true or false")
+			return
+		}
+		if !h.freshSwitches(ctx, w, user, req) {
 			return
 		}
 		a, err = h.Connections.SetWorkspaceSwitches(ctx, tenant, user.ID, *req.Text, *req.Media, *req.Send, *req.AI)

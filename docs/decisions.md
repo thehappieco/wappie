@@ -3322,8 +3322,8 @@ The rule, in core:
   account is the platform's and nothing changes. It does not depend on the
   contract's mode.
 - `POST /v1/auth/workspaces` answers `409 managed_elsewhere` ("The Happie
-  Co's console manages this account's workspaces and members; create
-  workspaces and invite people there") before anything is read or written.
+  Co's console manages this workspace's name, people and invitations; make
+  this change there") before anything is read or written.
 - `POST /v1/auth/workspaces/invites` for a person (owner, admin or member)
   answers the same, and so does `POST .../invites/{id}/regenerate` of a
   person's invitation, which would issue a new code; the old code is not
@@ -3546,3 +3546,91 @@ Tests: `TestJudgeTable`, `TestCheckTable` (unchanged),
 `TestNumbersCanRelink`, `TestRelinkResultsValidate`, and the vectors of
 `wire-pairing.json` and `wire-v011.json` (`TestPairingVectors`,
 `TestV011Vectors`).
+
+## Membership at enforce
+
+**DS61. The engine and the hold.** At enforce the tables say what the
+stored documents say (`contract_apply.go`), and nothing is refused on the
+platform's behalf: a removal applies at once, whatever it leaves behind.
+
+*What a removal would destroy is held.* Wappie cannot remake a key. When a
+removal would leave a number with no person able to read it, or a team with
+no active owner, or comes from a generation that is not settled, the
+person's envelopes and flags are copied into the hold in the removal's own
+transaction, and the live rows go. All of them, whoever else can read the
+number, so a wrong removal is undone whole. The rows are their own tables,
+not a mark on the live ones, so no query that decides who reads a number
+can count a held person by mistake; `TestHoldTablesHaveOneReader` keeps
+them to one file.
+
+*Settled* is a confirmed generation whose own dry run an operator read. A
+platform restored from an old backup starts a new generation: until both,
+every removal is held and nobody held comes back.
+
+*Nothing that destroys a key runs by itself.* Another person's grant is a
+row, and a row of random bytes looks the same, so no pass ends a hold that
+keeps a key. A release is an operator's, and stands on a signed answer
+newer than the hold. That answer must be of the stored document's version
+too: an older one that agreed with the document of its day says nothing of
+the one a feed page stored since.
+
+*A suspension keeps, a recovery replaces.* A suspended person may come
+back tomorrow, so what cannot be remade stays (memberships, flags, key
+envelopes) and what can be used against them ends. Their pending
+invitations end too: a code from before would let its holder in after the
+enable. An enable must carry the disable it ends. The disable's time is
+the one thing a restored platform cannot have, so a document without it is
+an old one, and waits for an operator.
+
+*What a recovery ends* is what somebody with the person's old session could
+have made. Its time alone would miss a key made between the recovery and
+the pass that applies it, so whatever an old session was alive to make
+counts as well, for as long as its row is kept. The apply asks for the
+workspace of each such session before it ends it: an act that makes a
+credential takes that row first and then looks at its session, so either
+the credential is seen or the session is gone. In a workspace that could
+not be had, sessions and API keys end anyway, and the time stays pending. The
+one exception is a key whose row another transaction holds: a move writes
+those of its person early and keeps them to its commit, so there the apply
+skips a held row rather than wait, and the next pass ends it. For the same
+reason it locks the person's row `FOR NO KEY UPDATE`: the move's last rows
+name the person, and only a stronger lock would wait for them.
+The inviter of a service account is its own row, since housekeeping
+deletes the invitation after 30 days and a recovery may come years later.
+
+*A kept service account.* When a recovery stops a service account that
+alone reads a number, removing it would destroy the history, and leaving
+it would leave the intruder's way in. So it stays with its envelopes and
+Read, and with no API key: a trigger refuses one (WS004), so no path that
+issues or renews a key has to remember. No pass ends it, as none ends a
+hold that keeps a key, and no act of the console does: another holder's row
+does not prove that they have the key. Nor is it a backup in Wappie's own
+last-reader refusals, which would then let the last person go. The database's
+`sole_key_holders` still counts it, as the snapshot's `other_backups` does.
+The orphan sweep stops at the same line: it revokes an orphan's API keys at
+once, and leaves the envelopes of a number that no person reads.
+
+*The notice is written before it can be sent.* The wire refuses a code it
+does not know, so the recovery's notice is stored from the first enforce,
+apart from the numbers' notices, and `PersonOf` says nothing of it. It has
+its own table because a number's notice has a workspace, a number
+and a membership, and this has none.
+
+*Locks.* `contract_state` shared, the account's row, the workspaces'
+records, their `tenants` rows, the passkey lock, the person, the holds,
+the rows, `contract_sections`. An apply first looks at what it would write
+and locks only those workspaces: one that changes nothing in the owner's
+personal workspace never waits there. A move holds two workspaces' rows
+for up to two minutes, so a workspace that is moving, or whose row is not
+free within half a second, is left for the next pass and the rest of the
+document applies. `contract_state`'s own wait is under the limit too. A
+credential or a sign-in holds `tenants` and then asks for the person's
+row, the other way round from the apply; the half second is what ends that
+wait before a deadlock does.
+
+*Stored before 0057.* A document with no personal workspace, two, or one
+that is not first is refused now, and one still stored is no document: it
+neither removes anybody nor stays pending.
+
+Tests: `contract_apply_test.go`, `contract_apply_account_test.go`,
+`contract_holds_test.go` and `contract_apply_race_test.go` in `internal/store`.

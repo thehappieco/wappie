@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,19 +24,24 @@ import (
 // transaction, never inside one: an act on a team's number RequireFresh, an
 // act that widens access RequireWidening, an act that narrows who holds a
 // number's key RequireBackups (the minute rule), and a move out of a team
-// RequireMover. Release B only logs their verdicts (DB4; the owner's 15.1):
-// nothing is refused before enforce.
+// RequireMover. At off they do nothing, at observe they only log their
+// verdicts (DB4; the owner's 15.1), and at enforce a refusal is returned.
+// Each reads the mode once, first: one act never sees two.
 
-// ErrMembershipsUnconfirmed is RequireFresh's refusal with Enforce:
-// a party's memberships could not be confirmed with the platform
-// (memberships_unconfirmed). Release B never returns it (DB4).
+// ErrMembershipsUnconfirmed is a hook's refusal at enforce: a party's
+// memberships could not be confirmed with the platform
+// (memberships_unconfirmed). No other mode returns it, but a state never
+// read counts as enforce.
 var ErrMembershipsUnconfirmed = errors.New("membership: the memberships could not be confirmed with the platform")
 
-// ErrNotTheOnlyOwner is RequireMover's refusal with Enforce: the
-// platform's document does not list the mover as the team's only owner
-// (decision 0043, which the local sole-owner check holds today). Release B
-// never returns it (DB5).
+// ErrNotTheOnlyOwner is RequireMover's refusal at enforce: the platform's
+// document does not list the mover in the team, or lists another owner
+// beside them (decision 0043, which the local sole-owner check holds too).
 var ErrNotTheOnlyOwner = errors.New("membership: the platform does not list the mover as the team's only owner")
+
+// ErrMoverNotOwner is RequireMover's refusal at enforce of a mover the
+// platform's document lists as the team's admin or member (owner_only).
+var ErrMoverNotOwner = errors.New("membership: the platform does not list the mover as the team's owner")
 
 // Freshness is what a gated act asks (wsapi, authapi, mcpauth; the plan's
 // 4.12).
@@ -53,6 +59,9 @@ type Freshness interface {
 	RequireBackups(ctx context.Context, act string, tenant, device, losing uuid.UUID) (Verdict, error)
 	// RequireMover: moving a number out of a team, by actor.
 	RequireMover(ctx context.Context, tenant, actor uuid.UUID) (Verdict, error)
+	// Binding reports whether refusals bind now (enforce): a hot path then
+	// waits for its verdict, and otherwise checks in the background.
+	Binding(ctx context.Context) bool
 }
 
 var _ Freshness = (*Members)(nil)
@@ -68,7 +77,8 @@ const (
 	// key's or a renewal's recipient).
 	Always
 	// Stored: the stored freshness only, and no call: the hot paths at
-	// observe (sends, group administration, MCP sends), which never wait.
+	// observe (sends, group administration, MCP sends), which never wait,
+	// and typing at enforce, which is worth no call.
 	Stored
 )
 
@@ -90,13 +100,14 @@ type Verdict struct {
 	// actor's own status).
 	Checked bool
 	// Refuse: a party has no document that confirms it now, or a narrowing
-	// act no confirmed backup. At observe it is only logged.
+	// act no confirmed backup. Below enforce it is only logged.
 	Refuse bool
 	// Reasons are, by user, the refusing parties', or the key holders' that
 	// are not confirmed backups: no_sub, stale (Stored), account_disabled or
-	// account_closed (a document that says so), not_a_member and no_document
-	// (a backup's document), or the GET's failure (refused:<code>,
-	// unverified, unavailable, throttled, not_stored).
+	// account_closed (a document that says so), not_a_member (a document
+	// that does not list the team), no_document (a backup's), or the GET's
+	// failure (refused:<code>, unverified,
+	// unavailable, throttled, not_stored).
 	Reasons map[uuid.UUID]string
 	// Actor is the first party's document from this call's GET; nil when
 	// none was read.
@@ -111,6 +122,25 @@ type Verdict struct {
 	team bool
 }
 
+// actMode is the mode one act sees, read once: known, or err for a state
+// this process never read.
+type actMode struct {
+	mode string
+	err  error
+}
+
+func (m *Members) actMode(ctx context.Context) actMode {
+	mode, err := m.mode(ctx)
+	return actMode{mode, err}
+}
+
+// enforce reports whether refusals bind: a state never read counts as
+// enforce, so the act fails closed.
+func (a actMode) enforce() bool { return a.err != nil || a.mode == store.ContractEnforce }
+
+// Binding is the Freshness interface's.
+func (m *Members) Binding(ctx context.Context) bool { return m.enforcing(ctx) }
+
 // Fresh says, for each sub, whether it is fresh now.
 func (m *Members) Fresh(ctx context.Context, subs ...uuid.UUID) (map[uuid.UUID]bool, error) {
 	return m.Contract.Fresh(ctx, store.FreshFor, subs...)
@@ -124,16 +154,18 @@ func (m *Members) Fresh(ctx context.Context, subs ...uuid.UUID) (map[uuid.UUID]b
 // waits (the reply's Q5; design 2.6). Every party who is the team's person
 // counts: a party with no sub, a stale Stored party, a party whose GET got
 // no document (no answer, an unverified one, a signed refusal of any code),
-// and a document that is not active make the verdict a refusal, logged
-// "freshness: would refuse"; a Stored party's staleness is logged
-// "freshness: stale at act" and makes no call. A service identity, or
-// someone of another workspace, is never a party (Contract.Persons). The
-// parties' GETs run at once, within one call's bound. Only with Enforce is
-// a refusal returned, as ErrMembershipsUnconfirmed; without it the act goes
-// on whatever the verdict, a failure to read included.
+// and a document, stored or a GET's, that is not active or does not list the
+// team make the verdict a refusal, logged "freshness: would refuse"; a
+// Stored party's staleness is logged "freshness: stale at act" and makes no
+// call. A service identity, or someone of another workspace, is never a
+// party (Contract.Persons). The parties' GETs run at once, within one
+// call's bound. Only at enforce is a refusal returned, as
+// ErrMembershipsUnconfirmed; below it the act goes on whatever the verdict,
+// a failure to read included.
 func (m *Members) RequireFresh(ctx context.Context, act string, tenant uuid.UUID, parties ...Party) (Verdict, error) {
-	v, err := m.requireFresh(ctx, act, tenant, parties, false)
-	return m.verdict(act, tenant, v, err)
+	mode := m.actMode(ctx)
+	v, err := m.requireFresh(ctx, mode, act, tenant, parties, false)
+	return m.verdict(mode.enforce(), act, tenant, v, err)
 }
 
 // RequireWidening is RequireFresh for an act that widens access, which
@@ -142,40 +174,44 @@ func (m *Members) RequireFresh(ctx context.Context, act string, tenant uuid.UUID
 // at stake and an act never waits, on the actor's own stored status, with
 // no call.
 func (m *Members) RequireWidening(ctx context.Context, act string, tenant uuid.UUID, parties ...Party) (Verdict, error) {
-	v, err := m.requireFresh(ctx, act, tenant, parties, true)
-	return m.verdict(act, tenant, v, err)
+	mode := m.actMode(ctx)
+	v, err := m.requireFresh(ctx, mode, act, tenant, parties, true)
+	return m.verdict(mode.enforce(), act, tenant, v, err)
 }
 
-// verdict is what a hook returns: at observe the act goes on whatever the
-// verdict, a failure to read included; with Enforce a refusal is returned.
-func (m *Members) verdict(act string, tenant uuid.UUID, v Verdict, err error) (Verdict, error) {
+// verdict is what a hook returns: below enforce the act goes on whatever
+// the verdict, a failure to read included; at enforce a refusal is
+// returned.
+func (m *Members) verdict(enforce bool, act string, tenant uuid.UUID, v Verdict, err error) (Verdict, error) {
 	if err != nil {
 		m.log().Warn("freshness: could not check", "act", act, "tenant", tenant, "error", err)
-		if m.Enforce {
+		if enforce {
 			return Verdict{Checked: true, Refuse: true}, ErrMembershipsUnconfirmed
 		}
 		return Verdict{}, nil
 	}
-	if v.Refuse && m.Enforce {
+	if v.Refuse && enforce {
 		return v, ErrMembershipsUnconfirmed
 	}
 	return v, nil
 }
 
 // gate reads whether tenant is gated: the contract on, and the workspace
-// recorded; its kind says how.
-func (m *Members) gate(ctx context.Context, tenant uuid.UUID) (store.ContractWorkspace, bool, error) {
-	if !m.on(ctx) {
-		return store.ContractWorkspace{}, false, nil
+// recorded; its kind says how. A state never read is an error, never "not
+// gated".
+func (m *Members) gate(ctx context.Context, mode actMode, tenant uuid.UUID) (store.ContractWorkspace, bool, error) {
+	if mode.err != nil || mode.mode == store.ContractOff {
+		return store.ContractWorkspace{}, false, mode.err
 	}
 	return m.Contract.Workspace(ctx, tenant)
 }
 
-func (m *Members) requireFresh(ctx context.Context, act string, tenant uuid.UUID, parties []Party, widening bool) (Verdict, error) {
+func (m *Members) requireFresh(ctx context.Context, mode actMode, act string, tenant uuid.UUID, parties []Party, widening bool) (Verdict, error) {
 	if len(parties) == 0 {
 		return Verdict{}, nil
 	}
-	w, recorded, err := m.gate(ctx, tenant)
+	began := time.Now()
+	w, recorded, err := m.gate(ctx, mode, tenant)
 	if err != nil || !recorded {
 		return Verdict{}, err
 	}
@@ -209,6 +245,7 @@ func (m *Members) requireFresh(ctx context.Context, act string, tenant uuid.UUID
 	v := Verdict{Checked: true, Reasons: map[uuid.UUID]string{}, subs: subs, team: true}
 	asking := map[uuid.UUID]bool{}
 	var ask []uuid.UUID
+	share := map[uuid.UUID]time.Time{}
 	for _, p := range parties {
 		if !persons[p.User] {
 			continue
@@ -225,12 +262,22 @@ func (m *Members) requireFresh(ctx context.Context, act string, tenant uuid.UUID
 			if !asking[p.User] {
 				asking[p.User] = true
 				ask = append(ask, sub)
+				if mode.enforce() {
+					share[sub] = began
+				}
+			}
+			if p.How == Always {
+				delete(share, sub)
 			}
 		case st.Status != "" && st.Status != kc.AccountActive:
 			v.Reasons[p.User] = "account_" + st.Status
+		case !st.Lists(tenant):
+			// Removed from the team, by a document an earlier act's GET, a
+			// sign-in or the feed stored.
+			v.Reasons[p.User] = "not_a_member"
 		}
 	}
-	answers := m.getAll(ctx, tenant, ask)
+	answers := m.getAll(ctx, tenant, ask, share)
 	for i, p := range parties {
 		if !asking[p.User] {
 			continue
@@ -244,8 +291,12 @@ func (m *Members) requireFresh(ctx context.Context, act string, tenant uuid.UUID
 			doc := a.doc
 			v.Actor = &doc
 		}
-		if a.doc.Status != kc.AccountActive {
+		switch {
+		case a.doc.Status != kc.AccountActive:
 			v.Reasons[p.User] = "account_" + a.doc.Status
+		case !listed(a.doc.Workspaces, tenant):
+			// Removed from the team: the act is not theirs any more.
+			v.Reasons[p.User] = "not_a_member"
 		}
 	}
 	logged := map[uuid.UUID]bool{}
@@ -305,15 +356,16 @@ func (m *Members) ownStatus(ctx context.Context, act string, tenant, actor uuid.
 // When holders remain and none is a confirmed backup, the verdict is a
 // refusal, logged "freshness: would refuse" (no_confirmed_backup, with each
 // holder's reason). No holder left is Wappie's own last_device_reader,
-// unchanged. Otherwise as RequireFresh: logged at observe, refused only with
-// Enforce.
+// unchanged. Otherwise as RequireFresh: logged at observe, refused only at
+// enforce.
 func (m *Members) RequireBackups(ctx context.Context, act string, tenant, device, losing uuid.UUID) (Verdict, error) {
-	v, err := m.requireBackups(ctx, act, tenant, device, losing)
-	return m.verdict(act, tenant, v, err)
+	mode := m.actMode(ctx)
+	v, err := m.requireBackups(ctx, mode, act, tenant, device, losing)
+	return m.verdict(mode.enforce(), act, tenant, v, err)
 }
 
-func (m *Members) requireBackups(ctx context.Context, act string, tenant, device, losing uuid.UUID) (Verdict, error) {
-	w, recorded, err := m.gate(ctx, tenant)
+func (m *Members) requireBackups(ctx context.Context, mode actMode, act string, tenant, device, losing uuid.UUID) (Verdict, error) {
+	w, recorded, err := m.gate(ctx, mode, tenant)
 	if err != nil || !recorded || w.Kind != kc.KindTeam {
 		return Verdict{}, err
 	}
@@ -350,7 +402,7 @@ func (m *Members) requireBackups(ctx context.Context, act string, tenant, device
 			stale = append(stale, sub)
 		}
 	}
-	answers := m.getAll(ctx, tenant, stale)
+	answers := m.getAll(ctx, tenant, stale, nil)
 	for _, u := range holders {
 		a, asked := answers[subs[u]]
 		switch {
@@ -405,6 +457,9 @@ const hookCalls = 4
 type answer struct {
 	doc store.ContractDoc
 	err error
+	// late is a GET that ran out of time after it waited for its place in
+	// the budget: the platform had less than the whole bound to answer.
+	late bool
 }
 
 // getAll asks for each of subs at once, at most hookCalls in flight, all
@@ -412,8 +467,9 @@ type answer struct {
 // asks for. Each GET first takes its place in the hook's budget (budget.go),
 // waiting for it within the bound, and one that gets none is no answer
 // (throttled). An answer is stored on ctx, not on the bound, so one that
-// came in time is kept however late in the window.
-func (m *Members) getAll(ctx context.Context, tenant uuid.UUID, subs []uuid.UUID) map[uuid.UUID]answer {
+// came in time is kept however late in the window. A sub in share, with
+// when its act began, may take another act's GET instead (shared).
+func (m *Members) getAll(ctx context.Context, tenant uuid.UUID, subs []uuid.UUID, share map[uuid.UUID]time.Time) map[uuid.UUID]answer {
 	out := make(map[uuid.UUID]answer, len(subs))
 	if len(subs) == 0 {
 		return out
@@ -428,14 +484,15 @@ func (m *Members) getAll(ctx context.Context, tenant uuid.UUID, subs []uuid.UUID
 		go func() {
 			defer func() { <-slots; wg.Done() }()
 			var a answer
+			began, shares := share[sub]
 			switch {
 			case !time.Now().Before(deadline):
 				// The bound ran out while it waited for a slot.
 				a.err = context.DeadlineExceeded
+			case shares:
+				a = m.shared(ctx, deadline, tenant, sub, began)
 			default:
-				if a.err = m.budget().take(ctx, deadline, tenant); a.err == nil {
-					a.doc, a.err = m.fetch(ctx, deadline, sub)
-				}
+				a = m.ask(ctx, deadline, tenant, sub)
 			}
 			mu.Lock()
 			out[sub] = a
@@ -446,34 +503,123 @@ func (m *Members) getAll(ctx context.Context, tenant uuid.UUID, subs []uuid.UUID
 	return out
 }
 
+// ask is one act's GET for sub: its place in the budget, then the call.
+func (m *Members) ask(ctx context.Context, deadline time.Time, tenant, sub uuid.UUID) answer {
+	waited, err := m.budget().take(ctx, deadline, tenant)
+	if err != nil {
+		return answer{err: err}
+	}
+	doc, err := m.fetch(ctx, deadline, sub)
+	return answer{doc: doc, err: err, late: waited && errors.Is(err, context.DeadlineExceeded)}
+}
+
+const (
+	// staleRetry is how long a stale person whose GET got no document is
+	// refused with the same reason and no other call, at enforce: every
+	// send of a silent platform would otherwise wait its bound and spend
+	// the budget.
+	staleRetry = 10 * time.Second
+	// flightBound bounds a shared GET and the storing of its document, which
+	// no one act's end cuts.
+	flightBound = 30 * time.Second
+)
+
+// flight is a GET that acts at enforce share: in flight until done closes;
+// then its answer and when it ended (at), written under Members.mu first.
+type flight struct {
+	done   chan struct{}
+	answer answer
+	at     time.Time
+}
+
+// serves reports whether an act that began then takes f rather than make a
+// GET: one in flight, one that got a document since the act began (the act
+// read the freshness before it was stored), or one that got none under
+// staleRetry ago. One the budget throttled asked nobody, and one it left
+// too little time says nothing of the platform, so neither counts for the
+// acts after it. The caller holds Members.mu.
+func (f *flight) serves(began time.Time) bool {
+	switch {
+	case f.at.IsZero():
+		return true
+	case f.answer.err == nil:
+		return f.at.After(began)
+	case f.answer.late, errors.Is(f.answer.err, errThrottled):
+		return false
+	}
+	return time.Since(f.at) < staleRetry
+}
+
+// shared is ask for a stale person at enforce (IfStale): the acts of one
+// person share the GET in flight, so twenty sends at once cost one call,
+// and are refused with no call while the last one got no document. The GET
+// is nobody's own: it goes on when the act that began it ends.
+func (m *Members) shared(ctx context.Context, deadline time.Time, tenant, sub uuid.UUID, began time.Time) answer {
+	m.mu.Lock()
+	f := m.flights[sub]
+	if f == nil || !f.serves(began) {
+		if m.flights == nil {
+			m.flights = map[uuid.UUID]*flight{}
+		}
+		for s, old := range m.flights {
+			if !old.at.IsZero() && time.Since(old.at) >= staleRetry {
+				delete(m.flights, s)
+			}
+		}
+		f = &flight{done: make(chan struct{})}
+		m.flights[sub] = f
+		go func() {
+			call, cancel := context.WithTimeout(context.WithoutCancel(ctx), flightBound)
+			defer cancel()
+			a := m.ask(call, deadline, tenant, sub)
+			m.mu.Lock()
+			f.answer, f.at = a, time.Now()
+			m.mu.Unlock()
+			close(f.done)
+		}()
+	}
+	m.mu.Unlock()
+	select {
+	case <-f.done:
+		return f.answer
+	case <-ctx.Done():
+		return answer{err: ctx.Err()}
+	}
+}
+
 // RequireMover is the hook of a move out of a team (README 7.1: "always
 // with a fresh GET"): the actor's document is asked for whatever its
 // freshness, as RequireFresh with Always, and must list them as the team's
 // owner with an owner count of one (decision 0043: only a team's only
 // owner moves a number out; the local sole-owner check decides it today).
 // A document that does not, or no document, is logged "transfer: would
-// refuse" (tenant, sub, reason); with Enforce it is refused,
-// ErrMembershipsUnconfirmed without a document and ErrNotTheOnlyOwner
-// with one that says otherwise.
+// refuse" (tenant, sub, reason); at enforce it is refused:
+// ErrMembershipsUnconfirmed without a document, ErrMoverNotOwner with one
+// that lists them as an admin or a member, and ErrNotTheOnlyOwner with one
+// that lists another owner beside them, or not them at all.
 func (m *Members) RequireMover(ctx context.Context, tenant, actor uuid.UUID) (Verdict, error) {
-	v, err := m.requireFresh(ctx, ActTransfer, tenant, []Party{{User: actor, How: Always}}, false)
+	mode := m.actMode(ctx)
+	v, err := m.requireFresh(ctx, mode, ActTransfer, tenant, []Party{{User: actor, How: Always}}, false)
 	if err != nil || !v.team {
-		return m.verdict(ActTransfer, tenant, v, err)
+		return m.verdict(mode.enforce(), ActTransfer, tenant, v, err)
 	}
 	v.Mover = mover(v, tenant, actor)
 	if v.Mover != "" {
 		m.log().Warn("transfer: would refuse", "tenant", tenant, "user", actor, "sub", v.subs[actor], "reason", v.Mover)
 	}
 	switch {
-	case !m.Enforce:
+	case !mode.enforce():
 		return v, nil
 	case v.Actor == nil && v.Refuse:
 		return v, ErrMembershipsUnconfirmed
+	case strings.HasPrefix(v.Mover, "role_"):
+		v.Refuse = true
+		return v, ErrMoverNotOwner
 	case v.Mover != "":
 		v.Refuse = true
 		return v, ErrNotTheOnlyOwner
 	}
-	return m.verdict(ActTransfer, tenant, v, nil)
+	return m.verdict(true, ActTransfer, tenant, v, nil)
 }
 
 // mover is RequireMover's reason, empty when the actor's document lists

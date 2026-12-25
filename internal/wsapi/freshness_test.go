@@ -27,8 +27,8 @@ import (
 // every gated act, with the act's mode for each party, never for an API
 // key's act; before the act's store transaction (NOWAIT probes from inside
 // the hook find the workspace and its numbers unlocked); a send never waits
-// for it; and with the enforce flag a refusal is answered
-// memberships_unconfirmed and the act changes nothing. What the hook does
+// for it below enforce, where it waits; and a refusal, which only enforce
+// makes, is answered memberships_unconfirmed and the act changes nothing. What the hook does
 // with those calls is membership's TestFreshness*.
 
 // freshCall is one call the hook got.
@@ -51,6 +51,10 @@ type freshRecorder struct {
 	hold   chan struct{}
 	// hard holds past the call's own bound, until hold closes.
 	hard bool
+	// inside runs within the next call.
+	inside func()
+	// binding is enforce: a send waits for its verdict.
+	binding atomic.Bool
 }
 
 // probe locks the workspace's row and every number's, NOWAIT: an act whose
@@ -73,7 +77,12 @@ func (r *freshRecorder) record(ctx context.Context, c freshCall) error {
 	r.mu.Lock()
 	r.calls = append(r.calls, c)
 	refuse, hold, hard := r.refuse, r.hold, r.hard
+	inside := r.inside
+	r.inside = nil
 	r.mu.Unlock()
+	if inside != nil {
+		inside()
+	}
 	if hold != nil && len(c.parties) > 0 && c.parties[0].How == membership.Stored && c.act != wsapi.TypeDeviceTransferPreview {
 		done := ctx.Done()
 		if hard {
@@ -102,6 +111,15 @@ func (r *freshRecorder) RequireBackups(ctx context.Context, act string, tenant, 
 func (r *freshRecorder) RequireMover(ctx context.Context, tenant, actor uuid.UUID) (membership.Verdict, error) {
 	return membership.Verdict{}, r.record(ctx, freshCall{kind: "mover", act: membership.ActTransfer, tenant: tenant,
 		parties: []membership.Party{{User: actor, How: membership.Always}}})
+}
+
+func (r *freshRecorder) Binding(context.Context) bool { return r.binding.Load() }
+
+// during runs fn inside the next call, once.
+func (r *freshRecorder) during(fn func()) {
+	r.mu.Lock()
+	r.inside = fn
+	r.mu.Unlock()
 }
 
 func (r *freshRecorder) set(refuse error, hold chan struct{}) {
@@ -324,18 +342,29 @@ func TestFreshnessHook(t *testing.T) {
 	}
 	rec.one(t, n, "fresh", wsapi.TypeDeviceRecover, ifStale(c.owner))
 
-	// With the enforce flag every gated act is refused and changes nothing;
-	// a send still goes on.
+	// Refused, as at enforce, every gated act changes nothing.
 	other := c.linkedDevice(t, "Suporte")
 	c.reads(t, c.owner, other)
 	c.reads(t, reader, other)
 	otherRef := wsapi.DeviceRef{DeviceID: other.String()}
+	stopped := c.linkedDevice(t, "Parado")
+	c.reads(t, c.owner, stopped)
+	if err := c.devices.SetPaused(ctx, c.tenant.String(), stopped.String(), true); err != nil {
+		t.Fatal(err)
+	}
+	stoppedRef := wsapi.DeviceRef{DeviceID: stopped.String()}
 	rec.set(membership.ErrMembershipsUnconfirmed, nil)
 	refused := func(what, frame string, body any) {
 		t.Helper()
 		wantError(t, ask(t, c.console, owner, frame, body), wsapi.ErrCodeMembershipsUnconfirmed)
 	}
 	refused("a stop", wsapi.TypeDeviceStop, otherRef)
+	n = rec.count()
+	refused("a resume", wsapi.TypeDeviceStart, stoppedRef)
+	rec.one(t, n, "fresh", wsapi.TypeDeviceStart, ifStale(c.owner))
+	if !c.paused(t, c.tenant, stopped) {
+		t.Fatal("a refused resume lifted the pause")
+	}
 	if d, err := c.devices.Get(ctx, c.tenant.String(), other.String()); err != nil || d.Paused {
 		t.Fatalf("a refused stop paused the number: %+v %v", d, err)
 	}
@@ -406,14 +435,18 @@ func TestFreshnessHook(t *testing.T) {
 	refused("a move", wsapi.TypeDeviceTransfer, moveOf(movable))
 	rec.set(membership.ErrNotTheOnlyOwner, nil)
 	wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceTransfer, moveOf(movable)), wsapi.ErrCodeConflict)
+	rec.set(membership.ErrMoverNotOwner, nil)
+	wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceTransfer, moveOf(movable)), wsapi.ErrCodeOwnerOnly)
 	if d, err := c.devices.Get(ctx, c.tenant.String(), movable.String()); err != nil || d.Paused {
 		t.Fatalf("a refused move touched the number: %+v %v", d, err)
 	}
 	rec.set(membership.ErrMembershipsUnconfirmed, nil)
-	if f := ask(t, c.console, owner, wsapi.TypeSend, wsapi.SendRequest{DeviceID: other.String(), Chat: send.Chat, Body: "oi"}); f.Type != wsapi.TypeError ||
-		payload[wsapi.Error](t, f).Code != wsapi.ErrCodeConflict {
-		t.Fatalf("a send under the enforce flag: %s %s", f.Type, f.Payload)
-	}
+	// A send goes on whatever its background check says; at enforce it
+	// waits, and is refused.
+	sendOther := wsapi.SendRequest{DeviceID: other.String(), Chat: send.Chat, Body: "oi"}
+	wantError(t, ask(t, c.console, owner, wsapi.TypeSend, sendOther), wsapi.ErrCodeConflict)
+	rec.binding.Store(true)
+	refused("a send", wsapi.TypeSend, sendOther)
 	for _, call := range rec.since(0) {
 		if call.probe != nil {
 			t.Fatalf("%s ran inside a transaction: %v", call.act, call.probe)
@@ -500,37 +533,55 @@ func (l *lateFresh) RequireMover(ctx context.Context, tenant, actor uuid.UUID) (
 	return l.m.Load().RequireMover(ctx, tenant, actor)
 }
 
-// At observe, with the real hook and the fake platform: a send's check
-// makes no call and logs "stale at act"; a person's stop asks the
-// platform, logs "would refuse" when it gets no answer, and stops the
-// number all the same.
-func TestFreshnessHookObserves(t *testing.T) {
+func (l *lateFresh) Binding(ctx context.Context) bool { return l.m.Load().Binding(ctx) }
+
+// realHook is a console whose hook is a real Members over a fake platform,
+// the contract observing, the console's team recorded and its owner linked
+// to a sub with no document yet: stale.
+type realHook struct {
+	*deletionConsole
+	fake    *membershiptest.Fake
+	logs    *membershiptest.Logs
+	members *membership.Members
+	sub     uuid.UUID
+}
+
+func newRealHook(t *testing.T) *realHook {
+	t.Helper()
 	late := &lateFresh{}
-	c := newDeletionConsoleWith(t, deletionOptions{fresh: late})
-	ctx := context.Background()
+	h := &realHook{deletionConsole: newDeletionConsoleWith(t, deletionOptions{fresh: late, registry: true}), logs: &membershiptest.Logs{}, sub: uuid.New()}
 	secret := membershiptest.Secret(t)
-	fake := membershiptest.StartFake(t, secret)
-	client := membership.NewClient(&http.Client{}, fake.URL, nil)
+	h.fake = membershiptest.StartFake(t, secret)
+	client := membership.NewClient(&http.Client{}, h.fake.URL, nil)
 	if err := client.Use(secret, ""); err != nil {
 		t.Fatal(err)
 	}
-	logs := &membershiptest.Logs{}
-	late.m.Store(&membership.Members{Client: client, Contract: store.NewContract(c.pool), Log: logs.Logger(), ModeCache: -1})
-	sub := uuid.New()
-	if _, err := fake.AddAccount(sub.String()); err != nil {
+	h.members = &membership.Members{Client: client, Contract: store.NewContract(h.pool), Log: h.logs.Logger(), ModeCache: -1}
+	late.m.Store(h.members)
+	if _, err := h.fake.AddAccount(h.sub.String()); err != nil {
 		t.Fatal(err)
 	}
-	// Observing, the console's team recorded, its owner linked to a sub
-	// with no document yet: stale.
-	exec := func(q string, args ...any) {
-		t.Helper()
-		if _, err := c.pool.Exec(ctx, q, args...); err != nil {
-			t.Fatal(err)
-		}
+	h.exec(t, `UPDATE contract_state SET mode = 'observe', events_from = clock_timestamp()`)
+	h.exec(t, `INSERT INTO contract_workspaces (workspace_id, kind) VALUES ($1, 'team')`, h.tenant)
+	h.exec(t, `INSERT INTO platform_identities (sub, user_id, email, linked_from) VALUES ($1, $2, 'owner@id.test', 'legacy')`, h.sub, h.owner)
+	return h
+}
+
+func (h *realHook) exec(t *testing.T, q string, args ...any) {
+	t.Helper()
+	if _, err := h.pool.Exec(context.Background(), q, args...); err != nil {
+		t.Fatal(err)
 	}
-	exec(`UPDATE contract_state SET mode = 'observe', events_from = clock_timestamp()`)
-	exec(`INSERT INTO contract_workspaces (workspace_id, kind) VALUES ($1, 'team')`, c.tenant)
-	exec(`INSERT INTO platform_identities (sub, user_id, email, linked_from) VALUES ($1, $2, 'owner@id.test', 'legacy')`, sub, c.owner)
+}
+
+// At observe, with the real hook and the fake platform: a send's check
+// makes no call and logs "stale at act"; a person's stop and resume ask the
+// platform, log "would refuse" when it gets no answer, and go on all the
+// same.
+func TestFreshnessHookObserves(t *testing.T) {
+	c := newRealHook(t)
+	fake, logs, sub := c.fake, c.logs, c.sub
+	ctx := context.Background()
 	device := c.linkedDevice(t, "Vendas")
 	c.reads(t, c.owner, device)
 	owner := wsapi.Hello{Session: c.token}
@@ -555,5 +606,168 @@ func TestFreshnessHookObserves(t *testing.T) {
 	}
 	if len(logs.Lines("freshness: would refuse", "act=device.stop", "reason=unavailable", sub.String())) != 1 {
 		t.Fatalf("no would-refuse:\n%s", logs.String())
+	}
+	if f := ask(t, c.console, owner, wsapi.TypeDeviceStart, wsapi.DeviceRef{DeviceID: device.String()}); payload[wsapi.Error](t, f).Code == wsapi.ErrCodeMembershipsUnconfirmed {
+		t.Fatalf("a resume at observe: %s", f.Payload)
+	}
+	if len(logs.Lines("freshness: would refuse", "act=device.start", "reason=unavailable", sub.String())) != 1 {
+		t.Fatalf("no would-refuse for the resume:\n%s", logs.String())
+	}
+}
+
+// At enforce with the platform silent, over a real hook (the enforce plan's
+// tests 18 and 19): what ends a call works while a send is refused, typing
+// goes by the stored freshness with no GET, a paused number stays paused, a
+// sync now by a reader and an API key's resume ask nothing, and a number
+// deleted while the platform is asked answers not_found.
+func TestFreshnessHookEnforces(t *testing.T) {
+	c := newRealHook(t)
+	ctx := context.Background()
+	c.exec(t, `UPDATE contract_state SET mode = 'enforce', apply_read_generation = coalesce(generation, gen_random_uuid()),
+		apply_read_at = clock_timestamp(), apply_read_by = 'test', apply_read_digest = sha256('test')`)
+	owner, key := wsapi.Hello{Session: c.token}, wsapi.Hello{APIKey: c.apiKey}
+	device := c.linkedDevice(t, "Vendas")
+	c.reads(t, c.owner, device)
+	ref := wsapi.DeviceRef{DeviceID: device.String()}
+	chat := "5511999990000@s.whatsapp.net"
+	code := func(hello wsapi.Hello, kind string, body any) string {
+		t.Helper()
+		f := ask(t, c.console, hello, kind, body)
+		if f.Type != wsapi.TypeError {
+			return ""
+		}
+		return payload[wsapi.Error](t, f).Code
+	}
+	unconfirmed := func(what, got string, want bool) {
+		t.Helper()
+		if (got == wsapi.ErrCodeMembershipsUnconfirmed) != want {
+			t.Fatalf("%s: %q, want unconfirmed %v", what, got, want)
+		}
+	}
+
+	c.fake.SetDown(true)
+	typing := wsapi.ChatPresenceRequest{DeviceID: device.String(), Chat: chat, State: "composing"}
+	unconfirmed("typing, stale", code(owner, wsapi.TypeChatTyping, typing), true)
+	if n := c.fake.Count(contracttest.CallAccount); n != 0 {
+		t.Fatalf("typing asked the platform %d times", n)
+	}
+	sending := wsapi.SendRequest{DeviceID: device.String(), Chat: chat, Body: "oi"}
+	unconfirmed("a send", code(owner, wsapi.TypeSend, sending), true)
+	call := wsapi.CallRequest{DeviceID: device.String(), CallID: "call-1"}
+	for _, kind := range []string{wsapi.TypeCallHangup, wsapi.TypeCallReject, wsapi.TypeCallMedia} {
+		unconfirmed(kind, code(owner, kind, call), false)
+	}
+	unconfirmed("answering a call", code(owner, wsapi.TypeCallAnswer, call), true)
+	unconfirmed("a key's send", code(key, wsapi.TypeSend, sending), false)
+
+	// A sync now asks nothing, by a reader who may not pause.
+	reader, readerToken := c.person(t, "ana", "member")
+	c.reads(t, reader, device)
+	unconfirmed("a reader's sync now", code(wsapi.Hello{Session: readerToken}, wsapi.TypeDeviceStart, ref), false)
+	// A paused number stays paused, and an API key's resume is not gated.
+	pause := func() {
+		t.Helper()
+		if err := c.devices.SetPaused(ctx, c.tenant.String(), device.String(), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pause()
+	unconfirmed("a resume", code(owner, wsapi.TypeDeviceStart, ref), true)
+	if !c.paused(t, c.tenant, device) {
+		t.Fatal("a refused resume lifted the pause")
+	}
+	unconfirmed("a key's resume", code(key, wsapi.TypeDeviceStart, ref), false)
+
+	// The platform answers, and the document does not list the team.
+	other, _ := c.person(t, "bia", "admin")
+	otherSub := uuid.New()
+	if _, err := c.fake.AddAccount(otherSub.String()); err != nil {
+		t.Fatal(err)
+	}
+	c.exec(t, `INSERT INTO platform_identities (sub, user_id, email, linked_from) VALUES ($1, $2, 'bia@id.test', 'legacy')`, otherSub, other)
+	c.reads(t, other, device)
+	c.fake.SetDown(false)
+	c.members.SignIn(ctx, otherSub)
+	c.exec(t, `UPDATE contract_accounts SET fresh_at = clock_timestamp() - interval '2 hours' WHERE sub = $1`, otherSub)
+	unconfirmed("a send of someone the team no longer lists", code(wsapi.Hello{Session: c.sessionOf(t, c.tenant, other)}, wsapi.TypeSend, sending), true)
+	if len(c.logs.Lines("freshness: would refuse", "act=message.send", "reason=not_a_member", otherSub.String())) != 1 {
+		t.Fatalf("no not_a_member:\n%s", c.logs.String())
+	}
+}
+
+// The number is deleted while a resume waits for the platform: not_found,
+// and nothing is lifted. One resumed meanwhile goes on as a sync now.
+func TestResumeReadsTheNumberAgain(t *testing.T) {
+	rec := &freshRecorder{}
+	c := newDeletionConsoleWith(t, deletionOptions{fresh: rec, registry: true})
+	rec.pool = c.pool
+	ctx := context.Background()
+	owner := wsapi.Hello{Session: c.token}
+	device := c.linkedDevice(t, "Vendas")
+	c.reads(t, c.owner, device)
+	pause := func(paused bool) {
+		t.Helper()
+		if err := c.devices.SetPaused(ctx, c.tenant.String(), device.String(), paused); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pause(true)
+	rec.during(func() { pause(false) })
+	if f := ask(t, c.console, owner, wsapi.TypeDeviceStart, wsapi.DeviceRef{DeviceID: device.String()}); f.Type == wsapi.TypeError {
+		t.Fatalf("resumed meanwhile: %s", f.Payload)
+	}
+	pause(true)
+	rec.during(func() {
+		c.scoped(ctx, t, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE devices SET deleted_at = clock_timestamp(), purge_after = clock_timestamp() + interval '30 days'
+				WHERE id = $1`, device)
+			return err
+		})
+	})
+	wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceStart, wsapi.DeviceRef{DeviceID: device.String()}), wsapi.ErrCodeNotFound)
+}
+
+// At enforce the frame waits for its verdict, every time (no once a
+// minute), IfStale but for typing; the preview of a move asks as well.
+func TestFreshnessHookBinds(t *testing.T) {
+	rec := &freshRecorder{}
+	c := newDeletionConsoleWith(t, deletionOptions{fresh: rec})
+	rec.pool = c.pool
+	rec.binding.Store(true)
+	device := c.linkedDevice(t, "Vendas")
+	c.reads(t, c.owner, device)
+	conn := connect(t, c.console, wsapi.Hello{Session: c.token})
+	id, chat, group := device.String(), "5511999990000@s.whatsapp.net", "120363000000000001@g.us"
+	call := wsapi.CallRequest{DeviceID: id, CallID: "call-1"}
+	for i, f := range []struct {
+		kind string
+		body any
+		how  membership.How
+		none bool
+	}{
+		{kind: wsapi.TypeSend, body: wsapi.SendRequest{DeviceID: id, Chat: chat, Body: "oi"}, how: membership.IfStale},
+		{kind: wsapi.TypeSend, body: wsapi.SendRequest{DeviceID: id, Chat: chat, Body: "oi"}, how: membership.IfStale},
+		{kind: wsapi.TypeGroupCreate, body: wsapi.GroupCreateRequest{DeviceID: id, Name: "Equipe", Participants: []string{"5511999990001"}}, how: membership.IfStale},
+		{kind: wsapi.TypeGroupLeave, body: wsapi.GroupLeaveRequest{DeviceID: id, Chat: group}, how: membership.IfStale},
+		{kind: wsapi.TypeCallStart, body: wsapi.CallStartRequest{DeviceID: id, Chat: chat}, how: membership.IfStale},
+		{kind: wsapi.TypeCallAnswer, body: call, how: membership.IfStale},
+		{kind: wsapi.TypeChatTyping, body: wsapi.ChatPresenceRequest{DeviceID: id, Chat: chat, State: "composing"}, how: membership.Stored},
+		{kind: wsapi.TypeCallHangup, body: call, none: true},
+		{kind: wsapi.TypeCallReject, body: call, none: true},
+		{kind: wsapi.TypeCallMedia, body: call, none: true},
+		{kind: wsapi.TypeCallsList, body: wsapi.CallsListRequest{DeviceID: id}, none: true},
+		{kind: wsapi.TypeDeviceTransferPreview, body: wsapi.DeviceRef{DeviceID: id}, how: membership.IfStale},
+	} {
+		n := rec.count()
+		request(t, conn, "r"+strconv.Itoa(i), f.kind, f.body)
+		replyTo(t, conn, "r"+strconv.Itoa(i))
+		// The verdict came before the answer, so the calls are all made.
+		if f.none {
+			if calls := rec.since(n); len(calls) != 0 {
+				t.Fatalf("%s was gated: %+v", f.kind, calls)
+			}
+			continue
+		}
+		rec.one(t, n, "fresh", f.kind, membership.Party{User: c.owner, How: f.how})
 	}
 }

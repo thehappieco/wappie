@@ -42,8 +42,13 @@ func (s *session) handleDeviceTransferPreview(ctx context.Context, f Frame) {
 		return
 	}
 	// The preview reads the stored freshness only; the move itself asks
-	// for a fresh document (handleDeviceTransfer).
-	if !s.fresh(ctx, f.ReqID, TypeDeviceTransferPreview, person(who, membership.Stored)) {
+	// for a fresh document (handleDeviceTransfer). At enforce the preview
+	// asks too, or it would refuse a stale owner whom the move accepts.
+	how := membership.Stored
+	if m := s.srv.cfg.Membership; m != nil && m.Binding(ctx) {
+		how = membership.IfStale
+	}
+	if !s.fresh(ctx, f.ReqID, TypeDeviceTransferPreview, person(who, how)) {
 		return
 	}
 	out, err := s.srv.cfg.Devices.PreviewPersonalTransfer(ctx, uuid.MustParse(s.tenantID()), who.userID, device)

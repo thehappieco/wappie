@@ -21,6 +21,7 @@ import (
 
 	"whatserver2/internal/crypto/seal"
 	"whatserver2/internal/domain"
+	"whatserver2/internal/membership"
 	"whatserver2/internal/migrate"
 	"whatserver2/internal/pg"
 	"whatserver2/internal/pgtest"
@@ -349,6 +350,33 @@ func TestAssistantKeyNeverSendsOrManages(t *testing.T) {
 	// Another key with the same scope sends.
 	if f := w.ask(t, Hello{APIKey: other}, TypeSend, SendRequest{DeviceID: w.device.String(), Chat: draftChat, Body: "x"}); f.Type != TypeSendResult {
 		t.Fatalf("another key: %s %s", f.Type, f.Payload)
+	}
+}
+
+// refusingHook is the freshness hook at enforce, refusing every send.
+type refusingHook struct{ membership.Freshness }
+
+func (refusingHook) Binding(context.Context) bool { return true }
+
+func (refusingHook) RequireFresh(context.Context, string, uuid.UUID, ...membership.Party) (membership.Verdict, error) {
+	return membership.Verdict{Refuse: true}, membership.ErrMembershipsUnconfirmed
+}
+
+// A confirmation the freshness hook refuses sends nothing and leaves the
+// draft as it was, to be sent once the person is confirmed.
+func TestDraftConfirmationUnconfirmed(t *testing.T) {
+	w := newDraftWorld(t)
+	id := w.draft(t)
+	w.server.cfg.Membership = refusingHook{}
+	if code := errorCode(t, w.ask(t, Hello{Session: w.ownerToken}, TypeSend, w.confirm(id, draftChat))); code != ErrCodeMembershipsUnconfirmed {
+		t.Fatalf("unconfirmed: %s", code)
+	}
+	if status, _, _ := w.status(t, id); status != store.OutboundPending || len(w.fake.Sent()) != 0 {
+		t.Fatalf("a refused confirmation: %s, sent %+v", status, w.fake.Sent())
+	}
+	w.server.cfg.Membership = nil
+	if f := w.ask(t, Hello{Session: w.ownerToken}, TypeSend, w.confirm(id, draftChat)); f.Type != TypeSendResult {
+		t.Fatalf("confirmed: %s %s", f.Type, f.Payload)
 	}
 }
 

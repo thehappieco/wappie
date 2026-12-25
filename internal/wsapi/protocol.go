@@ -1872,8 +1872,8 @@ const (
 	ErrCodeOthersHaveAccess = "others_have_access"
 	// ErrCodeMembershipsUnconfirmed refuses an act README 7.1 gates while
 	// the platform has not confirmed the memberships it needs for over an
-	// hour (decision 0040). Only the enforce release answers it; release B
-	// logs what it would refuse.
+	// hour (decision 0040). It is answered only while the contract is at
+	// enforce; below it the refusal is logged.
 	ErrCodeMembershipsUnconfirmed = "memberships_unconfirmed"
 	// ErrCodeStoragePaused is an act refused while the workspace's storage
 	// is paused.

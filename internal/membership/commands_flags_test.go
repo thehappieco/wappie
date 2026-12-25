@@ -159,7 +159,7 @@ func TestFlagsRaiseTargetNotActive(t *testing.T) {
 	ctx := context.Background()
 	logs := &membershiptest.Logs{}
 	on := w.executorOf(t, store.SettingsOn, logs)
-	w.members.Enforce = true
+	w.enforce(t)
 	asked := w.asked()
 	w.staleBy(ctx, t, w.memberSub, "2 hours")
 	w.fake.SetDown(true)
@@ -204,8 +204,9 @@ func TestFlagsRaiseTargetNotActive(t *testing.T) {
 	if p := w.stored(t, w.team, w.device, w.member); p.Send {
 		t.Fatalf("a refused raise wrote: %+v", p)
 	}
-	// The platform back: it runs.
+	// The platform back: it runs, once the refusal is no longer repeated.
 	w.fake.SetDown(false)
+	w.later(staleRetry)
 	w.judge(t, "an active target, confirmed", on, r, "")
 	if p := w.stored(t, w.team, w.device, w.member); !p.Read || !p.Send || p.Manage {
 		t.Fatalf("after the raise: %+v", p)
@@ -223,7 +224,7 @@ func TestFlagsFreshness(t *testing.T) {
 	w := newFlagsWorld(t)
 	ctx := context.Background()
 	on := w.executorOf(t, store.SettingsOn, &membershiptest.Logs{})
-	w.members.Enforce = true
+	w.enforce(t)
 	home := w.number(t, w.home, "Casa", 77, w.owner)
 	// A member who neither reads nor holds the key.
 	other, otherSub, _ := w.heldAtHome(t)
