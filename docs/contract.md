@@ -2419,7 +2419,8 @@ is done.
 A person removed by the console keeps their saved AI keys there, and so
 does one whose removal is held. When they are back, those made before the
 latest `credentials_revoked_at` applied end with the return, as a
-recovery's.
+recovery's. A closing deletes a held person's. It does not reach those a
+removal by the console left: they stay, and nobody can read them.
 
 **A service account a recovery stops** loses every API key acting as it.
 It is then removed, unless it holds the key of a number and epoch, a
@@ -2555,7 +2556,8 @@ The findings, which a person must look at, are the lines from
 too; `person` and `kept_service` count as neither. The digest is the
 SHA-256 of the generation and every line, in byte order. Exit `0` whatever
 it lists. With `-sub` it is one person, as things are now (what is applied
-already does not show), and has no digest. The digest is what
+already does not show), and has no digest; what the pass does to their open
+holds is in the whole dry run only. The digest is what
 [the switch](#the-switch-to-enforce-and-the-way-back) takes. One read while a
 number moves is another once the move ends: read it again.
 
