@@ -167,18 +167,24 @@ func (f *follower) pause(ctx context.Context, d time.Duration) {
 
 // pageMoves reports whether a page asked from cursor is one README 6.3
 // describes, which the kit does not check: its next_after is never behind
-// the cursor, and a page with more ends at its last item's seq, past the
-// cursor. A signed page that is not, committed, would have the follower
-// call again at once with nothing moved: a busy loop of the app's calls,
-// which share the platform's 50 a second with every sign-in's PUT. An
-// empty page with more false moves nothing either, and is a page: early
-// spaces the call after it.
+// the cursor; its items come after the cursor and none past next_after, so
+// a page with items moves the cursor past them all; and a page with more
+// ends at its last item's seq. A signed page that is not, committed, would
+// have the follower call again at once with nothing moved, or with the same
+// items served again: a busy loop of the app's calls, which share the
+// platform's 50 a second with every sign-in's PUT. An empty page with more
+// false moves nothing either, and is a page: early spaces the call after it.
+// The items are in seq order (the kit checked it), so the first and the
+// last speak for all.
 func pageMoves(page kc.Feed, cursor int64) bool {
+	n := len(page.Items)
 	switch {
 	case page.NextAfter < cursor:
 		return false
+	case n > 0 && (page.Items[0].Seq <= cursor || page.NextAfter < page.Items[n-1].Seq):
+		return false
 	case page.More:
-		return len(page.Items) > 0 && page.NextAfter == page.Items[len(page.Items)-1].Seq && page.NextAfter > cursor
+		return n > 0 && page.NextAfter == page.Items[n-1].Seq
 	}
 	return true
 }
