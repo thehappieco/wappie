@@ -345,8 +345,9 @@ func (w *applyWorld) minted(t *testing.T, team uuid.UUID) (keys, connections, ke
 
 // What a session makes while its person's removal, recovery or suspension
 // is applied: the act waits for the workspace and finds its session ended,
-// or is first and what it made ends with the rest. A suspension and a
-// lifted disable leave the saved AI keys, which only their person uses.
+// or is first and what it made ends with the rest. A suspension, a lifted
+// disable and a held removal leave the saved AI keys, which only their
+// person uses.
 func TestLossRacesMinting(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -355,6 +356,7 @@ func TestLossRacesMinting(t *testing.T) {
 		items bool
 	}{
 		{"a removal", func(*time.Time, docTeam) docSpec { return docSpec{} }, true},
+		{"a held removal", func(*time.Time, docTeam) docSpec { return docSpec{} }, false},
 		{"a recovery", func(at *time.Time, team docTeam) docSpec {
 			return docSpec{creds: at, sessions: at, teams: []docTeam{team}}
 		}, true},
@@ -370,6 +372,14 @@ func TestLossRacesMinting(t *testing.T) {
 				team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""}, applyMember{p.user, "admin", ""})
 				w.put(t, owner, docSpec{teams: []docTeam{{id: team, role: "owner"}}})
 				names, calls := w.minting(t, team, p)
+				if c.name == "a removal" {
+					// Another reader, so nothing holds it.
+					var device uuid.UUID
+					w.in(t, team, func(tx pgx.Tx) error {
+						return tx.QueryRow(context.Background(), `SELECT id FROM devices WHERE tenant_id = $1`, team).Scan(&device)
+					})
+					w.reads(t, team, device, owner.user)
+				}
 				at := w.at(t, "0 seconds")
 				w.put(t, p, c.spec(&at, docTeam{id: team, role: "admin"}))
 				var errs []error

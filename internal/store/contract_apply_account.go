@@ -162,9 +162,9 @@ func credentialTargetsTx(ctx context.Context, tx pgx.Tx, user uuid.UUID, tenants
 }
 
 // savedKeysTx reads the saved AI keys user made in workspace that a
-// recovery at at ends. tx is scoped to the workspace.
+// recovery at at ends, or with nil each of them. tx is scoped to the workspace.
 func savedKeysTx(ctx context.Context, tx pgx.Tx, workspace, user uuid.UUID, at *time.Time) ([]credential, error) {
-	return credentialsOfTx(ctx, tx, `SELECT k.tenant_id, k.id, k.created_at >= $2 FROM ai_keychain k
+	return credentialsOfTx(ctx, tx, `SELECT k.tenant_id, k.id, coalesce(k.created_at >= $2, false) FROM ai_keychain k
 		WHERE k.user_id = $1 AND k.tenant_id = $3 AND k.deleted_at IS NULL AND `+madeBeforeSQL("k.tenant_id", "k.created_at")+`
 		ORDER BY k.id`, user, at, workspace)
 }
@@ -243,8 +243,8 @@ func (r *applyRun) targets(ctx context.Context) error {
 
 // recoverSaved gives a recovery the saved AI keys it names that the person,
 // coming back to a workspace, still has there: a removal by Wappie's own
-// console leaves them, and a recovery applied while the person was out
-// looked only where they were (targets).
+// console, or a held one, leaves them, and a recovery applied while the
+// person was out looked only where they were (targets).
 func (r *applyRun) recoverSaved(ctx context.Context, workspace uuid.UUID) error {
 	if r.acct.credentialsAt == nil {
 		return nil

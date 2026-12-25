@@ -3555,24 +3555,28 @@ platform's behalf: a removal applies at once, whatever it leaves behind.
 
 *What a removal would destroy is held.* Wappie cannot remake a key. When a
 removal would leave a number with no person able to read it, or a team with
-no active owner, or comes from a generation that is not settled, the
-person's envelopes and flags are copied into the hold in the removal's own
+no active owner, or comes from a generation that is not settled, the person's
+envelopes and flags are copied into the hold in the removal's own
 transaction, and the live rows go. All of them, whoever else can read the
-number, so a wrong removal is undone whole. The rows are their own tables,
-not a mark on the live ones, so no query that decides who reads a number
-can count a held person by mistake; `TestHoldTablesHaveOneReader` keeps
-them to one file.
+number, so a wrong removal is undone whole. Their saved AI keys, which Wappie
+cannot remake either, stay in `ai_keychain` until the hold ends: they are
+sealed by the person's own browser and only a member reads them. The rows are
+their own tables, not a mark on the live ones, so no query that decides who
+reads a number can count a held person by mistake;
+`TestHoldTablesHaveOneReader` keeps them to one file.
 
 *Settled* is a confirmed generation whose own dry run an operator read. A
 platform restored from an old backup starts a new generation: until both,
 every removal is held and nobody held comes back.
 
-*Nothing that destroys a key runs by itself.* Another person's grant is a
-row, and a row of random bytes looks the same, so no pass ends a hold that
-keeps a key. A release is an operator's, and stands on a signed answer
-newer than the hold. That answer must be of the stored document's version
-too: an older one that agreed with the document of its day says nothing of
-the one a feed page stored since.
+*Nothing that destroys a number's key runs by itself.* Another person's grant
+is a row, and a row of random bytes looks the same, so no pass ends a hold
+that keeps a key. One that keeps none ends once the generation is settled,
+and the saved AI keys go with it, as in any settled removal: the dry run that
+settled it counts them. A release is an operator's, and stands on a signed
+answer newer than the hold. That answer must be of the stored document's
+version too: an older one that agreed with the document of its day says
+nothing of the one a feed page stored since.
 
 *A suspension keeps, a recovery replaces.* A suspended person may come
 back tomorrow, so what cannot be remade stays (memberships, flags, key

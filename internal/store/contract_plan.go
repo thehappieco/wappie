@@ -495,7 +495,7 @@ func planHoldsTx(ctx context.Context, tx pgx.Tx, st applyState) ([]ApplyAction, 
 			continue
 		}
 		h := heldAccount{Hold: hold, st: st}
-		if _, h.doc, err = accountTx(ctx, tx, st, h.Sub); err != nil {
+		if h.acct, h.doc, err = accountTx(ctx, tx, st, h.Sub); err != nil {
 			return nil, err
 		}
 		if err := scope(ctx, tx, h.Workspace, uuid.Nil); err != nil {
@@ -512,6 +512,13 @@ func planHoldsTx(ctx context.Context, tx pgx.Tx, st applyState) ([]ApplyAction, 
 			st.sim.place(h.Workspace, a.User, simPlace{role: h.role(), account: true})
 		case HoldGone:
 			a.Kind = ApplyHoldGone
+		}
+		if as != "" {
+			items, err := h.savedKeysEndTx(ctx, tx, as)
+			if err != nil {
+				return nil, err
+			}
+			a.Lost.Keychain = int64(len(items))
 		}
 		out = append(out, a)
 	}
@@ -696,7 +703,7 @@ func (a ApplyAction) Line() string {
 		if a.Kind == ApplyHoldGone {
 			as = HoldGone
 		}
-		return fmt.Sprintf("hold_ends id=%s workspace=%s user=%s as=%s", planID(a.Hold), ws, user, as)
+		return fmt.Sprintf("hold_ends id=%s workspace=%s user=%s as=%s keychain=%d", planID(a.Hold), ws, user, as, l.Keychain)
 	case PlanInviterUnknown:
 		return fmt.Sprintf("%s workspace=%s user=%s keys=%d", a.Kind, ws, user, l.Keys)
 	case PlanUnlinkedMember:

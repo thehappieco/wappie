@@ -142,8 +142,8 @@ func listHolds(ctx context.Context, c *store.Contract, all bool, out io.Writer) 
 		if h.ClosedAt != nil {
 			ended = fmt.Sprintf(" ended=%s as=%s", age(now, h.ClosedAt), h.ClosedAs)
 		}
-		w.f("hold %s workspace=%s sub=%s user=%s role=%s for=%s numbers=%d grants=%d opened=%s by=%s told=%s answered=%s%s", h.ID, h.Workspace, h.Sub,
-			user, h.Role, h.Reasons(), h.Numbers, h.Grants, age(now, &h.OpenedAt), by, age(now, h.ToldAt), age(now, answered[h.Sub]), ended)
+		w.f("hold %s workspace=%s sub=%s user=%s role=%s for=%s numbers=%d grants=%d saved_ai_keys=%d opened=%s by=%s told=%s answered=%s%s", h.ID, h.Workspace, h.Sub,
+			user, h.Role, h.Reasons(), h.Numbers, h.Grants, h.SavedKeys, age(now, &h.OpenedAt), by, age(now, h.ToldAt), age(now, answered[h.Sub]), ended)
 		if h.ClosedAt != nil {
 			continue
 		}
@@ -238,7 +238,8 @@ func showRelease(ctx context.Context, c *store.Contract, id uuid.UUID, out io.Wr
 		return err
 	}
 	w := &lines{w: out}
-	w.f("a release of hold %s deletes %d keys of %s for good; nothing undoes it", id, holds[i].Grants, numbers(len(kept)))
+	w.f("a release of hold %s deletes %d keys of %s and %d saved AI keys for good; nothing undoes it", id, holds[i].Grants, numbers(len(kept)),
+		holds[i].SavedKeys)
 	lost := 0
 	for _, n := range kept {
 		if n.Unreadable {

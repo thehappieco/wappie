@@ -86,7 +86,8 @@ func (w *applyWorld) firstPass(t *testing.T) []string {
 		if e.Hold.ClosedAs == store.HoldReturned {
 			kind = store.ApplyHoldReturned
 		}
-		did.Actions = append(did.Actions, store.ApplyAction{Kind: kind, Hold: e.Hold.ID, Workspace: e.Hold.Workspace, User: *e.Hold.User})
+		did.Actions = append(did.Actions, store.ApplyAction{Kind: kind, Hold: e.Hold.ID, Workspace: e.Hold.Workspace, User: *e.Hold.User,
+			Lost: store.LossCounts{Keychain: e.SavedKeys}})
 	}
 	orphans, err := w.c.SweepOrphanServices(ctx)
 	if err != nil {
@@ -253,7 +254,7 @@ func planCases() []planCase {
 			w.put(t, b, docSpec{})
 			return []string{
 				line("member_added sub=%s user=%s workspace=%s role=member", a.sub, a.user, team),
-				line("hold_ends id=%s workspace=%s user=%s as=returned", holds[0].ID, team, a.user),
+				line("hold_ends id=%s workspace=%s user=%s as=returned keychain=0", holds[0].ID, team, a.user),
 				line("member_lost sub=%s user=%s workspace=%s role=member held=none stranded=0 sessions=0 keys=0 connections=0 grants=1 "+
 					"permissions=1 keychain=0 invites=0", b.sub, b.user, team),
 				line("orphan_service workspace=%s keys=0 grants=1 keychain=0", team),
@@ -332,6 +333,7 @@ func planCases() []planCase {
 				if p != gone {
 					w.reads(t, team, w.number(t, team), p.user)
 				}
+				w.keychain(t, team, p.user, w.at(t, "-1 hour"))
 				w.put(t, p, docSpec{})
 			}
 			w.settle(t, "unconfirmed")
@@ -350,8 +352,8 @@ func planCases() []planCase {
 			}
 			return []string{
 				line("member_added sub=%s user=%s workspace=%s role=admin", back.sub, back.user, team),
-				line("hold_ends id=%s workspace=%s user=%s as=returned", ids[back.sub], team, back.user),
-				line("hold_ends id=%s workspace=%s user=%s as=gone", ids[gone.sub], team, gone.user),
+				line("hold_ends id=%s workspace=%s user=%s as=returned keychain=0", ids[back.sub], team, back.user),
+				line("hold_ends id=%s workspace=%s user=%s as=gone keychain=1", ids[gone.sub], team, gone.user),
 				line("hold_open id=%s workspace=%s user=%s", ids[stays.sub], team, stays.user),
 			}
 		}},

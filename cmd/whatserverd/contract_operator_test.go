@@ -581,7 +581,7 @@ func TestOperatorLiftsAWrongRemoval(t *testing.T) {
 	w.observe(t)
 	w.does(t, 0, words("holds told %s -by ana", h), "told of hold "+h.String())
 	w.does(t, 0, words("holds told %s -by bruno", h), "already told")
-	out := w.does(t, 0, words("holds"), fmt.Sprintf("hold %s workspace=%s sub=%s user=%s role=member for=strands numbers=1 grants=1 opened=", h, w.team, w.p.sub, w.p.user),
+	out := w.does(t, 0, words("holds"), fmt.Sprintf("hold %s workspace=%s sub=%s user=%s role=member for=strands numbers=1 grants=1 saved_ai_keys=0 opened=", h, w.team, w.p.sub, w.p.user),
 		" by=document told=", " answered=", fmt.Sprintf("  %s unreadable", w.device))
 	if strings.Contains(out, "=never") {
 		t.Fatalf("told and answered:\n%s", out)
@@ -885,7 +885,10 @@ func TestOperatorReleaseWithoutAnAnswer(t *testing.T) {
 	t.Cleanup(func() { releaseAnswerWait = old })
 	releaseAnswerWait = 300 * time.Millisecond
 	w, h := removedReader(t)
-	w.refuses(t, words("holds release %s", h), "nothing undoes it", w.device.String(), "its capture stops", fmt.Sprintf("contract holds release %s -unreadable 1 -by NAME", h))
+	w.exec(t, w.team, `INSERT INTO ai_keychain (id, tenant_id, user_id, provider, label, suffix, envelope)
+		VALUES ($1, $2, $3, 'anthropic', 'Chave', 'abcd', '\x01')`, uuid.New(), w.team, w.p.user)
+	w.does(t, 0, words("holds"), " grants=1 saved_ai_keys=1 opened=")
+	w.refuses(t, words("holds release %s", h), "deletes 1 keys of 1 number and 1 saved AI keys for good; nothing undoes it", w.device.String(), "its capture stops", fmt.Sprintf("contract holds release %s -unreadable 1 -by NAME", h))
 	release := words("holds release %s -unreadable 1 -by ana", h)
 	// Nobody asks the platform, or it is silent.
 	w.refuses(t, release, "no fresh answer from the platform; the hold stays")
@@ -914,6 +917,9 @@ func TestOperatorReleaseWithoutAnAnswer(t *testing.T) {
 	w.does(t, 0, release, "released hold "+h.String(), w.device.String()+" capture stopped")
 	if n := w.count(t, w.team, `SELECT count(*) FROM contract_held_grants`); n != 0 {
 		t.Fatalf("%d held keys after the release", n)
+	}
+	if n := w.count(t, w.team, `SELECT count(*) FROM ai_keychain WHERE deleted_at IS NULL OR envelope <> '\x'`); n != 0 {
+		t.Fatalf("%d saved AI keys after the release", n)
 	}
 	if got := w.acts(t); !slices.Equal(got, []string{"hold_release ana"}) {
 		t.Fatalf("the acts: %v", got)

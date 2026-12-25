@@ -18,12 +18,14 @@ import (
 // document asked for, goes, and only their key envelopes and flags stay,
 // sealed in contract_held_grants and contract_held_permissions until an
 // operator releases the hold or the person is back. Beside datacheck, which
-// counts them, this is the only file that names those two tables.
+// counts them, this is the only file that names those two tables. The
+// person's saved AI keys stay in ai_keychain, which only a member reads.
 //
-// Nothing that destroys a key runs by itself. A hold that keeps one ends
-// when a settled document lists the person again or an operator lifts it,
-// and both come back, or when an operator releases it, and both go for
-// good. The pass ends by itself only a hold that keeps no key.
+// Nothing that destroys a number's key runs by itself. A hold that keeps one
+// ends when a settled document lists the person again or an operator lifts
+// it, and both come back, or when an operator releases it, and both go for
+// good. The pass ends by itself only a hold that keeps no number's key; the
+// saved AI keys then go, as with any settled removal.
 
 // HoldRetention is how long an ended hold's row is kept: ids, times and
 // counts.
@@ -65,7 +67,7 @@ const (
 	HoldReleased HoldEnd = "released"
 	// HoldReturned: the person is back, with the keys.
 	HoldReturned HoldEnd = "returned"
-	// HoldGone: no key was left to keep.
+	// HoldGone: no number's key was left to keep.
 	HoldGone HoldEnd = "gone"
 )
 
@@ -85,7 +87,10 @@ type Hold struct {
 	Strands              int
 	LastOwner, Unsettled bool
 	// Numbers and Grants are what was sealed at the opening.
-	Numbers, Grants  int
+	Numbers, Grants int
+	// SavedKeys are the saved AI keys the person still has in the workspace,
+	// which a release empties. Only Holds counts them, for an open hold.
+	SavedKeys        int
 	ToldAt, ClosedAt *time.Time
 	ToldBy, ClosedBy string
 	ClosedAs         HoldEnd
@@ -117,6 +122,8 @@ type HoldEnded struct {
 	Paused, StillHeld []uuid.UUID
 	// Restored are the grants given back.
 	Restored int
+	// SavedKeys are the saved AI keys the end emptied.
+	SavedKeys int64
 }
 
 // HoldRecheck is a pass over the open holds.
@@ -296,8 +303,10 @@ func (c *Contract) Holds(ctx context.Context, openOnly bool) ([]Hold, error) {
 			if err := scope(ctx, tx, out[i].Workspace, uuid.Nil); err != nil {
 				return err
 			}
-			if err := tx.QueryRow(ctx, `SELECT count(*) > 0 AND bool_and(`+personHoldsSQL("g")+`)
-				FROM contract_held_grants g WHERE g.hold_id = $1`, out[i].ID).Scan(&out[i].Covered); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT count(*) > 0 AND bool_and(`+personHoldsSQL("g")+`),
+					(SELECT count(*) FROM ai_keychain k WHERE k.tenant_id = $2 AND k.user_id = $3 AND k.deleted_at IS NULL)
+				FROM contract_held_grants g WHERE g.hold_id = $1`, out[i].ID, out[i].Workspace, out[i].User).
+				Scan(&out[i].Covered, &out[i].SavedKeys); err != nil {
 				return err
 			}
 		}
@@ -436,7 +445,42 @@ func (h heldAccount) readmit(ctx context.Context, tx pgx.Tx, role, operator stri
 	if err != nil {
 		return HoldEnded{}, err
 	}
+	if ended.SavedKeys, err = h.emptySavedTx(ctx, tx, HoldReturned); err != nil {
+		return HoldEnded{}, err
+	}
 	return *ended, h.changed(ctx, tx)
+}
+
+// savedKeysEndTx are the person's saved AI keys in the workspace that end
+// with the hold: all of them when they are gone for good, and on a return
+// those of a recovery applied while they were out, which looked only where
+// they were. One not applied yet ends them itself. tx is scoped to the
+// workspace.
+func (h heldAccount) savedKeysEndTx(ctx context.Context, tx pgx.Tx, as HoldEnd) ([]uuid.UUID, error) {
+	var before *time.Time
+	if as == HoldReturned {
+		if before = h.acct.credentialsAt; before == nil || risen(before, h.acct.appliedCredentialsAt) {
+			return nil, nil
+		}
+	}
+	items, err := savedKeysTx(ctx, tx, h.Workspace, *h.User, before)
+	ids := make([]uuid.UUID, 0, len(items))
+	for _, k := range items {
+		ids = append(ids, k.id)
+	}
+	return ids, err
+}
+
+// emptySavedTx empties them, and says how many.
+func (h heldAccount) emptySavedTx(ctx context.Context, tx pgx.Tx, as HoldEnd) (int64, error) {
+	ids, err := h.savedKeysEndTx(ctx, tx, as)
+	if err != nil || len(ids) == 0 {
+		return 0, err
+	}
+	// No live connection uses them: those the person made ended with the
+	// removal, and only their own may.
+	_, n, err := emptyKeychainTx(ctx, tx, h.Workspace, *h.User, ids)
+	return n, err
 }
 
 // changed makes due what the platform is shown of the workspace.
@@ -447,11 +491,12 @@ func (h heldAccount) changed(ctx context.Context, tx pgx.Tx) error {
 	return workspacesChangedTx(ctx, tx, h.Workspace)
 }
 
-// ReleaseHold deletes for good the keys and flags a hold keeps, in any
-// mode, for the operator by. It is refused unless the generation is
-// confirmed (at enforce, its dry run read too), the stored document leaves
-// the person out of the workspace, and the platform's last signed answer,
-// newer than the hold and under HoldAnswerFor old, is that document.
+// ReleaseHold deletes for good the keys and flags a hold keeps, and the
+// person's saved AI keys there, in any mode, for the operator by. It is
+// refused unless the generation is confirmed (at enforce, its dry run read
+// too), the stored document leaves the person out of the workspace, and the
+// platform's last signed answer, newer than the hold and under
+// HoldAnswerFor old, is that document.
 // unreadable is how many numbers the operator says no person will be able
 // to read afterwards (HoldNumbers); any other count changes nothing. A live
 // number nobody can read any more, and whose current key no other open hold
@@ -485,6 +530,9 @@ func (c *Contract) ReleaseHold(ctx context.Context, id uuid.UUID, by string, unr
 			return err
 		}
 		if err := dropHeldTx(ctx, tx, id); err != nil {
+			return err
+		}
+		if out.SavedKeys, err = h.emptySavedTx(ctx, tx, HoldReleased); err != nil {
 			return err
 		}
 		if out.Hold, err = scanHold(tx.QueryRow(ctx, `UPDATE contract_holds SET closed_at = clock_timestamp(), closed_as = 'released', closed_by = $2,
@@ -698,8 +746,8 @@ func (c *Contract) recheckHold(ctx context.Context, id uuid.UUID) (*HoldEnded, e
 		ended := HoldEnded{}
 		if as == HoldReturned {
 			ended, err = h.readmit(ctx, tx, h.role(), "")
-		} else if err = dropHeldTx(ctx, tx, id); err == nil {
-			ended.Hold, err = closeHoldTx(ctx, tx, id, as, "")
+		} else {
+			ended, err = h.gone(ctx, tx)
 		}
 		out = &ended
 		return err
@@ -712,6 +760,25 @@ func (c *Contract) recheckHold(ctx context.Context, id uuid.UUID) (*HoldEnded, e
 		return nil, err
 	}
 	return out, nil
+}
+
+// gone ends a hold that keeps no number's key.
+func (h heldAccount) gone(ctx context.Context, tx pgx.Tx) (HoldEnded, error) {
+	var out HoldEnded
+	err := dropHeldTx(ctx, tx, h.ID)
+	if err != nil {
+		return out, err
+	}
+	if out.SavedKeys, err = h.emptySavedTx(ctx, tx, HoldGone); err != nil {
+		return out, err
+	}
+	if out.SavedKeys > 0 {
+		if err := h.changed(ctx, tx); err != nil {
+			return out, err
+		}
+	}
+	out.Hold, err = closeHoldTx(ctx, tx, h.ID, HoldGone, "")
+	return out, err
 }
 
 // end is how the pass may end the hold now, "" when it stays.
@@ -740,7 +807,7 @@ func (c *Contract) RetainHolds(ctx context.Context) (int64, error) {
 
 func logHoldEnded(ctx context.Context, e HoldEnded) {
 	obs.LoggerFrom(ctx).Info("contract hold: closed", "hold", e.Hold.ID, "workspace", e.Hold.Workspace, "as", e.Hold.ClosedAs,
-		"grants", e.Restored, "paused", len(e.Paused))
+		"grants", e.Restored, "paused", len(e.Paused), "saved_keys", e.SavedKeys)
 }
 
 // errNoOperator refuses an operator's act with nobody's name on it.

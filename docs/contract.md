@@ -2300,10 +2300,11 @@ made so in one transaction per account:
   name; the person is in each listed team with the document's role, active.
   A demotion ends their sessions there and expires the invitations they
   made, the last owner's too;
-- their membership in a recorded workspace it does not list goes, with
-  every effect of a removal and their saved AI keys there; for a closed
-  account, in every team. Never their personal workspace, a service
-  account's place or a membership with a deadline;
+- their membership in a recorded workspace it does not list goes, with every
+  effect of a removal and their saved AI keys there (a [held
+  one](#held-removals) keeps those); for a closed account, in every team.
+  Never their personal workspace, a service account's place or a membership
+  with a deadline;
 - a team's name follows the document at the highest `wversion`, and its
   closure suspends it; open again it is active only if the contract
   suspended it. A personal workspace is never renamed. The document that
@@ -2413,9 +2414,10 @@ at that moment, as a move does with those of its person, waits too. The
 rest waits, and the revocation time is not marked applied until all of it
 is done.
 
-A person removed by the console keeps their saved AI keys there. When a
-document puts them back, those made before the latest
-`credentials_revoked_at` end with the return, as a recovery's.
+A person removed by the console keeps their saved AI keys there, and so
+does one whose removal is held. When they are back, those made before the
+latest `credentials_revoked_at` applied end with the return, as a
+recovery's.
 
 **A service account a recovery stops** loses every API key acting as it.
 It is then removed, unless it holds the key of a number and epoch, a
@@ -2465,6 +2467,10 @@ sealed, in a hold (`contract_holds`), when:
 - the generation is not settled (`unsettled`): not confirmed, or its dry
   run not read by an operator. An operator's own removal never is.
 
+Their saved AI keys stay where they are, sealed by their own browser:
+nobody out of the workspace reads them, and the AI connections that used
+them ended. The removal's line then says `keychain=0`.
+
 A held person is not a member, reader, key holder or backup anywhere, and
 no other way in works while the hold is open. The numbers go on capturing.
 For each number stranded, `item.stranded` is recorded with the removal,
@@ -2473,18 +2479,20 @@ once, by the app, with no cause; the team's other active owners get a
 
 A hold ends as:
 
-- `returned`: a settled document lists the person again, or an operator
-  lifts it. Every envelope and flag is back as it was. At enforce a lift
-  needs the document to list the person, and gives its role; at `observe`
-  and `off` it gives back the role they had;
-- `released`: an operator deletes the keys for good. It needs a confirmed
-  generation (at enforce, a settled one), a signed answer of the platform
-  newer than the hold and at most 5 minutes old that is the stored document
-  and leaves the person out, and the right count of the numbers that become
-  unreadable. A live number nobody can read any more, and whose current key
-  no other open hold keeps, stops, with the cause `no_reader`;
-- `gone`: no key was left to keep. The pass ends such a hold by itself once
-  the generation is settled, but never the last owner's.
+- `returned`: a settled document lists the person again, or an operator lifts
+  it. Every envelope and flag is back as it was, and the saved AI keys are
+  theirs again. At enforce a lift needs the document to list the person, and
+  gives its role; at `observe` and `off` it gives back the role they had;
+- `released`: an operator deletes the keys for good, the saved AI keys with
+  them. It needs a confirmed generation (at enforce, a settled one), a signed
+  answer of the platform newer than the hold and at most 5 minutes old that
+  is the stored document and leaves the person out, and the right count of
+  the numbers that become unreadable. A live number nobody can read any more,
+  and whose current key no other open hold keeps, stops, with the cause
+  `no_reader`;
+- `gone`: no number's key was left to keep. The pass ends such a hold by
+  itself once the generation is settled, but never the last owner's. The
+  removal is then as any settled one, and the saved AI keys go.
 
 Nothing deletes a held key by itself, but its number's purge: another
 person's row for the key proves nothing. An ended hold's row, ids and
@@ -2515,7 +2523,7 @@ confirmed it plans as if it were read. Ids, codes and counts only.
 | `member_lost` | a removal, with everything it ends; `held=` says why it would be held, and `stranded=` how many numbers it leaves with no reader |
 | `account_suspended`, `account_enabled`, `sessions_ended`, `credentials_stopped`, `closing_seen` | the account; `window=` counts what an older session made after the recovery |
 | `service_removed`, `service_kept`, `orphan_service` | a service account |
-| `hold_ends` | an open hold, `as=returned` or `gone` |
+| `hold_ends` | an open hold, `as=returned` or `gone`; `keychain=` counts the saved AI keys that go with its end |
 | `part_held` | what would wait, with the `apply_held` above; with `workspace_moving`, what waits for the move has its own lines too |
 | `hold_open` | a hold that stays |
 | `person_missing` | a person with no document of this generation |
@@ -2591,8 +2599,8 @@ refused, and nothing changed. A workspace that is busy, as in a move, is a
 refusal after 5 seconds.
 
 - **`holds`** lists the open holds, the oldest first, with why, how many
-  numbers and keys each keeps, when the platform was told and last
-  answered about the person, and what a release would do to each number:
+  numbers, keys and saved AI keys each keeps, when the platform was told and
+  last answered about the person, and what a release would do to each number:
   `unreadable`, `another person can read it` or `also in hold H`. It ends by
   saying that an owner may have confirmed such a removal on Members, which no
   document tells: the platform's activity log shows `member.removed_anyway`.
@@ -2600,11 +2608,11 @@ refusal after 5 seconds.
 - **`holds lift`** gives the person back their place, flags and keys. At
   enforce it is refused unless the document lists them. At `observe`, while
   the document still leaves them out, the dry run lists them as lost.
-- **`holds release`** is the only command that destroys. Without
-  `-unreadable` it says which numbers nobody will be able to read
-  afterwards, and stops there. With it, it asks the platform about the
-  person and waits up to 30 seconds for the answer; with none, or one that
-  lists them, the hold stays.
+- **`holds release`** is the only command that destroys: the held keys and
+  the person's saved AI keys there. Without `-unreadable` it says which
+  numbers nobody will be able to read afterwards, and stops there. With it,
+  it asks the platform about the person and waits up to 30 seconds for the
+  answer; with none, or one that lists them, the hold stays.
 - **`member remove`** removes a person from a team as a document would,
   with the same effects, event and hold: for a removal the platform tells
   while the contract is at `observe` or off. At enforce a person with a
