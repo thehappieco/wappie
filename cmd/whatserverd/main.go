@@ -85,7 +85,13 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
                    diff [--tenant T] | mode off|observe | settings off|read|on|status |
                    entitlements off|observe|usage|hold|release|status |
                    trial-key init|check --probe|suspend|resume | cloud on|off|status |
-                   assistants on|off|status
+                   assistants on|off|status |
+                   apply -dry-run [-sub S] | apply -read HEX -by NAME | ask [-wait 2m] |
+                   holds [-all] | holds told|lift H -by NAME | holds release H [-unreadable N -by NAME] |
+                   member remove -workspace W -sub S|-user U -dry-run|-by NAME |
+                   account lift|adopt -sub S -by NAME | team lift|adopt -workspace W -by NAME |
+                   services | services end -workspace W -user U [-confirmed -by NAME] |
+                   services inviter -workspace W -user U -sub S|-none -by NAME
        whatserverd contract-secret seal | promote | unpromote | drop | reset | capabilities ...
 `
 

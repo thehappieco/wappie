@@ -327,6 +327,15 @@ func alsoHeldSQL(g string) string {
 		WHERE o.device_id = ` + g + `.device_id AND o.epoch = ` + g + `.epoch AND o.hold_id <> ` + g + `.hold_id)`
 }
 
+// returnedKeySQL holds for a grant (alias g) whose key one of the holds in
+// the parameter holds keeps with Read, as readmitTx gives them back: a flag
+// row missing is Read (0023).
+func returnedKeySQL(g, holds string) string {
+	return `EXISTS (SELECT 1 FROM contract_held_grants rg
+		LEFT JOIN contract_held_permissions rp ON rp.hold_id = rg.hold_id AND rp.device_id = rg.device_id
+		WHERE rg.hold_id = ANY (` + holds + `) AND rg.device_id = ` + g + `.device_id AND rg.epoch = ` + g + `.epoch AND coalesce(rp.can_read, true))`
+}
+
 // HoldNumbers lists the numbers an open hold keeps keys or flags of, in id
 // order, and what a release would do to each. An ended hold keeps none.
 func (c *Contract) HoldNumbers(ctx context.Context, id uuid.UUID) ([]HoldNumber, error) {

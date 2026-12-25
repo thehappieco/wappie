@@ -140,7 +140,8 @@ func (a *app) logContractStart(ctx context.Context) {
 // (systemd-run with the platform-contract group and runtime.env as its
 // environment, the release as its working directory). check reads no .env
 // and no database; status, diff and mode read the database and never
-// migrate it (contract_status.go).
+// migrate it (contract_status.go), and so do the operator's commands
+// (contract_apply.go, contract_operator.go).
 func contractCommand(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
 		return usageError{arg: "contract"}
@@ -164,6 +165,8 @@ func contractCommand(args []string, stdout io.Writer) error {
 		return contractCloudCommand(args[1:], stdout)
 	case "assistants":
 		return contractAssistantsCommand(args[1:], stdout)
+	case "apply", "ask", "holds", "member", "account", "team", "services":
+		return contractOperate(args, stdout)
 	}
 	return usageError{arg: "contract " + strings.Join(args, " ")}
 }

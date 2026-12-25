@@ -323,10 +323,22 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			{"whatserverd contract cloud status [--check]", "cloud on|off|status"},
 			{"whatserverd contract assistants on|off --platform-told", "assistants on|off|status"},
 			{"whatserverd contract assistants status [--check]", "assistants on|off|status"},
+			{"whatserverd contract apply -dry-run [-sub S]", "apply -dry-run [-sub S]"},
+			{"whatserverd contract apply -read HEX -by NAME", "apply -read HEX -by NAME"},
+			{"whatserverd contract ask [-wait 2m]", "ask [-wait 2m]"},
+			{"whatserverd contract holds [-all]", "holds [-all]"},
+			{"whatserverd contract holds told H -by NAME", "holds told|lift H -by NAME"},
+			{"whatserverd contract holds lift H -by NAME", "holds told|lift H -by NAME"},
+			{"whatserverd contract holds release H [-unreadable N -by NAME]", "holds release H [-unreadable N -by NAME]"},
+			{"whatserverd contract member remove -workspace W (-sub S | -user U) (-dry-run | -by NAME)", "member remove -workspace W -sub S|-user U -dry-run|-by NAME"},
+			{"whatserverd contract account lift|adopt -sub S -by NAME", "account lift|adopt -sub S -by NAME"},
+			{"whatserverd contract team lift|adopt -workspace W -by NAME", "team lift|adopt -workspace W -by NAME"},
+			{"whatserverd contract services end -workspace W -user U [-confirmed -by NAME]", "services end -workspace W -user U [-confirmed -by NAME]"},
+			{"whatserverd contract services inviter -workspace W -user U (-sub S | -none) -by NAME", "services inviter -workspace W -user U -sub S|-none -by NAME"},
 		} {
 			says("contract.md", c.doc)
 			if !strings.Contains(c.doc, "settings") && !strings.Contains(c.doc, "entitlements") && !strings.Contains(c.doc, "trial-key") &&
-				!strings.Contains(c.doc, " cloud ") && !strings.Contains(c.doc, " assistants ") {
+				!strings.Contains(c.doc, " cloud ") && !strings.Contains(c.doc, " assistants ") && !strings.Contains(c.doc, "NAME") {
 				says("deployment.md", c.doc)
 			}
 			if !strings.Contains(usage, c.usage) {
@@ -352,6 +364,28 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 		if err := contractModeCommand([]string{"sideways"}, &bytes.Buffer{}); !errors.As(err, new(usageError)) {
 			t.Errorf("contract mode sideways: %v", err)
+		}
+		// Each operator's command is one contract knows, and no word of any
+		// reaches enforce.
+		for name := range contractOperations {
+			if err := contractCommand([]string{name, "extra"}, io.Discard); exitStatus(err) != exitUsage || errors.As(err, new(usageError)) {
+				t.Errorf("contract %s extra: %v", name, err)
+			}
+			says("contract.md", "whatserverd contract "+name)
+		}
+		if err := contractModeCommand([]string{"enforce"}, io.Discard); !errors.As(err, new(usageError)) {
+			t.Errorf("contract mode enforce: %v", err)
+		}
+		if askWait != 2*time.Minute || releaseAnswerWait != 30*time.Second {
+			t.Errorf("an ask waits %s, a release %s", askWait, releaseAnswerWait)
+		}
+		for _, line := range []string{"behind: sub %s answers version %s, stored %s", "waiting: sub %s has not answered", "asked %d, answered %d",
+			"generation %s confirmed=%t", "%d people, %d actions, %d held, %d findings", "digest %x"} {
+			codeSays(line)
+		}
+		for _, kind := range []string{store.PlanPersonMissing, store.PlanTeamOwnerless, store.PlanCredentialsUnproven, store.PlanInviterUnknown,
+			store.PlanUnlinkedMember, store.PlanHoldOpen, store.PlanKeptService, store.HeldOrphanLastKey, store.ApplyOperatorDisable} {
+			says("contract.md", "`"+kind+"`")
 		}
 		if store.SettingsOff != "off" || store.SettingsRead != "read" || store.SettingsOn != "on" {
 			t.Errorf("the settings modes are %q, %q and %q", store.SettingsOff, store.SettingsRead, store.SettingsOn)

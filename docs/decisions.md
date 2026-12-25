@@ -3634,3 +3634,81 @@ neither removes anybody nor stays pending.
 
 Tests: `contract_apply_test.go`, `contract_apply_account_test.go`,
 `contract_holds_test.go` and `contract_apply_race_test.go` in `internal/store`.
+
+**DS62. The dry run and the switch.** Enforce goes on what an operator read.
+The switch to enforce may remove people and end their keys within seconds,
+so nobody makes it on a mode's name alone. `contract apply -dry-run`
+prints what the first pass would do, and the switch takes the digest of
+those lines: it takes the plan again under the lock every document takes,
+and refuses when one line differs. The same reading settles a new
+generation after the platform was restored (`contract apply -read`).
+`SwitchToEnforce` is in the store and no command runs it yet.
+
+*The dry run is the engine.* It is the apply with nothing written, not a
+second description of it, so it cannot fall behind. Two things are its own.
+It keeps what its earlier steps would have changed, since the rows still
+say otherwise: of two people who are each other's only backup, removed
+together, the first strands nothing and the second does. And it ignores how
+far each document was applied, which the switch clears with `apply_last_at`,
+so the first pass goes over everyone in the plan's order. The times applied
+stay: cleared, a second switch would end again what came after them.
+
+*It says who is missing.* The engine skips a person with no document; the
+plan names them, and the rest a pass cannot see: a member no document can
+list, a service account no recovery reaches, what an old session made when
+its row is gone. Those are findings, and the pilot switches only when there
+are none.
+
+*It says what a move holds back.* While a number moves out of a team, a pass
+leaves that team's part for the next one. The dry run names the part held
+and also says the whole of it, a removal with its counts: whoever reads the
+dry run, or settles a generation by it, answers for what comes after the
+move. And no line has a name, so a created or renamed team has the version
+its name comes from, which another name changes.
+
+*One lock before the snapshot.* The switch reads in one REPEATABLE READ
+transaction. A row lock would take its snapshot before it waits, and a
+document stored meanwhile would be missing from the plan; `LOCK TABLE`
+waits first. What it writes that changed since makes it start again.
+
+*An answer is not a fresh feed.* A feed page says that nothing changed for
+those whose versions agree, and a platform restored from a backup without a
+new generation says that too. So the switch asks for each person's own
+signed answer of the last hour that is the stored document, and
+`contract ask` has the leader get them: a command holds no secret and
+calls nobody. It names the person whose answer is another version.
+
+Tests: `contract_plan_test.go` and `contract_switch_test.go` in
+`internal/store`, `asks_test.go` in `internal/membership`,
+`contract_apply_test.go` in `cmd/whatserverd`.
+
+**DS63. What an operator does by hand.** Whatever the documents did wrongly
+has to be undone when the platform, its socket and the server may all be the
+problem. So the operator's commands need the database and nothing else, take
+the engine's own functions, locks and refusals, and each records its act in
+its own transaction.
+
+*The document wins at enforce.* A lift over a document that still says
+otherwise would last until the next pass, so it is refused there, and the
+way is back to `observe`. An enable that waits for its proof is the
+exception: the document already says active.
+
+*A release is the one act that destroys,* so it alone needs the platform:
+a new signed answer that the person is out, and from the operator the
+number of numbers nobody will read, which is counted again under the locks.
+
+*A removal by hand is the document's,* with its event and its hold, and at
+enforce it is the platform's alone. A person with no `sub` is removed by
+hand in any mode, and never held: no document could repeat the removal, so
+nothing could ever end the hold but the operator's own word.
+
+*An inviter said by hand* has no time of the invitation. It takes the
+earliest it can have been, 7 days before the account, so a recovery in
+between stops the service: one stopped by mistake is made again, and one
+left to an intruder is not seen. That holds for a recovery applied before
+the inviter was said, which knew nothing of the service: the command clears
+that recovery's applied time, and the next pass at enforce takes it again.
+What else it names has ended already.
+
+Tests: `contract_operator_test.go` in `cmd/whatserverd`, where a person
+signs in and opens an old message after each lift.

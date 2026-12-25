@@ -2095,9 +2095,11 @@ SHARE`, behind a purge's `FOR UPDATE`), then its `item_events` rows in
 ## What enforce adds
 
 The engine that applies the documents is in the code (`internal/store`,
-DS61 in [decisions](decisions.md)), and nothing calls it yet: no pass
-runs it, no command switches to enforce, and every apply refuses in any
-other mode with nothing written.
+DS61 in [decisions](decisions.md)), and no pass runs it yet: no command
+switches to enforce, and every apply refuses in any other mode with
+nothing written. What an operator can run is [the dry run](#the-dry-run-contract-apply),
+which writes nothing, [the ask](#asking-the-platform-again-contract-ask) and
+[the commands by hand](#by-hand), which work in any mode.
 
 ### Applying the documents
 
@@ -2254,6 +2256,135 @@ Nothing deletes a held key by itself, but its number's purge: another
 person's row for the key proves nothing. An ended hold's row, ids and
 counts only, is deleted after 13 months. Each command that changed
 something records who ran it (`contract_operator_acts`).
+
+### The dry run: contract apply
+
+```
+whatserverd contract apply -dry-run [-sub S]
+whatserverd contract apply -read HEX -by NAME
+```
+
+`-dry-run`, in any mode, prints what a first pass at enforce would do, one
+line each, and writes nothing. It is the engine itself, run without
+writing (DS62 in [decisions](decisions.md)): it goes over every recorded
+workspace, every person Wappie holds, the open holds and the orphan
+service accounts, in a pass's order, each step after what the ones before
+would have changed. It ignores how far each document was applied, so what
+somebody changed here by hand since shows too, and with the generation
+confirmed it plans as if it were read. Ids, codes and counts only.
+
+| Line | |
+|---|---|
+| `person` | a person gone over, with the document's status, whether it names their personal workspace (`personal=match`, `mismatch` or `none`), and its teams |
+| `team_created`, `team_renamed`, `team_closed`, `team_reopened` | the team itself; created or renamed, `wversion=` is the version its name comes from, since no line has a name |
+| `member_added`, `member_enabled`, `role_changed` | a place in a team |
+| `member_lost` | a removal, with everything it ends; `held=` says why it would be held, and `stranded=` how many numbers it leaves with no reader |
+| `account_suspended`, `account_enabled`, `sessions_ended`, `credentials_stopped`, `closing_seen` | the account; `window=` counts what an older session made after the recovery |
+| `service_removed`, `service_kept`, `orphan_service` | a service account |
+| `hold_ends` | an open hold, `as=returned` or `gone` |
+| `part_held` | what would wait, with the `apply_held` above; with `workspace_moving`, what waits for the move has its own lines too |
+| `hold_open` | a hold that stays |
+| `person_missing` | a person with no document of this generation |
+| `operator_disable` | the document says active, and an operator disabled them |
+| `team_ownerless` | an open team left with no active owner here |
+| `unlinked_member` | a person in a platform's team with no `sub`: no document can list or remove them |
+| `service_inviter_unknown` | a standing service account nobody knows the inviter of: no recovery stops it |
+| `credentials_unproven` | things made after a revocation over 30 days old, when the sessions that would say who made them are deleted |
+| `orphan_last_key` | an orphan's key of a number no person reads |
+| `kept_service` | a service account kept for its keys |
+
+Then the generation, the totals and the digest:
+
+```
+generation G confirmed=true
+2 people, 0 actions, 0 held, 0 findings
+digest <64 hex>
+```
+
+The findings, which a person must look at, are the lines from
+`person_missing` to `orphan_last_key`; `held` counts `part_held`,
+`hold_open` and each `member_lost` that would be held, which is an action
+too; `person` and `kept_service` count as neither. The digest is the
+SHA-256 of the generation and every line, in byte order. Exit `0` whatever
+it lists. With `-sub` it is one person, as things are now (what is applied
+already does not show), and has no digest.
+
+`-read`, at enforce only, says that an operator read the dry run of a new
+generation, after the platform was restored: that settles the generation.
+It takes the dry run again under the lock every document takes, and is
+refused (exit `3`, nothing changed) when its digest is another, with the
+new lines, when the generation is not confirmed, or while a person has no
+document of it. It applies nothing: the next pass does.
+
+### Asking the platform again: contract ask
+
+```
+whatserverd contract ask [-wait 2m]
+```
+
+No command calls the platform, so this one asks the leader, by a notice in
+the database, to GET the document of every person Wappie holds, one at a
+time at the round's pace, and waits until each answered since, with the
+document stored here: `asked N, answered N`, exit `0`. Someone whose
+answer is another version is printed at once, `behind: sub S answers
+version V, stored W`, and someone still silent at the end `waiting: sub S
+has not answered`; both exit `1`. A feed page is no answer about a person.
+With the contract off it exits `3`.
+
+### By hand
+
+```
+whatserverd contract holds [-all]
+whatserverd contract holds told H -by NAME
+whatserverd contract holds lift H -by NAME
+whatserverd contract holds release H [-unreadable N -by NAME]
+whatserverd contract member remove -workspace W (-sub S | -user U) (-dry-run | -by NAME)
+whatserverd contract account lift|adopt -sub S -by NAME
+whatserverd contract team lift|adopt -workspace W -by NAME
+whatserverd contract services
+whatserverd contract services end -workspace W -user U [-confirmed -by NAME]
+whatserverd contract services inviter -workspace W -user U (-sub S | -none) -by NAME
+```
+
+They need the database alone, so they work with the server stopped, with
+no socket and no secret (DS63); only `holds release` needs the running
+server and an answer of the platform. `-by` is a short name in lower case,
+never an address, and goes in `contract_operator_acts` with what changed.
+Exit `0` done, or already so; `1` a failure; `2` bad arguments; `3`
+refused, and nothing changed. A workspace that is busy, as in a move, is a
+refusal after 5 seconds.
+
+- **`holds`** lists the open holds, the oldest first, with why, how many
+  numbers and keys each keeps, when the platform was told and last
+  answered about the person, and what a release would do to each number:
+  `unreadable`, `another person can read it` or `also in hold H`. **`told`**
+  records that the platform was told.
+- **`holds lift`** gives the person back their place, flags and keys. At
+  enforce it is refused unless the document lists them. At `observe`, while
+  the document still leaves them out, the dry run lists them as lost.
+- **`holds release`** is the only command that destroys. Without
+  `-unreadable` it says which numbers nobody will be able to read
+  afterwards, and stops there. With it, it asks the platform about the
+  person and waits up to 30 seconds for the answer; with none, or one that
+  lists them, the hold stays.
+- **`member remove`** removes a person from a team as a document would,
+  with the same effects, event and hold: for a removal the platform tells
+  while the contract is at `observe` or off. At enforce a person with a
+  `sub` is the platform's to remove. `-user` is for an `unlinked_member`,
+  in any mode, and is refused when the removal would need a hold: no
+  document could ever repeat it. `-dry-run` prints the `member_lost` line.
+- **`account lift`** and **`team lift`** undo a suspension, whoever made
+  it, and **`adopt`** makes a document's the operator's own, which no
+  document lifts and which lets 0057's down-step run. What a suspension
+  ended does not come back. At enforce a lift is refused while the document
+  still asks for it; one of an account that waits for its proof
+  (`enable_unproven`) goes, with a warning to ask the platform.
+- **`services`** lists the kept service accounts and those with no known
+  inviter. **`services end`** says what goes, and with `-confirmed` ends a
+  kept one with its keys. **`services inviter`** says who invited a
+  standing one, or with `-none` that the operator did. A recovery of that
+  person since the invitation stops the account with the next pass at
+  enforce, also one applied before this was said.
 
 ### Not in this release
 

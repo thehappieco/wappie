@@ -28,18 +28,21 @@ import (
 // run was read.
 type applyWorld struct {
 	pool *pgxpool.Pool
-	c    *store.Contract
-	gen  uuid.UUID
-	ver  map[uuid.UUID]int64
-	pns  int
+	// backends are the pool's own sessions, told from other tests'.
+	backends *pgtest.Backends
+	c        *store.Contract
+	gen      uuid.UUID
+	ver      map[uuid.UUID]int64
+	pns      int
 	// last is each sub's last document, as put stored it.
 	last map[uuid.UUID]store.ContractDoc
 }
 
 func newApplyWorld(t *testing.T) *applyWorld {
 	t.Helper()
-	pool := pgtest.Fresh(t, migrate.Run)
-	w := &applyWorld{pool: pool, c: store.NewContract(pool), gen: uuid.New(), ver: map[uuid.UUID]int64{}, last: map[uuid.UUID]store.ContractDoc{}}
+	backends := &pgtest.Backends{}
+	pool := pgtest.FreshWith(t, migrate.Run, backends.Configure)
+	w := &applyWorld{pool: pool, backends: backends, c: store.NewContract(pool), gen: uuid.New(), ver: map[uuid.UUID]int64{}, last: map[uuid.UUID]store.ContractDoc{}}
 	w.exec(t, `UPDATE contract_state SET mode = 'observe', events_from = clock_timestamp(), generation = $1, generation_confirmed = true`, w.gen)
 	store.EnforceModeForTest(t, pool)
 	return w
@@ -1407,6 +1410,9 @@ func TestApplyLockOrder(t *testing.T) {
 			_, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE user_id = $1`, orphan)
 			return err
 		})
+		// The console removes only service accounts at enforce.
+		service := w.service(t, team, owner.user, w.at(t, "0 seconds"))
+		w.reads(t, team, device, service)
 		spec, at := docSpec{teams: teams, disabled: disabled}, w.at(t, "0 seconds")
 		switch round % 4 {
 		case 1:
@@ -1438,6 +1444,7 @@ func TestApplyLockOrder(t *testing.T) {
 				_, _, err := users.NewMemberInvitation(ctx, team, owner.user, store.RoleService, "")
 				return err
 			},
+			"RemoveMember":        func() error { return users.RemoveMember(ctx, team, owner.user, service) },
 			"SweepOrphanServices": func() error { _, err := w.c.SweepOrphanServices(ctx); return err },
 			"KeptServices":        func() error { _, err := w.c.KeptServices(ctx); return err },
 			"Housekeeping":        func() error { _, _, err := store.Housekeeping(ctx, w.pool, time.Hour); return err },
@@ -1448,10 +1455,6 @@ func TestApplyLockOrder(t *testing.T) {
 				}
 				return err
 			},
-		}
-		if round == 0 {
-			// A service account: at enforce the console removes no person.
-			calls["RemoveMember"] = func() error { return users.RemoveMember(ctx, team, owner.user, robot) }
 		}
 		var wg sync.WaitGroup
 		for name, call := range calls {

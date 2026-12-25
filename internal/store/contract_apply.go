@@ -146,6 +146,9 @@ type ApplyAction struct {
 	// removed or kept, and how many of the whole were made after the
 	// recovery by a session from before it.
 	Services, Window int64
+	// WVersion is the wversion a team_created or team_renamed takes the
+	// name from (docNameTx): the name itself is no action's.
+	WVersion int64
 }
 
 // ApplyCounts are an apply's counts, as its log line gives them.
@@ -275,6 +278,10 @@ type applyState struct {
 	confirmed  bool
 	// read is the generation whose dry run an operator read.
 	read *uuid.UUID
+	// anew: a plan that takes every workspace's version marker as null.
+	anew bool
+	// sim is what a plan's earlier steps changed; nil in an apply.
+	sim *planSim
 }
 
 // settled reports whether the stored generation is confirmed and its own dry
@@ -299,6 +306,9 @@ func applyStateTx(ctx context.Context, tx pgx.Tx, apply, gate bool) (applyState,
 	}
 	if gate && st.mode != ContractEnforce {
 		return st, ErrApplyNeedsEnforce
+	}
+	if !apply {
+		st.sim = newPlanSim()
 	}
 	return st, nil
 }
@@ -617,7 +627,7 @@ type applyRun struct {
 	members    map[uuid.UUID]applyMembership
 	facts      map[uuid.UUID]applyFacts
 
-	// looking is the look; wanted is what it found.
+	// looking is the look; wanted is what it, or a plan, found.
 	looking bool
 	wanted  map[uuid.UUID]bool
 	// locked are the workspaces the run may write in; left, why each other
@@ -638,9 +648,8 @@ type applyRun struct {
 	before, recovery *credentialTargets
 	// ended are the things a step ended by name; lost and demoted, the
 	// workspaces where the person's membership or their old role went, and
-	// what they had with it. suspended: this apply disabled the account.
+	// what they had with it.
 	ended, lost, demoted map[uuid.UUID]bool
-	suspended            bool
 
 	changed map[uuid.UUID]bool
 	losses  int
@@ -661,7 +670,8 @@ func applyAccountTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.UUID
 		return out, err
 	}
 	r := &applyRun{tx: tx, st: st, sub: sub, acct: acct, doc: *doc, closed: doc.Status == "closed", out: &out,
-		held: map[heldPart]bool{}, changed: map[uuid.UUID]bool{}, locked: map[uuid.UUID]bool{}, left: map[uuid.UUID]string{}}
+		held: map[heldPart]bool{}, changed: map[uuid.UUID]bool{}, locked: map[uuid.UUID]bool{}, left: map[uuid.UUID]string{},
+		wanted: map[uuid.UUID]bool{}}
 	out.Version = *acct.version
 	err = tx.QueryRow(ctx, `SELECT user_id FROM platform_identities WHERE sub = $1`, sub).Scan(&r.user)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -680,9 +690,16 @@ func applyAccountTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.UUID
 		if err := r.lock(ctx); err != nil {
 			return out, err
 		}
+	} else {
+		st.sim.person(r)
 	}
 	if err := r.run(ctx); err != nil {
 		return out, err
+	}
+	if !st.apply {
+		if err := r.heldByMoves(ctx); err != nil {
+			return out, err
+		}
 	}
 	for _, reason := range heldOrder {
 		for h := range r.held {
@@ -692,7 +709,7 @@ func applyAccountTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.UUID
 		}
 	}
 	if !st.apply {
-		return out, nil
+		return out, st.sim.unproven(ctx, r)
 	}
 	return out, r.mark(ctx)
 }
@@ -824,13 +841,17 @@ func (r *applyRun) writes() bool { return r.st.apply && !r.looking }
 // reach is asked by every step before it writes what a workspace's row
 // guards, and the step goes on only when it is true: in a plan, and in a
 // workspace the run holds. In the look it notes the workspace, which is how
-// a step puts it in the lock set; for one the run left it records why.
+// a step puts it in the lock set; for one the run left it records why. A
+// plan notes it too (heldByMoves).
 func (r *applyRun) reach(id uuid.UUID) bool {
 	switch {
 	case r.looking:
 		r.wanted[id] = true
 		return false
-	case !r.st.apply || r.locked[id]:
+	case !r.st.apply:
+		r.wanted[id] = true
+		return true
+	case r.locked[id]:
 		return true
 	case r.left[id] != "":
 		r.hold(r.left[id], id)
@@ -839,6 +860,23 @@ func (r *applyRun) reach(id uuid.UUID) bool {
 		r.hold(HeldWorkspaceBusy, id)
 	}
 	return false
+}
+
+// heldByMoves adds to a plan the parts that wait now because a number is
+// moving out of their workspace. The plan says them whole as well: they
+// come with the first pass after the move, and whoever reads the plan
+// answers for them.
+func (r *applyRun) heldByMoves(ctx context.Context) error {
+	for _, id := range sortedIDs(r.wanted) {
+		moving, err := moveRunningTx(ctx, r.tx, id)
+		if err != nil {
+			return err
+		}
+		if moving {
+			r.hold(HeldWorkspaceMoving, id)
+		}
+	}
+	return nil
 }
 
 // hold records a part left for a later pass, once.
@@ -858,7 +896,7 @@ func (r *applyRun) inWorkspace(ctx context.Context, id uuid.UUID) error {
 // run is the account's steps, in the design's order. It runs twice in an
 // apply (applyRun).
 func (r *applyRun) run(ctx context.Context) error {
-	r.ended, r.lost, r.demoted, r.suspended = map[uuid.UUID]bool{}, map[uuid.UUID]bool{}, map[uuid.UUID]bool{}, false
+	r.ended, r.lost, r.demoted = map[uuid.UUID]bool{}, map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
 	if err := r.targets(ctx); err != nil {
 		return err
 	}
@@ -958,7 +996,11 @@ func (r *applyRun) listed(ctx context.Context, w applyDocWorkspace) error {
 	if m.status != "active" {
 		r.out.add(ApplyAction{Kind: ApplyMemberEnabled, User: r.user, Workspace: w.ID})
 	}
+	r.st.sim.place(w.ID, r.user, simPlace{role: w.Role})
 	if !r.writes() {
+		if demotion {
+			return r.st.sim.demotionTakesTx(ctx, r.tx, w.ID, r.user)
+		}
 		return nil
 	}
 	if err := r.inWorkspace(ctx, w.ID); err != nil {
@@ -1013,8 +1055,10 @@ func (r *applyRun) join(ctx context.Context, w applyDocWorkspace) error {
 			returned.Count = int64(ended.Restored)
 		}
 	}
+	r.st.sim.place(w.ID, r.user, simPlace{role: w.Role, account: r.userStatus == "active"})
 	if hold != uuid.Nil {
 		r.out.add(returned)
+		r.st.sim.back(hold, r.user)
 	}
 	return r.recoverSaved(ctx, w.ID)
 }
@@ -1032,7 +1076,7 @@ func (r *applyRun) loss(ctx context.Context, id uuid.UUID) error {
 	if err := r.inWorkspace(ctx, id); err != nil {
 		return err
 	}
-	by := lossBy{generation: r.acct.generation, version: *r.acct.version, settled: r.st.settled(), ended: sortedIDs(r.ended)}
+	by := lossBy{generation: r.acct.generation, version: *r.acct.version, settled: r.st.settled(), ended: sortedIDs(r.over()), sim: r.st.sim}
 	l, err := applyMembershipLossTx(ctx, r.tx, id, r.user, r.sub, r.email, by, r.writes())
 	if err != nil {
 		return err
@@ -1043,6 +1087,9 @@ func (r *applyRun) loss(ctx context.Context, id uuid.UUID) error {
 	}
 	r.changed[id], r.lost[id] = true, true
 	l.report(r.out, id, r.user)
+	if r.st.sim != nil {
+		return r.st.sim.lossTakesTx(ctx, r.tx, id, r.user, r.email)
+	}
 	r.losses++
 	if applyFaultAfter > 0 && r.losses == applyFaultAfter && r.writes() {
 		return errApplyFault
@@ -1241,7 +1288,11 @@ func applyWorkspaceTx(ctx context.Context, tx pgx.Tx, st applyState, id uuid.UUI
 		return out, err
 	}
 	if created {
-		out.add(ApplyAction{Kind: ApplyTeamCreated, Workspace: id})
+		_, at, err := docNameTx(ctx, tx, id)
+		if err != nil {
+			return out, err
+		}
+		out.add(ApplyAction{Kind: ApplyTeamCreated, Workspace: id, WVersion: at})
 		if !st.apply {
 			return out, nil
 		}
@@ -1254,6 +1305,9 @@ func applyWorkspaceTx(ctx context.Context, tx pgx.Tx, st applyState, id uuid.UUI
 	var wversion, applied int64
 	err = tx.QueryRow(ctx, `SELECT kind, coalesce(status, ''), wversion, coalesce(applied_wversion, -1), coalesce(applied_status, '')
 		FROM contract_workspaces WHERE workspace_id = $1`+lock, id).Scan(&kind, &status, &wversion, &applied, &appliedStatus)
+	if st.anew {
+		applied = -1
+	}
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && wversion <= applied {
 		return out, nil
 	}
@@ -1289,7 +1343,7 @@ func applyWorkspaceTx(ctx context.Context, tx pgx.Tx, st applyState, id uuid.UUI
 		}
 		if newer && n != "" && n != name {
 			want = n
-			out.add(ApplyAction{Kind: ApplyTeamRenamed, Workspace: id})
+			out.add(ApplyAction{Kind: ApplyTeamRenamed, Workspace: id, WVersion: at})
 		}
 		switch {
 		case status == "closed" && tenantStatus == "active":

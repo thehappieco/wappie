@@ -994,6 +994,9 @@ whatserverd contract diff [--tenant T]
 whatserverd contract mode off|observe
 whatserverd contract settings off|read [--platform-told]
 whatserverd contract settings status [--check]
+whatserverd contract apply -dry-run [-sub S]
+whatserverd contract ask [-wait 2m]
+whatserverd contract holds [-all]
 ```
 
 Run them as the server's user, with the socket's group and its
@@ -1034,6 +1037,13 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
   prints the mode, the feed, the ledger and each section; its `--check`
   findings are `contract status --check`'s too
   ([the settings mode](contract.md#the-settings-mode)).
+- `contract apply -dry-run` prints what enforce would do to every person
+  and workspace, and writes nothing ([the dry run](contract.md#the-dry-run-contract-apply));
+  `contract ask` has the running server ask the platform about everyone
+  again ([the ask](contract.md#asking-the-platform-again-contract-ask)).
+- `contract holds`, `member`, `account`, `team` and `services` are what an
+  operator does by hand; those that write take `-by NAME` and work with the
+  server stopped, but for `holds release` ([by hand](contract.md#by-hand)).
 
 `whatserverd contract-secret seal|promote|unpromote|drop|reset|capabilities`
 is root's, at the owner's prompt only, and reads no `.env` and no database
@@ -1117,7 +1127,8 @@ the mode stays what it was. In this order:
      contract holds)`: what a hold keeps may be a number's only key;
    - `an account is suspended by a document: lift it or mark it as the
      operator's first`, and `a team is suspended by a document: lift it or
-     mark it as the operator's first`: an older binary cannot lift either;
+     mark it as the operator's first`: an older binary cannot lift either
+     (`whatserverd contract account lift|adopt`, `team lift|adopt`);
    - `a confirmed closing is under way: finish or cancel it first`: an
      older binary would purge its numbers with no approval;
    - `a command is between its judgement and its finish: let the leader

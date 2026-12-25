@@ -261,12 +261,22 @@ func (r *applyRun) recoverSaved(ctx context.Context, workspace uuid.UUID) error 
 // each is still alive, then counts what the run does.
 func (r *applyRun) rest(items []credential) []credential {
 	out := make([]credential, 0, len(items))
+	over := r.over()
 	for _, c := range items {
-		if !r.ended[c.id] && !r.lost[c.tenant] {
+		if !over[c.id] && !r.lost[c.tenant] {
 			out = append(out, c)
 		}
 	}
 	return out
+}
+
+// over is what an earlier step ended by name: of this apply, or, in a plan,
+// of anyone's.
+func (r *applyRun) over() map[uuid.UUID]bool {
+	if r.st.sim != nil {
+		return r.st.sim.ended
+	}
+	return r.ended
 }
 
 // restNotDemoted is rest for what a demotion ends too: the person's sessions
@@ -282,6 +292,7 @@ func (r *applyRun) end(items []credential) []uuid.UUID {
 		r.ended[c.id] = true
 		ids = append(ids, c.id)
 	}
+	r.st.sim.end(ids...)
 	return ids
 }
 
@@ -305,7 +316,6 @@ func (r *applyRun) status(ctx context.Context) error {
 			if err := r.setStatus(ctx, "disabled"); err != nil {
 				return err
 			}
-			r.suspended = true
 		}
 		return r.endAll(ctx, suspend)
 	}
@@ -316,7 +326,7 @@ func (r *applyRun) status(ctx context.Context) error {
 		r.out.OperatorDisable = true
 		r.out.add(ApplyAction{Kind: ApplyOperatorDisable, User: r.user})
 		return nil
-	case !r.enableProven():
+	case !enableProven(r.acct, r.doc):
 		r.hold(HeldEnableUnproven, uuid.Nil)
 		return nil
 	}
@@ -327,13 +337,14 @@ func (r *applyRun) status(ctx context.Context) error {
 // enableProven reports whether the document that says active also carries
 // the latest disable Wappie saw. One restored from before the disable has
 // an older time or none, and must not undo it (README 7.4).
-func (r *applyRun) enableProven() bool {
-	return r.acct.disabledAt == nil || r.doc.DisabledAt != nil && !r.doc.DisabledAt.Before(*r.acct.disabledAt)
+func enableProven(acct applyAccountRow, doc applyDoc) bool {
+	return acct.disabledAt == nil || doc.DisabledAt != nil && !doc.DisabledAt.Before(*acct.disabledAt)
 }
 
 // setStatus writes the person's status as the contract's own
 // (users_disabled_by), and nothing else in the transaction as it.
 func (r *applyRun) setStatus(ctx context.Context, status string) error {
+	r.st.sim.account(r.user, status == "active")
 	if !r.writes() {
 		return nil
 	}
@@ -538,7 +549,7 @@ func (r *applyRun) endMade(ctx context.Context, t credentialTargets, reason stri
 			return out, err
 		}
 		for _, c := range conns[ws] {
-			r.ended[c.id] = true
+			r.end([]credential{c.credential})
 			out.Lost.Connections++
 			if c.late {
 				out.late++
@@ -688,21 +699,26 @@ func (r *applyRun) stopService(ctx context.Context, s credential) (kept bool, ke
 		return false, 0, err
 	}
 	// The person's own keys acting as it ended in an earlier step.
-	if err := r.tx.QueryRow(ctx, `SELECT count(*) FROM api_keys WHERE tenant_id = $1 AND acts_as = $2 AND revoked_at IS NULL
+	rows, err := r.tx.Query(ctx, `SELECT id FROM api_keys WHERE tenant_id = $1 AND acts_as = $2 AND revoked_at IS NULL
 			AND (expires_at IS NULL OR expires_at > clock_timestamp()) AND id <> ALL ($3) AND NOT ($4 AND created_by = $5)`,
-		s.tenant, s.id, sortedIDs(r.ended), r.lost[s.tenant], r.user).Scan(&keys); err != nil {
+		s.tenant, s.id, sortedIDs(r.over()), r.lost[s.tenant], r.user)
+	if err != nil {
 		return false, 0, err
 	}
-	// In a plan the person still stands where the run has them out already.
-	var gone []uuid.UUID
-	if r.suspended || r.lost[s.tenant] {
-		gone = []uuid.UUID{r.user}
+	live, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return false, 0, err
 	}
-	stranded, err := humanStrandedTx(ctx, r.tx, s.tenant, s.id, gone)
+	keys = int64(len(live))
+	stranded, err := humanStrandedAfterTx(ctx, r.tx, r.st.sim, s.tenant, s.id)
 	if err != nil {
 		return false, 0, err
 	}
 	kept = len(stranded) > 0
+	r.st.sim.end(live...)
+	if !kept {
+		r.st.sim.stop(s.id)
+	}
 	switch {
 	case !r.writes():
 		return kept, keys, nil
