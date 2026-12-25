@@ -68,15 +68,18 @@ var ErrApplyBusy = errors.New("store: another change holds a row this apply need
 
 // The kinds of what an apply does, or a plan would do (ApplyAction.Kind).
 const (
-	ApplyTeamCreated        = "team_created"
-	ApplyTeamRenamed        = "team_renamed"
-	ApplyTeamClosed         = "team_closed"
-	ApplyTeamReopened       = "team_reopened"
-	ApplyMemberAdded        = "member_added"
-	ApplyRoleChanged        = "role_changed"
-	ApplyMemberEnabled      = "member_enabled"
-	ApplyMemberLost         = "member_lost"
-	ApplyHoldOpened         = "hold_opened"
+	ApplyTeamCreated   = "team_created"
+	ApplyTeamRenamed   = "team_renamed"
+	ApplyTeamClosed    = "team_closed"
+	ApplyTeamReopened  = "team_reopened"
+	ApplyMemberAdded   = "member_added"
+	ApplyRoleChanged   = "role_changed"
+	ApplyMemberEnabled = "member_enabled"
+	ApplyMemberLost    = "member_lost"
+	ApplyHoldOpened    = "hold_opened"
+	// ApplyHoldSavedKeys: an open hold's saved AI keys went, its person's
+	// account being closed. The hold stays.
+	ApplyHoldSavedKeys      = "hold_saved_keys"
 	ApplyHoldReturned       = "hold_returned"
 	ApplyHoldGone           = "hold_gone"
 	ApplyAccountSuspended   = "account_suspended"
@@ -1112,7 +1115,7 @@ func (r *applyRun) loss(ctx context.Context, id uuid.UUID) error {
 	if err := r.inWorkspace(ctx, id); err != nil {
 		return err
 	}
-	by := lossBy{generation: r.acct.generation, version: *r.acct.version, settled: r.st.settled(), ended: sortedIDs(r.over()), sim: r.st.sim}
+	by := lossBy{generation: r.acct.generation, version: *r.acct.version, settled: r.st.settled(), closed: r.closed, ended: sortedIDs(r.over()), sim: r.st.sim}
 	l, err := applyMembershipLossTx(ctx, r.tx, id, r.user, r.sub, r.email, by, r.writes())
 	if err != nil {
 		return err

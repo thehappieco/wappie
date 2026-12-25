@@ -3560,7 +3560,10 @@ envelopes and flags are copied into the hold in the removal's own
 transaction, and the live rows go. All of them, whoever else can read the
 number, so a wrong removal is undone whole. Their saved AI keys, which Wappie
 cannot remake either, stay in `ai_keychain` until the hold ends: they are
-sealed by the person's own browser and only a member reads them. The rows are
+sealed by the person's own browser and only a member reads them. They are the
+person's credential, not the workspace's, so a closed account's go once the
+generation is settled, whatever the hold keeps (the platform's decision
+0079). The held rows are
 their own tables, not a mark on the live ones, so no query that decides who
 reads a number can count a held person by mistake;
 `TestHoldTablesHaveOneReader` keeps them to one file.

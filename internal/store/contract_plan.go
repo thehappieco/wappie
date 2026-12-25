@@ -519,6 +519,10 @@ func planHoldsTx(ctx context.Context, tx pgx.Tx, st applyState) ([]ApplyAction, 
 				return nil, err
 			}
 			a.Lost.Keychain = int64(len(items))
+		} else if items, err := h.closedKeysTx(ctx, tx); err != nil {
+			return nil, err
+		} else if len(items) > 0 {
+			out = append(out, *h.savedKeysAction(int64(len(items))))
 		}
 		out = append(out, a)
 	}
@@ -698,6 +702,8 @@ func (a ApplyAction) Line() string {
 		return fmt.Sprintf("part_held sub=%s reason=%s workspace=%s", sub, a.Reason, ws)
 	case PlanHoldOpen:
 		return fmt.Sprintf("%s id=%s workspace=%s user=%s", a.Kind, planID(a.Hold), ws, user)
+	case ApplyHoldSavedKeys:
+		return fmt.Sprintf("%s id=%s workspace=%s user=%s keychain=%d", a.Kind, planID(a.Hold), ws, user, l.Keychain)
 	case ApplyHoldReturned, ApplyHoldGone:
 		as := HoldReturned
 		if a.Kind == ApplyHoldGone {

@@ -383,7 +383,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			codeSays(line)
 		}
 		for _, kind := range []string{store.PlanPersonMissing, store.PlanTeamOwnerless, store.PlanCredentialsUnproven, store.PlanInviterUnknown,
-			store.PlanUnlinkedMember, store.PlanHoldOpen, store.PlanKeptService, store.HeldOrphanLastKey, store.ApplyOperatorDisable} {
+			store.PlanUnlinkedMember, store.PlanHoldOpen, store.PlanKeptService, store.HeldOrphanLastKey, store.ApplyOperatorDisable,
+			store.ApplyHoldSavedKeys} {
 			says("contract.md", "`"+kind+"`")
 		}
 		if store.SettingsOff != "off" || store.SettingsRead != "read" || store.SettingsOn != "on" {

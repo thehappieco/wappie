@@ -25,7 +25,9 @@ import (
 // ends when a settled document lists the person again or an operator lifts
 // it, and both come back, or when an operator releases it, and both go for
 // good. The pass ends by itself only a hold that keeps no number's key; the
-// saved AI keys then go, as with any settled removal.
+// saved AI keys then go, as with any settled removal. They are the person's
+// own credential, not the workspace's: a closed account's go once the
+// generation is settled, and the hold goes on keeping the numbers' keys.
 
 // HoldRetention is how long an ended hold's row is kept: ids, times and
 // counts.
@@ -131,6 +133,9 @@ type HoldRecheck struct {
 	// Open are the holds still open.
 	Open  int
 	Ended []HoldEnded
+	// Emptied are the open holds whose saved AI keys went with their
+	// person's closed account (ApplyHoldSavedKeys).
+	Emptied []ApplyAction
 }
 
 // membershipHeld turns the guard's WS003 (contract_hold_guard) into
@@ -474,8 +479,25 @@ func (h heldAccount) savedKeysEndTx(ctx context.Context, tx pgx.Tx, as HoldEnd) 
 // emptySavedTx empties them, and says how many.
 func (h heldAccount) emptySavedTx(ctx context.Context, tx pgx.Tx, as HoldEnd) (int64, error) {
 	ids, err := h.savedKeysEndTx(ctx, tx, as)
-	if err != nil || len(ids) == 0 {
+	if err != nil {
 		return 0, err
+	}
+	return h.emptyTx(ctx, tx, ids)
+}
+
+// closedKeysTx are the saved AI keys that go though the hold stays: all of
+// them, once a settled document says the account is closed.
+func (h heldAccount) closedKeysTx(ctx context.Context, tx pgx.Tx) ([]uuid.UUID, error) {
+	if h.doc == nil || h.doc.Status != "closed" || !h.st.settled() {
+		return nil, nil
+	}
+	return h.savedKeysEndTx(ctx, tx, HoldGone)
+}
+
+// emptyTx empties the saved AI keys ids, and says how many.
+func (h heldAccount) emptyTx(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
 	}
 	// No live connection uses them: those the person made ended with the
 	// removal, and only their own may.
@@ -670,8 +692,9 @@ func (c *Contract) HoldTold(ctx context.Context, id uuid.UUID, by string) error 
 // limit of them, each in a transaction of its own: as returned when the
 // settled document lists the person again, and as gone when it keeps no
 // key, was not the last owner's, and the generation is settled. It never
-// deletes a key: a row that says another person has it proves nothing. One
-// hold's failure does not stop the next; the first is returned.
+// deletes a number's key: a row that says another person has it proves
+// nothing. The saved AI keys of a closed account go though its hold stays
+// (closedKeysTx). One hold's failure does not stop the next; the first is returned.
 func (c *Contract) RecheckHolds(ctx context.Context, limit int) (HoldRecheck, error) {
 	var out HoldRecheck
 	if s, err := c.State(ctx); err != nil {
@@ -690,11 +713,17 @@ func (c *Contract) RecheckHolds(ctx context.Context, limit int) (HoldRecheck, er
 	var failed error
 	for _, id := range ids {
 		var ended *HoldEnded
+		var emptied *ApplyAction
 		if len(out.Ended) < limit {
-			ended, err = c.recheckHold(ctx, id)
+			ended, emptied, err = c.recheckHold(ctx, id)
 			if err != nil && failed == nil {
 				failed = err
 			}
+		}
+		if emptied != nil {
+			obs.LoggerFrom(ctx).Info("contract hold: a closed account's saved AI keys deleted", "hold", emptied.Hold,
+				"workspace", emptied.Workspace, "saved_keys", emptied.Lost.Keychain)
+			out.Emptied = append(out.Emptied, *emptied)
 		}
 		if ended == nil {
 			out.Open++
@@ -706,9 +735,10 @@ func (c *Contract) RecheckHolds(ctx context.Context, limit int) (HoldRecheck, er
 	return out, failed
 }
 
-// recheckHold ends one hold when it may end by itself, nil when it stays.
-// It looks without a lock first, so a hold that stays waits for nobody.
-func (c *Contract) recheckHold(ctx context.Context, id uuid.UUID) (*HoldEnded, error) {
+// recheckHold ends one hold when it may end by itself, nil when it stays,
+// and empties the saved AI keys of one that stays for a closed account. It
+// looks without a lock first, so a hold with nothing to do waits for nobody.
+func (c *Contract) recheckHold(ctx context.Context, id uuid.UUID) (*HoldEnded, *ApplyAction, error) {
 	stays := false
 	err := readOnly(ctx, c, func(tx pgx.Tx) error {
 		st, err := applyStateTx(ctx, tx, false, true)
@@ -726,22 +756,39 @@ func (c *Contract) recheckHold(ctx context.Context, id uuid.UUID) (*HoldEnded, e
 			return err
 		}
 		as, err := h.end(ctx, tx)
-		stays = as == ""
+		if err != nil || as != "" {
+			return err
+		}
+		keys, err := h.closedKeysTx(ctx, tx)
+		stays = len(keys) == 0
 		return err
 	})
 	if err != nil || stays {
-		return nil, err
+		return nil, nil, err
 	}
 	var out *HoldEnded
+	var emptied *ApplyAction
 	err = c.applyTx(ctx, applyLockTimeout, true, func(ctx context.Context, tx pgx.Tx, st applyState) error {
-		out = nil
+		out, emptied = nil, nil
 		h, err := lockHoldTx(ctx, tx, st, id)
 		if err != nil {
 			return err
 		}
 		as, err := h.end(ctx, tx)
-		if err != nil || as == "" {
+		if err != nil {
 			return err
+		}
+		if as == "" {
+			keys, err := h.closedKeysTx(ctx, tx)
+			if err != nil || len(keys) == 0 {
+				return err
+			}
+			n, err := h.emptyTx(ctx, tx, keys)
+			if err != nil {
+				return err
+			}
+			emptied = h.savedKeysAction(n)
+			return h.changed(ctx, tx)
 		}
 		ended := HoldEnded{}
 		if as == HoldReturned {
@@ -754,12 +801,17 @@ func (c *Contract) recheckHold(ctx context.Context, id uuid.UUID) (*HoldEnded, e
 	})
 	if errors.Is(err, ErrHoldNotOpen) {
 		// An operator ended it since the look.
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return out, nil
+	return out, emptied, nil
+}
+
+// savedKeysAction says that n saved AI keys of the open hold went.
+func (h heldAccount) savedKeysAction(n int64) *ApplyAction {
+	return &ApplyAction{Kind: ApplyHoldSavedKeys, Hold: h.ID, Sub: h.Sub, User: *h.User, Workspace: h.Workspace, Lost: LossCounts{Keychain: n}}
 }
 
 // gone ends a hold that keeps no number's key.

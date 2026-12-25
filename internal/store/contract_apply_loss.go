@@ -30,6 +30,9 @@ type lossBy struct {
 	// settled is applyState.settled. An operator's removal never asks it:
 	// no document decided there.
 	settled bool
+	// closed: the account's closing asks for it. Once settled it takes the
+	// saved AI keys of a held removal too.
+	closed bool
 	// ended are the things the account's earlier steps end, which the
 	// counts leave out: in a plan they are all still alive.
 	ended []uuid.UUID
@@ -39,8 +42,8 @@ type lossBy struct {
 
 // LossCounts is what a removal takes from one person in one workspace, read
 // before it writes, so a plan's and the run's are the same. Sessions, keys
-// and invitations are those that still work. Keychain is 0 for a held
-// removal, which keeps the saved AI keys.
+// and invitations are those that still work. Keychain is 0 for a removal
+// that keeps the saved AI keys: a held one, but a closing's once settled.
 type LossCounts struct{ Sessions, Keys, Connections, Grants, Permissions, Invites, Keychain int64 }
 
 // lossResult is what one membership's loss did, or would do.
@@ -108,7 +111,8 @@ func applyMembershipLossTx(ctx context.Context, tx pgx.Tx, tenant, user, sub uui
 	if out.Counts, err = lossCountsTx(ctx, tx, tenant, user, email, by.ended); err != nil {
 		return out, err
 	}
-	if out.Held {
+	keepsSaved := out.Held && !(by.closed && by.settled)
+	if keepsSaved {
 		out.Counts.Keychain = 0
 	}
 	if out.Relinks, err = relinksOfTx(ctx, tx, tenant, sub, out.Strands); err != nil || !apply {
@@ -130,9 +134,10 @@ func applyMembershipLossTx(ctx context.Context, tx pgx.Tx, tenant, user, sub uui
 	}
 	// Wappie cannot remake a saved AI key either: a held removal leaves them
 	// to the hold's end (savedKeysEndTx). Nobody reads them meanwhile, and
-	// the connections that use them, all the person's, end below.
+	// the connections that use them, all the person's, end below. A closed
+	// account's go with the person, whatever the hold keeps of the numbers.
 	var ended []EndedConnection
-	if !out.Held {
+	if !keepsSaved {
 		if ended, _, err = emptyKeychainTx(ctx, tx, tenant, user, nil); err != nil {
 			return out, err
 		}

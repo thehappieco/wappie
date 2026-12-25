@@ -2302,7 +2302,8 @@ made so in one transaction per account:
   made, the last owner's too;
 - their membership in a recorded workspace it does not list goes, with every
   effect of a removal and their saved AI keys there (a [held
-  one](#held-removals) keeps those); for a closed account, in every team.
+  one](#held-removals) keeps those, but a closed account's); for a closed
+  account, in every team.
   Never their personal workspace, a service account's place or a membership
   with a deadline;
 - a team's name follows the document at the highest `wversion`, and its
@@ -2402,10 +2403,11 @@ operator's command waits 5 seconds for a lock.
   recovery is applied. Who invited a service account is kept for as long as
   the account (`contract_service_inviters`), and not only while its
   invitation is.
-- **`closed`** suspends the person, takes them out of every team and
+- **`closed`** suspends the person, takes them out of every team, with
+  their saved AI keys there, a [held removal's](#held-removals) too, and
   records the closing once (`contract_closings`). Nothing else happens to
-  it in this release: their personal workspace, its numbers and the person
-  stay. Any other status deletes the record.
+  it in this release: their personal workspace, its numbers and saved AI
+  keys, and the person stay. Any other status deletes the record.
 
 In a workspace the pass had to leave (`workspace_busy`,
 `workspace_moving`), sessions and API keys end all the same, a
@@ -2469,7 +2471,10 @@ sealed, in a hold (`contract_holds`), when:
 
 Their saved AI keys stay where they are, sealed by their own browser:
 nobody out of the workspace reads them, and the AI connections that used
-them ended. The removal's line then says `keychain=0`.
+them ended. The removal's line then says `keychain=0`. A closed account's
+do not stay: they are the person's own credential and go with the person,
+in a hold open before the closing too, while the number's key stays held. In
+a generation that is not settled they wait for it.
 
 A held person is not a member, reader, key holder or backup anywhere, and
 no other way in works while the hold is open. The numbers go on capturing.
@@ -2526,6 +2531,7 @@ confirmed it plans as if it were read. Ids, codes and counts only.
 | `hold_ends` | an open hold, `as=returned` or `gone`; `keychain=` counts the saved AI keys that go with its end |
 | `part_held` | what would wait, with the `apply_held` above; with `workspace_moving`, what waits for the move has its own lines too |
 | `hold_open` | a hold that stays |
+| `hold_saved_keys` | a hold that stays, whose `keychain=` saved AI keys go: the account is closed |
 | `person_missing` | a person with no document of this generation |
 | `operator_disable` | the document says active, and an operator disabled them |
 | `team_ownerless` | an open team left with no active owner here |
