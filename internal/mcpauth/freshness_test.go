@@ -44,6 +44,8 @@ type hookRecorder struct {
 	refuse error
 	// hold, while set, keeps a Stored call waiting.
 	hold chan struct{}
+	// inside, when set, runs in the next call, once.
+	inside func()
 	// binding is enforce: a send waits for its verdict.
 	binding atomic.Bool
 }
@@ -63,8 +65,12 @@ func (r *hookRecorder) record(ctx context.Context, kind, act string, tenant uuid
 	})
 	r.mu.Lock()
 	r.calls = append(r.calls, hookCall{kind: kind, act: act, tenant: tenant, parties: parties, probe: probe})
-	refuse, hold := r.refuse, r.hold
+	refuse, hold, inside := r.refuse, r.hold, r.inside
+	r.inside = nil
 	r.mu.Unlock()
+	if inside != nil {
+		inside()
+	}
 	if hold != nil && len(parties) > 0 && parties[0].How == membership.Stored {
 		select {
 		case <-hold:
@@ -83,6 +89,22 @@ func (r *hookRecorder) RequireMover(context.Context, uuid.UUID, uuid.UUID) (memb
 }
 
 func (r *hookRecorder) Binding(context.Context) bool { return r.binding.Load() }
+
+// signedOut runs act at enforce, whose question ends token's session, as a
+// document it applies may.
+func (r *hookRecorder) signedOut(t *testing.T, h *harness, token string, act func()) {
+	t.Helper()
+	r.binding.Store(true)
+	defer r.binding.Store(false)
+	r.mu.Lock()
+	r.inside = func() {
+		if err := h.users.EndSessionFamily(context.Background(), token); err != nil {
+			t.Error(err)
+		}
+	}
+	r.mu.Unlock()
+	act()
+}
 
 func (r *hookRecorder) count() int {
 	r.mu.Lock()
@@ -247,6 +269,9 @@ func TestFreshnessHook(t *testing.T) {
 		rec.one(t, 0, "mcp.send_resume", h.tenant, ifStale(h.owner.ID))
 		expect(t, h.selfSend(t, c, clientRef(), "still paused"), http.StatusForbidden, "send_not_allowed")
 		rec.setRefuse(nil)
+		rec.signedOut(t, h.harness, h.ownerToken, func() { expect(t, pause(false), http.StatusUnauthorized, "unauthorized") })
+		expect(t, h.selfSend(t, c, clientRef(), "still paused"), http.StatusForbidden, "send_not_allowed")
+		h.ownerToken = h.session(t, h.owner)
 		expect(t, pause(false), http.StatusOK, "")
 	})
 
@@ -287,6 +312,15 @@ func TestFreshnessHook(t *testing.T) {
 		asks("one off", false, put(owner, true, false, false, false), http.StatusOK, "")
 		if got := readSwitches(t, h, owner); !*got.Switches.Text || *got.Switches.Media || *got.Switches.Send {
 			t.Fatalf("the switches at the end: %+v", got)
+		}
+		rec.setRefuse(nil)
+		rec.signedOut(t, h.harness, owner, func() {
+			asks("one on, signed out by its own question", true, put(owner, true, true, false, false), http.StatusUnauthorized, "unauthorized")
+		})
+		rec.setRefuse(membership.ErrMembershipsUnconfirmed)
+		owner = h.session(t, h.owner)
+		if got := readSwitches(t, h, owner); *got.Switches.Media {
+			t.Fatalf("a change by an ended session was stored: %+v", got)
 		}
 		// The switches cannot be read: what is asked for counts as turned
 		// on, one that was on already included.
@@ -378,6 +412,15 @@ func TestFreshnessHook(t *testing.T) {
 			t.Fatalf("a refused renewal changed the connection: %+v", s)
 		}
 		rec.setRefuse(nil)
+		renewalID = prepare()
+		rec.signedOut(t, h.harness, owner, func() { expect(t, renew(renewalID), http.StatusUnauthorized, "unauthorized") })
+		h.enclave.mu.Lock()
+		staged = h.enclave.renewalBundles[renewalID]
+		h.enclave.mu.Unlock()
+		if staged != nil {
+			t.Fatalf("an ended session's renewal reached the reader: %v", staged)
+		}
+		owner = h.session(t, h.owner)
 		n = rec.count()
 		expect(t, renew(prepare()), http.StatusOK, "")
 		rec.one(t, n, "mcp.renew", h.tenant, membership.Party{User: h.owner.ID, How: membership.Always})

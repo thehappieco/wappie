@@ -363,7 +363,8 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 	// The contract's part in signing in and its freshness hook, in every
 	// configuration: the socket's acts ask it from the first frame
 	// (startContract gives it its transport).
-	a.members = &membership.Members{Contract: store.NewContract(pools.API), Log: lg, Trial: trialKeyConfig(cfg.Contract)}
+	a.members = &membership.Members{Contract: store.NewContract(pools.API), Log: lg, Trial: trialKeyConfig(cfg.Contract),
+		NoApply: maint != nil}
 	if cfg.Deletion.Ledger != "" {
 		a.ledger = &ledger.File{Path: cfg.Deletion.Ledger}
 	}
@@ -654,6 +655,10 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 	})
 
 	a.registry, a.unlinker, a.router, a.ws = registry, registry, router, ws
+	// What an apply at enforce ends, it ends here: the relinks, the
+	// connections' readers and the open sockets of this process. The leader,
+	// which applies most, starts only in startContract.
+	a.members.Relinks, a.members.Readers, a.members.Sockets = a.relinks, &a.readers, ws
 	return a, closeAll, nil
 }
 

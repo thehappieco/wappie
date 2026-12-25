@@ -55,6 +55,9 @@ type ContractPageResult struct {
 	// Vouched: its published_through was stored; Ahead: it was past the
 	// database's clock by more than ContractClockSkew, and was not.
 	Vouched, Ahead bool
+	// Enforcing: the mode was enforce as the page was committed. The page may
+	// have been asked for long before, in another mode.
+	Enforcing bool
 }
 
 // The classes of the leader's ERRORs, as RecordError keeps them.
@@ -67,6 +70,10 @@ const (
 	// ContractErrorAnswerConflict: an answer of the stored document's
 	// version that says something else (storeAccountTx).
 	ContractErrorAnswerConflict = "answer_conflict"
+	// ContractErrorApplyFailed: one person's document, or one workspace's
+	// record, that no apply at enforce could apply for ten minutes, or the
+	// pass itself that could not go on for as long.
+	ContractErrorApplyFailed = "apply_failed"
 	// ContractErrorSnapshotParked: a workspace's snapshot parked, after a
 	// day of not_found or on an invalid_request; ContractErrorSnapshotInvalid:
 	// one Wappie would not send (over README 8's limits, or not valid).
@@ -155,7 +162,7 @@ func (c *Contract) CommitPage(ctx context.Context, p ContractPage) (ContractPage
 			if tag.RowsAffected() != 1 {
 				return fmt.Errorf("store: the feed's cursor moved under contract_state's lock")
 			}
-			res.Committed = true
+			res.Committed, res.Enforcing = true, state.Enforcing()
 			class := ""
 			if len(p.Unreadable) > 0 {
 				class = ContractErrorDocumentInvalid

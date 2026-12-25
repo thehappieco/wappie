@@ -741,6 +741,56 @@ func TestApplyCreatesOnlyTeamsADocumentLists(t *testing.T) {
 	}
 }
 
+// What a pass took and left pending is left out of what it asks for next,
+// so a batch full of it hides nobody; and CountPendingApply counts the
+// people whose document is not wholly applied, taken or not.
+func TestPendingApplyLeavesOutWhatWasTried(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	var subs []uuid.UUID
+	for range 3 {
+		p := w.person(t)
+		w.put(t, p, docSpec{teams: []docTeam{{id: uuid.New(), role: "owner", name: strp("Nova")}}})
+		subs = append(subs, p.sub)
+	}
+	var tried []uuid.UUID
+	var people, spaces int
+	for {
+		some, ahead, err := w.c.PendingApply(ctx, 1, tried...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(some)+len(ahead) == 0 {
+			break
+		}
+		for _, id := range slices.Concat(some, ahead) {
+			if slices.Contains(tried, id) {
+				t.Fatalf("%s is listed again", id)
+			}
+		}
+		people, spaces = people+len(some), spaces+len(ahead)
+		tried = append(append(tried, some...), ahead...)
+	}
+	// A person's own workspace is recorded beside their team.
+	if people != 3 || spaces != 6 {
+		t.Fatalf("%d people and %d workspaces, want 3 and 6", people, spaces)
+	}
+	count := func(want int) {
+		t.Helper()
+		if n, err := w.c.CountPendingApply(ctx); err != nil || n != want {
+			t.Fatalf("%d people pending, want %d: %v", n, want, err)
+		}
+	}
+	count(3)
+	if _, err := w.c.EnsureTeams(ctx, subs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.c.ApplyAccount(ctx, subs[0]); err != nil {
+		t.Fatal(err)
+	}
+	count(2)
+}
+
 // A closed team is suspended: access is refused and its numbers say
 // team_closed; reopened, it is active again. A suspension the contract did
 // not make is never lifted.

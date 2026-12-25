@@ -467,6 +467,9 @@ func TestMaintenanceStart(t *testing.T) {
 	if a.leader != nil || a.mcp != nil || a.calls != nil {
 		t.Fatal("a maintenance start has a contract leader, the connector or calls")
 	}
+	if !a.members.NoApply {
+		t.Fatal("a maintenance start applies the platform's documents")
+	}
 	if _, running := a.registry.Get(live.String()); running {
 		t.Fatal("a maintenance start supervises a number")
 	}

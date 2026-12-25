@@ -93,6 +93,10 @@ func (l *Leader) asks(ctx context.Context, a *asked) {
 		}
 		if n > 0 {
 			l.log().Info("contract: asked the platform for the stored documents again", "subs", n, "failed", failed, "took", time.Since(began).Round(time.Millisecond))
+			if m.enforcing(ctx) {
+				// An answer may have brought a newer document.
+				m.wakeApply()
+			}
 		}
 	}
 }

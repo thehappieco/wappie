@@ -351,6 +351,18 @@ func TestCloudJudge(t *testing.T) {
 	w.execOne(t, `UPDATE contract_workspaces SET status = 'open' WHERE workspace_id = $1`, w.tenant)
 	judge("a run", w.cloudCommand(t, admin, adminSub, false), "", "")
 
+	// At enforce R2 judges by what is applied, as the leader's executor.
+	store.EnforceModeForTest(t, w.pool)
+	judge("stored and not applied, at enforce", w.cloudCommand(t, admin, adminSub, false), "R2", kc.CodeMembershipsBehind)
+	w.execOne(t, `UPDATE contract_accounts SET applied_version = version, applied_generation = generation WHERE sub = $1`, adminSub)
+	judge("applied, at enforce", w.cloudCommand(t, admin, adminSub, false), "", "")
+	for _, held := range []string{store.HeldWorkspaceMoving, store.HeldWorkspaceBusy, store.HeldReturnUnsettled} {
+		w.execOne(t, `UPDATE contract_accounts SET apply_held = $2, apply_held_since = clock_timestamp() WHERE sub = $1`, adminSub, held)
+		judge(held+", at enforce", w.cloudCommand(t, admin, adminSub, false), "R2", kc.CodeMembershipsBehind)
+	}
+	w.execOne(t, `UPDATE contract_accounts SET apply_held = $2 WHERE sub = $1`, adminSub, store.HeldEnableUnproven)
+	judge("a part held that leaves no access open", w.cloudCommand(t, admin, adminSub, false), "", "")
+
 	unrecorded := w.cloudCommand(t, admin, adminSub, false)
 	cmd, _, err := w.c.NextCloudCommand(ctx)
 	if err != nil || cmd.ID != unrecorded.ID {

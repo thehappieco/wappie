@@ -439,11 +439,15 @@ func (c *Contract) ApplyNeeded(ctx context.Context, sub uuid.UUID) (bool, error)
 // each: the held subs whose document is not wholly applied, least recently
 // applied first; and, in id order, the recorded workspaces whose wversion
 // is ahead of the one applied (a personal one only once it exists here) and
-// the teams a document lists that Wappie has no workspace of.
-func (c *Contract) PendingApply(ctx context.Context, limit int) (subs, workspaces []uuid.UUID, err error) {
+// the teams a document lists that Wappie has no workspace of. It leaves out
+// the subs and workspaces of tried, so a pass goes past those it took that
+// stay pending: a person who was busy or whose apply failed, a held part, a
+// team whose new name no stored document has yet.
+func (c *Contract) PendingApply(ctx context.Context, limit int, tried ...uuid.UUID) (subs, workspaces []uuid.UUID, err error) {
 	rows, err := c.pool.Query(ctx, `SELECT a.sub FROM contract_accounts a
 		JOIN platform_identities pi ON pi.sub = a.sub CROSS JOIN contract_state s
-		WHERE `+accountPendingSQL+` ORDER BY a.apply_last_at NULLS FIRST, a.sub LIMIT $1`, limit)
+		WHERE `+accountPendingSQL+` AND NOT a.sub = ANY (coalesce($2, '{}'::uuid[]))
+		ORDER BY a.apply_last_at NULLS FIRST, a.sub LIMIT $1`, limit, tried)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -451,14 +455,23 @@ func (c *Contract) PendingApply(ctx context.Context, limit int) (subs, workspace
 		return nil, nil, err
 	}
 	rows, err = c.pool.Query(ctx, `SELECT w.workspace_id FROM contract_workspaces w LEFT JOIN tenants t ON t.id = w.workspace_id
-		WHERE (t.id IS NOT NULL AND w.wversion > coalesce(w.applied_wversion, -1))
-		   OR (w.kind = 'team' AND t.id IS NULL AND `+teamListedSQL+`)
-		ORDER BY w.workspace_id LIMIT $1`, limit)
+		WHERE ((t.id IS NOT NULL AND w.wversion > coalesce(w.applied_wversion, -1))
+		   OR (w.kind = 'team' AND t.id IS NULL AND `+teamListedSQL+`))
+		  AND NOT w.workspace_id = ANY (coalesce($2, '{}'::uuid[]))
+		ORDER BY w.workspace_id LIMIT $1`, limit, tried)
 	if err != nil {
 		return nil, nil, err
 	}
 	workspaces, err = pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 	return subs, workspaces, err
+}
+
+// CountPendingApply is how many held subs' documents are not wholly applied.
+func (c *Contract) CountPendingApply(ctx context.Context) (int, error) {
+	var n int
+	err := c.pool.QueryRow(ctx, `SELECT count(*) FROM contract_accounts a
+		JOIN platform_identities pi ON pi.sub = a.sub CROSS JOIN contract_state s WHERE `+accountPendingSQL).Scan(&n)
+	return n, err
 }
 
 // PendingWorkspacesOf lists the workspaces sub's document names whose
@@ -475,6 +488,21 @@ func (c *Contract) PendingWorkspacesOf(ctx context.Context, sub uuid.UUID) ([]uu
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
+// ClosingPending reports whether a team sub's document names is closed at
+// the platform and still open here, its closing not applied: whoever is in
+// it still has it. A plain read, as ApplyNeeded.
+func (c *Contract) ClosingPending(ctx context.Context, sub uuid.UUID) (bool, error) {
+	var closing bool
+	err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM contract_accounts a
+		JOIN contract_state s ON s.generation = a.generation
+		CROSS JOIN LATERAL jsonb_array_elements(a.doc->'workspaces') d
+		JOIN contract_workspaces w ON w.workspace_id = (d->>'id')::uuid
+		JOIN tenants t ON t.id = w.workspace_id
+		WHERE a.sub = $1 AND `+applicableDocSQL("a")+` AND w.kind = 'team' AND w.status = 'closed'
+		  AND w.wversion > coalesce(w.applied_wversion, -1) AND t.status = 'active')`, sub).Scan(&closing)
+	return closing, err
 }
 
 // ApplyAccount applies sub's stored document in one transaction. The caller

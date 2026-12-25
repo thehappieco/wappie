@@ -24,7 +24,9 @@ import (
 // minute per connection and number, and never past sendChecksInFlight at
 // once. At enforce it waits for its verdict (freshToSend). Below enforce the
 // verdicts are only logged; at enforce a refusal is
-// memberships_unconfirmed, 503 or a send's 409, and nothing changes.
+// memberships_unconfirmed, 503 or a send's 409, and nothing changes. An act
+// let through whose store transaction does not ask for the session itself
+// reads it again (stillIn).
 
 // The acts' names in the hook's logs.
 const (
@@ -78,6 +80,22 @@ func freshAnswer(w http.ResponseWriter, err error) bool {
 	fail(w, http.StatusServiceUnavailable, "memberships_unconfirmed",
 		"could not confirm the memberships with The Happie Co; nothing changed, try again in a minute")
 	return false
+}
+
+// stillIn reads the session and its person again once a hook let their act
+// go on, as authapi's does: at enforce the hook applies the document its GET
+// brings, which may have ended that session or changed its role. False when
+// it did, which is answered.
+func (h *Handler) stillIn(w http.ResponseWriter, r *http.Request, was store.User) bool {
+	if h.Membership == nil || !h.Membership.Binding(r.Context()) {
+		return true
+	}
+	_, now, ok := h.authenticate(w, r)
+	if ok && now.Role != was.Role {
+		fail(w, http.StatusForbidden, "not_authorized", "your role in this workspace has changed; this was not done")
+		return false
+	}
+	return ok
 }
 
 // sendChecks are the sends' background checks: the slots in flight and,

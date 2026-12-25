@@ -299,7 +299,7 @@ func (h *Handler) workspaceSwitches(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadRequest, "bad_request", "text, media, send and ai must each be true or false")
 			return
 		}
-		if !h.freshSwitches(ctx, w, user, req) {
+		if !h.freshSwitches(ctx, w, user, req) || !h.stillIn(w, r, user) {
 			return
 		}
 		a, err = h.Connections.SetWorkspaceSwitches(ctx, tenant, user.ID, *req.Text, *req.Media, *req.Send, *req.AI)

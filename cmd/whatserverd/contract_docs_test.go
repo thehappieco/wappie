@@ -645,7 +645,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			store.ContractErrorSectionParked, store.ContractErrorResultParked, store.ContractErrorEntFeedSilent,
 			store.ContractErrorEntResetLoop, store.ContractErrorEntAckFailing, store.ContractErrorEntEnforceInE0,
 			store.ContractErrorUsageMismatch, store.ContractErrorUsageInvalid, store.ContractErrorTrialKey,
-			store.ContractErrorEventRecord} {
+			store.ContractErrorEventRecord, store.ContractErrorApplyFailed} {
 			says("contract.md", "`"+class+"`")
 		}
 		says("contract-events.md", "`"+store.ContractErrorEventActor+"`")
@@ -1082,7 +1082,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 		// The rows the membership package checks (TestContractTimingsMatchTheDocs,
 		// which lists these as checked here), and wsapi's and mcpauth's.
-		elsewhere := []string{"call bound", "mode cache", "stale retry", "shared GET", "pace", "sweep", "round", "leader retry", "peer checks",
+		elsewhere := []string{"call bound", "mode cache", "stale retry", "shared GET", "pace", "sweep", "round", "leader retry", "apply every", "apply late", "orphan sweep", "peer checks",
 			"feed backoff", "feed silent", "warn", "round failing", "debounce", "snapshot", "snapshot backoff", "labels",
 			"event backoff", "event scan", "load retry", "load retry for", "load retry late", "hot path", "hot path bound",
 			"command long-poll", "command backoff", "reset floor", "section debounce", "connection debounce", "section",

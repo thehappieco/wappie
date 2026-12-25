@@ -168,7 +168,7 @@ func (w *opWorld) opens(team, device uuid.UUID, p opPerson) error {
 	if user, err = users.PlatformSignIn(ctx, user); err != nil {
 		return fmt.Errorf("the sign-in: %w", err)
 	}
-	token, first, err := users.StartPlatformSession(ctx, user, "test", time.Now())
+	token, first, err := users.StartPlatformSession(ctx, user, "test", time.Now(), time.Now())
 	if err != nil {
 		return fmt.Errorf("the session: %w", err)
 	}

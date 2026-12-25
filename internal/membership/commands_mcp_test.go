@@ -207,7 +207,7 @@ func TestMCPSendResumeFreshness(t *testing.T) {
 	on := w.executorOf(t, store.SettingsOn, &membershiptest.Logs{})
 	on.cfg.Assistants = mcpOn()
 	on.setAssistants(ctx, store.AssistantsOn)
-	w.enforce(t)
+	w.enforceApplied(t)
 	var id uuid.UUID
 	w.inTenant(t, w.team, func(tx pgx.Tx) error {
 		service := uuid.New()

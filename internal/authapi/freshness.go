@@ -19,7 +19,9 @@ import (
 // workspace too (RequireWidening). Below enforce the verdicts are only
 // logged; at enforce a refusal is 503 memberships_unconfirmed and nothing
 // changes. A read the hook needs that fails answers 500 and changes
-// nothing: the act is never let through unchecked.
+// nothing: the act is never let through unchecked. An act let through whose
+// store transaction does not ask for the session itself reads it again
+// (stillIn).
 
 // fresh asks the hook for an act in tenant; false when it is refused,
 // which is answered.
@@ -38,6 +40,23 @@ func freshAnswer(w http.ResponseWriter, err error) bool {
 	}
 	membershipsUnconfirmed(w)
 	return false
+}
+
+// stillIn reads the session and its person again once a hook let their act
+// go on. At enforce the hook applies the document its GET brings before the
+// verdict (DS61), and that may have ended the very session that asks (a
+// recovery, a sign out everywhere) or changed the role the act was let in
+// with. False when it did, which is answered.
+func (h *Handler) stillIn(w http.ResponseWriter, r *http.Request, was store.User) bool {
+	if h.Freshness == nil || !h.Freshness.Binding(r.Context()) {
+		return true
+	}
+	_, now, ok := h.authenticate(w, r)
+	if ok && now.Role != was.Role {
+		fail(w, http.StatusForbidden, "not_authorized", "your role in this workspace has changed; this was not done")
+		return false
+	}
+	return ok
 }
 
 // membershipsUnconfirmed answers what the platform must confirm first and

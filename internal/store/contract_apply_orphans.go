@@ -40,7 +40,8 @@ func orphanServiceSQL(user string) string {
 // stay and each sweep reports them, for an operator (HeldOrphanLastKey).
 // One transaction per workspace, and only for one with something to do; a
 // workspace that is busy, or that a number is moving out of, is reported as
-// held for the next sweep.
+// held for the next sweep. One workspace's failure does not stop the next;
+// the first is returned, with what the others did.
 func (c *Contract) SweepOrphanServices(ctx context.Context) (ApplyResult, error) {
 	var out ApplyResult
 	if s, err := c.State(ctx); err != nil {
@@ -57,6 +58,7 @@ func (c *Contract) SweepOrphanServices(ctx context.Context) (ApplyResult, error)
 	if err != nil {
 		return out, err
 	}
+	var failed error
 	for _, f := range found {
 		if f.Kind == ApplyHeld {
 			out.add(f)
@@ -80,8 +82,13 @@ func (c *Contract) SweepOrphanServices(ctx context.Context) (ApplyResult, error)
 		})
 		if errors.Is(err, ErrApplyBusy) {
 			left = HeldWorkspaceBusy
-		} else if err != nil {
+		} else if errors.Is(err, ErrApplyNeedsEnforce) || err != nil && ctx.Err() != nil {
 			return out, err
+		} else if err != nil {
+			if failed == nil {
+				failed = err
+			}
+			continue
 		}
 		if left != "" {
 			out.Held = left
@@ -90,7 +97,7 @@ func (c *Contract) SweepOrphanServices(ctx context.Context) (ApplyResult, error)
 			out.add(did)
 		}
 	}
-	return out, nil
+	return out, failed
 }
 
 // planOrphansTx says what the sweep would do, one action for each workspace

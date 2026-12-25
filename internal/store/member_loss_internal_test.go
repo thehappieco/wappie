@@ -777,7 +777,7 @@ func TestCredentialMeetsAccountLink(t *testing.T) {
 			}
 			linked := make(chan error, 1)
 			go func() {
-				_, err := w.users.LinkLegacy(ctx, LegacyLink{Ticket: ticket, Proof: LegacyProof{Email: person.Email, Secret: "test"}, Wrap: wrap})
+				_, _, err := w.users.LinkLegacy(ctx, LegacyLink{Ticket: ticket, Proof: LegacyProof{Email: person.Email, Secret: "test"}, Wrap: wrap})
 				linked <- err
 			}()
 			var link int32

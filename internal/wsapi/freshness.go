@@ -27,7 +27,8 @@ import (
 // team's number are gated in a team only; a grant and an API key, which
 // widen access, in a personal workspace too, on the person's own status,
 // never waiting. Below enforce the verdicts are only logged; at enforce a
-// refusal is answered memberships_unconfirmed and the act changes nothing.
+// refusal is answered memberships_unconfirmed and the act changes nothing,
+// and an act let through asks again whether its session stands (stillIn).
 
 const (
 	// atActsInFlight bounds the background checks running at once, across
@@ -58,7 +59,7 @@ func (s *session) fresh(ctx context.Context, reqID, act string, parties ...membe
 		return true
 	}
 	_, err = m.RequireFresh(ctx, act, tenant, parties...)
-	return s.freshAnswer(reqID, err)
+	return s.freshAnswer(ctx, reqID, err)
 }
 
 // widening is fresh for an act that widens access (sharing a key, an API
@@ -73,7 +74,7 @@ func (s *session) widening(ctx context.Context, reqID, act string, parties ...me
 		return true
 	}
 	_, err = m.RequireWidening(ctx, act, tenant, parties...)
-	return s.freshAnswer(reqID, err)
+	return s.freshAnswer(ctx, reqID, err)
 }
 
 // freshBackups is fresh for an act that narrows who holds device's key:
@@ -84,7 +85,7 @@ func (s *session) freshBackups(ctx context.Context, reqID, act string, tenant, d
 		return true
 	}
 	_, err := m.RequireBackups(ctx, act, tenant, device, losing)
-	return s.freshAnswer(reqID, err)
+	return s.freshAnswer(ctx, reqID, err)
 }
 
 // freshMover is fresh for a move out of a team by actor.
@@ -94,14 +95,15 @@ func (s *session) freshMover(ctx context.Context, reqID string, tenant, actor uu
 		return true
 	}
 	_, err := m.RequireMover(ctx, tenant, actor)
-	return s.freshAnswer(reqID, err)
+	return s.freshAnswer(ctx, reqID, err)
 }
 
-// freshAnswer answers a hook's refusal, which only enforce makes.
-func (s *session) freshAnswer(reqID string, err error) bool {
+// freshAnswer answers a hook's refusal, which only enforce makes, and asks
+// of an act it lets go on whether its session still stands.
+func (s *session) freshAnswer(ctx context.Context, reqID string, err error) bool {
 	switch {
 	case err == nil:
-		return true
+		return s.stillIn(ctx)
 	case errors.Is(err, membership.ErrMoverNotOwner):
 		s.replyError(reqID, ErrCodeOwnerOnly, "Somente o proprietário do Team pode mover este número.")
 	case errors.Is(err, membership.ErrNotTheOnlyOwner):
@@ -111,6 +113,16 @@ func (s *session) freshAnswer(reqID string, err error) bool {
 			"could not confirm your memberships with The Happie Co; nothing changed, try again in a minute")
 	}
 	return false
+}
+
+// stillIn checks this connection's access again once a hook let its act go
+// on. At enforce the hook applies the document its GET brings before the
+// verdict (DS61), and that may have ended the very session that asks (a
+// recovery, a sign out everywhere) or lowered its role: the access read
+// before the frame was dispatched is then the old one. False closes the
+// connection, as any access that ended does, and answers nothing.
+func (s *session) stillIn(ctx context.Context) bool {
+	return !s.srv.cfg.Membership.Binding(ctx) || s.validAccess(ctx)
 }
 
 // person is the hook's party for this session's person.
@@ -157,7 +169,7 @@ func (s *session) freshToAct(ctx context.Context, reqID, kind string, tenant, de
 		how = membership.Stored
 	}
 	_, err := m.RequireFresh(ctx, kind, tenant, person(who, how))
-	return s.freshAnswer(reqID, err)
+	return s.freshAnswer(ctx, reqID, err)
 }
 
 // freshAtAct checks a person's send or group administration on device in

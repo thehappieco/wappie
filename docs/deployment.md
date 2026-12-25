@@ -558,7 +558,12 @@ the interim of pausing every number. Next to a normal start it:
   deletion or archive-key listener, no janitor (so nothing is purged,
   whatever `WS_DELETED_NUMBER_PURGE` says), no contact, group or LID
   backfill, no start's read check, and no contract leader (no feed, round
-  or sweep; sign-in still asks the contract through its transport).
+  or sweep; sign-in still asks the contract through its transport). With the
+  contract at `enforce` no document is applied either: a sign-in stores the
+  person's, and is refused (`503 memberships_unconfirmed`) when applying it
+  would change anything; everyone else signs in. The start says at WARN how
+  many documents wait, and the next normal start applies them. Open no window
+  while some do.
 - **writes no object.** The object store is opened read-only: the bucket
   is checked, never created, and every put or delete is refused in the
   process.
@@ -953,6 +958,11 @@ says each one's rules):
   directory;
 - `WS_CONTRACT_ADDR`, development only; `WS_CONTRACT_SECRET` is refused
   everywhere;
+- `WS_CONTRACT_EXPECTED_MODE`: the mode the installation was last left at
+  (`off`, `observe`, `enforce`; empty checks nothing). Write it after each
+  switch, the way back included: a start at a lower mode logs an ERROR, so a
+  database restored from before a switch does not go unnoticed. It never sets
+  the mode;
 - `WS_TRIAL_KEY_RETIRED`: the sha256 of every `K_app` envelope recorded as
   exposed, empty until one is ([contract](contract.md), "Replacing an
   exposed key"). It lives in the runtime configuration on purpose: a
@@ -1098,6 +1108,24 @@ run `whatserverd contract status --check`:
   from the snapshot's cursor and keeps only newer documents; events the
   snapshot had not delivered yet are sent again, and the platform answers
   `duplicate` for those it holds (within its 30 days).
+
+**When the contract was at `enforce`**, the restored copy brings back people
+removed since, with their sessions, API keys and assistants, and one from
+before the switch comes back at `observe`, where nothing is applied. A start
+says so with an ERROR when `WS_CONTRACT_EXPECTED_MODE` is set. In this order,
+between the replay and the first request:
+
+1. nginx stays closed.
+2. Start `whatserverd` normally, never `-maintenance`: only the leader asks
+   and applies.
+3. `whatserverd contract ask`, until it exits `0`.
+4. At `enforce`, wait until `whatserverd contract apply -dry-run` says `0
+   actions`. At `observe`, read that dry run and switch to `enforce` again by
+   its digest, under the same gate as the first time. If the gate refuses,
+   remove by hand each person of a `member_lost` line (`whatserverd contract
+   member remove`), and keep nginx closed while an `account_suspended`,
+   `sessions_ended` or `credentials_stopped` line remains.
+5. `whatserverd contract status --check`, then open nginx.
 
 A restore of the platform's database is the platform's: Wappie sees its new
 generation, or `gone`, and subscribes everyone again by itself. If a

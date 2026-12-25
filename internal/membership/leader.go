@@ -89,6 +89,10 @@ type Leader struct {
 	BackoffMin, BackoffMax       time.Duration
 	SilentAfter, IncompleteAfter time.Duration
 	SweepEvery, RoundEvery       time.Duration
+	// ApplyEvery is how often the documents not applied are looked for at
+	// enforce, beside the wakes, and ApplyLate how long one may fail before
+	// its ERROR (apply_work.go).
+	ApplyEvery, ApplyLate time.Duration
 	// The snapshots' timings (snapshots.go): the next after one accepted,
 	// the debounce after a change, and the backoff after a failure.
 	SnapshotEvery, SnapshotDebounce        time.Duration
@@ -257,6 +261,7 @@ func (l *Leader) lead(held *pg.Held, wake <-chan string) (lost bool) {
 	var wg sync.WaitGroup
 	wg.Go(func() { f.run(ctx) })
 	wg.Go(func() { l.rounds(ctx, f.round) })
+	wg.Go(func() { l.applies(ctx) })
 	wg.Go(func() { snaps.run(ctx) })
 	wg.Go(func() { events.run(ctx) })
 	wg.Go(func() { trial.run(ctx) })
@@ -276,8 +281,9 @@ func (l *Leader) lead(held *pg.Held, wake <-chan string) (lost bool) {
 	return lost
 }
 
-// watchMode stops the leader when the mode is off, and starts or stops the
-// settings part with the settings mode and the entitlements part with its
+// watchMode stops the leader when the mode is off, wakes the pass that
+// applies the documents when it changes, and starts or stops the settings
+// part with the settings mode and the entitlements part with its
 // own, each read at its start, every ModeCheck and at each mode notice
 // ("entitlements" among them), and passes the other notices on (a key
 // installed or the codes switched to the trial key, a link's GET due to
@@ -293,10 +299,16 @@ func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *foll
 	ent *entitlementsWork, snaps *notices, events *eventSender, trial *trialWork, ask *asked, held *pg.Held, wake <-chan string) {
 	tick := time.NewTicker(or(l.ModeCheck, modeCheck))
 	defer tick.Stop()
+	mode := ""
 	check := func() {
 		state, err := l.Members.Contract.State(ctx)
 		if err != nil {
 			return
+		}
+		if state.Mode != mode {
+			// Switched to enforce, or back: the pass looks now.
+			mode = state.Mode
+			l.Members.wakeApply()
 		}
 		if !state.On() {
 			stop()

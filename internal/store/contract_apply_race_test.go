@@ -655,7 +655,7 @@ func TestSuspensionRacesSignIn(t *testing.T) {
 			at := w.at(t, "0 seconds")
 			w.put(t, p, docSpec{status: "disabled", disabled: &at})
 			signIn := func() error {
-				_, _, err := users.StartPlatformSession(ctx, store.User{ID: p.user, TenantID: p.personal}, "test", time.Now())
+				_, _, err := users.StartPlatformSession(ctx, store.User{ID: p.user, TenantID: p.personal}, "test", time.Now(), time.Now())
 				return err
 			}
 			first, second := w.applying(p), signIn

@@ -5,11 +5,13 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -678,7 +680,9 @@ func TestFreshnessHookEnforces(t *testing.T) {
 	}
 	unconfirmed("a key's resume", code(key, wsapi.TypeDeviceStart, ref), false)
 
-	// The platform answers, and the document does not list the team.
+	// The platform answers, and the document does not list the team: stored at
+	// observe, where a sign-in applies nothing, then asked for at enforce.
+	// (At enforce that sign-in would have ended the membership.)
 	other, _ := c.person(t, "bia", "admin")
 	otherSub := uuid.New()
 	if _, err := c.fake.AddAccount(otherSub.String()); err != nil {
@@ -687,10 +691,37 @@ func TestFreshnessHookEnforces(t *testing.T) {
 	c.exec(t, `INSERT INTO platform_identities (sub, user_id, email, linked_from) VALUES ($1, $2, 'bia@id.test', 'legacy')`, otherSub, other)
 	c.reads(t, other, device)
 	c.fake.SetDown(false)
-	c.members.SignIn(ctx, otherSub)
+	c.exec(t, `UPDATE contract_state SET mode = 'observe'`)
+	if err := c.members.SignIn(ctx, otherSub); err != nil {
+		t.Fatal(err)
+	}
+	c.exec(t, `UPDATE contract_state SET mode = 'enforce'`)
 	c.exec(t, `UPDATE contract_accounts SET fresh_at = clock_timestamp() - interval '2 hours' WHERE sub = $1`, otherSub)
-	unconfirmed("a send of someone the team no longer lists", code(wsapi.Hello{Session: c.sessionOf(t, c.tenant, other)}, wsapi.TypeSend, sending), true)
-	if len(c.logs.Lines("freshness: would refuse", "act=message.send", "reason=not_a_member", otherSub.String())) != 1 {
+	conn := dial(t, c.srv)
+	send(t, conn, wsapi.TypeHello, wsapi.Hello{Session: c.sessionOf(t, c.tenant, other), Version: wsapi.Version})
+	if f := read(t, conn); f.Type != wsapi.TypeWelcome {
+		t.Fatalf("hello: %s %s", f.Type, f.Payload)
+	}
+	send(t, conn, wsapi.TypeSend, sending)
+	// The refusal, or the close that the applied removal brings, whichever
+	// is first.
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, raw, err := conn.Read(wait); err == nil {
+		if !strings.Contains(string(raw), wsapi.ErrCodeMembershipsUnconfirmed) {
+			t.Fatalf("a send of someone the team no longer lists: %s", raw)
+		}
+	} else if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatal(err)
+	}
+	refused := func() int {
+		return len(c.logs.Lines("freshness: would refuse", "act=message.send", "reason=not_a_member", otherSub.String()))
+	}
+	// The close may come before the line.
+	for deadline := time.Now().Add(5 * time.Second); refused() == 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if refused() != 1 {
 		t.Fatalf("no not_a_member:\n%s", c.logs.String())
 	}
 }

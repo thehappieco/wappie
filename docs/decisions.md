@@ -3628,12 +3628,50 @@ credential or a sign-in holds `tenants` and then asks for the person's
 row, the other way round from the apply; the half second is what ends that
 wait before a deadlock does.
 
+*Who applies.* Whoever answers a person applies that person's document first
+(a sign-in, a link, an act's GET), so nobody gets a session, or a verdict,
+from tables their own document has already changed. Everything else is one
+pass of the contract's leader, woken when a document is stored and never run
+by the feed's own loop: an apply may wait for a lock, and the feed must not.
+A person with nothing pending takes no lock at all, or any long change of a
+team would keep its people out. A part that waits because a number is moving
+is a refusal for that person (`503`, a minute), since they may still be in
+the team; a removal that is held is not, since their access is gone. Nor is
+a team's own change that waits, its new name say: that takes nothing from
+the person, and one busy team would keep all its people out. A closing does,
+so it refuses until it is applied. What an apply ended is told only after its
+commit, and also when a later step failed: this process's sockets first, the
+readers beside it, since a reader that does not answer must not hold up the
+next removal. One failure stops nobody else, and is an ERROR only once it has
+lasted: a lock lost for a moment is no fault. A pass that cannot go on at all
+counts as one.
+
+*An act looks at its session again.* The document an act's own GET brings is
+applied before the verdict, and may end the very session that asks, or lower
+its role. So at enforce an act that was let through reads both again, unless
+its own transaction already does (`liveSessionTx`).
+
+*No session begins behind a stored document.* It reads the person's status
+again under the row lock a suspension takes, and a workspace lost since it
+was chosen is chosen again, once. At enforce a sign-in through id. is
+also refused when the stored "sign out everywhere" is later than the moment
+this process began to verify it, or than the making of the ticket it spent.
+Not `auth_time`: a password change that keeps the browser signed in at id. is
+later than that browser's `auth_time`, and comparing the two would lock the
+person out. Its limit: only a document already stored counts. A sign-in
+verified just before a "sign out everywhere", whose session begins just after
+it and before the document arrives, outlives it: the apply ends sessions by
+when they began, and no session keeps when its sign-in was verified. Closing
+that gap takes a column on `sessions`.
+
 *Stored before 0057.* A document with no personal workspace, two, or one
 that is not first is refused now, and one still stored is no document: it
 neither removes anybody nor stays pending.
 
 Tests: `contract_apply_test.go`, `contract_apply_account_test.go`,
-`contract_holds_test.go` and `contract_apply_race_test.go` in `internal/store`.
+`contract_holds_test.go` and `contract_apply_race_test.go` in `internal/store`;
+`apply_test.go` in `internal/membership` and `internal/wsapi`, and
+`platform_enforce_test.go` in `internal/authapi`.
 
 **DS62. The dry run and the switch.** Enforce goes on what an operator read.
 The switch to enforce may remove people and end their keys within seconds,

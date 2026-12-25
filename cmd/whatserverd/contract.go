@@ -84,7 +84,8 @@ func newContractClient(cfg config.Contract, log *slog.Logger) *membership.Client
 // contract: mode=… transport=… secret=….
 func (a *app) startContract(ctx context.Context, hup <-chan os.Signal) {
 	if a.members == nil && a.pools != nil {
-		a.members = &membership.Members{Contract: store.NewContract(a.pools.API), Log: a.log, Trial: trialKeyConfig(a.cfg.Contract)}
+		a.members = &membership.Members{Contract: store.NewContract(a.pools.API), Log: a.log, Trial: trialKeyConfig(a.cfg.Contract),
+			NoApply: a.maintenance != nil}
 	}
 	defer a.logContractStart(ctx)
 	if !a.cfg.Contract.Configured() {
@@ -119,13 +120,22 @@ func (a *app) startContract(ctx context.Context, hup <-chan os.Signal) {
 // logContractStart logs the contract's start line: the mode the database
 // holds (unknown when it cannot be read within seconds), the transport, and
 // the secret (loaded, pending, or missing: none installed, or no transport
-// to use one).
+// to use one). A mode lower than WS_CONTRACT_EXPECTED_MODE is one ERROR, and
+// never a reason not to start: the way back passes through it, and a
+// restored database can be put right only by a server that runs. At enforce
+// a maintenance start, which applies nothing, says how many documents wait.
 func (a *app) logContractStart(ctx context.Context) {
 	mode := "unknown"
+	waiting := 0
 	if a.members != nil {
 		read, cancel := context.WithTimeout(ctx, 5*time.Second)
 		if state, err := a.members.Contract.State(read); err == nil {
 			mode = state.Mode
+			if a.maintenance != nil && state.Enforcing() {
+				if waiting, err = a.members.Contract.CountPendingApply(read); err != nil {
+					a.log.Warn("contract: could not count the documents not applied", "error", err)
+				}
+			}
 		}
 		cancel()
 	}
@@ -134,6 +144,16 @@ func (a *app) logContractStart(ctx context.Context) {
 		secret = a.secrets.State()
 	}
 	a.log.Info(fmt.Sprintf("contract: mode=%s transport=%s secret=%s", mode, a.cfg.Contract.Transport(), secret))
+	if a.cfg.Contract.ModeBelow(mode) {
+		// A database restored from before the switch, or a way back that left
+		// the setting.
+		a.log.Error("contract: the mode is lower than WS_CONTRACT_EXPECTED_MODE", "mode", mode,
+			"expected", a.cfg.Contract.ExpectedMode, "see", "docs/deployment.md, Restoring with the contract")
+	}
+	if waiting > 0 {
+		a.log.Warn("contract: a maintenance start applies no document: whoever one of these takes something from is refused at sign-in until the next normal start",
+			"waiting", waiting)
+	}
 }
 
 // contractCommand is whatserverd contract, as the service user runs it
