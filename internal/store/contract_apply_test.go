@@ -1433,7 +1433,6 @@ func TestApplyLockOrder(t *testing.T) {
 	owner, p := w.person(t), w.person(t)
 	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""})
 	other := w.team(t, "Suporte", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""})
-	robot := w.service(t, team, owner.user, w.at(t, "0 seconds"))
 	device := w.number(t, team)
 	w.reads(t, team, device, owner.user)
 	w.reads(t, team, device, p.user)
