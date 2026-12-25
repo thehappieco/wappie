@@ -90,6 +90,7 @@ func (w *applyWorld) firstPass(t *testing.T) []string {
 		did.Actions = append(did.Actions, store.ApplyAction{Kind: kind, Hold: e.Hold.ID, Workspace: e.Hold.Workspace, User: *e.Hold.User,
 			Lost: store.LossCounts{Keychain: e.SavedKeys}})
 	}
+	did.Actions = append(did.Actions, holds.Emptied...)
 	orphans, err := w.c.SweepOrphanServices(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -357,6 +358,35 @@ func planCases() []planCase {
 				line("hold_ends id=%s workspace=%s user=%s as=gone keychain=1", ids[gone.sub], team, gone.user),
 				line("hold_open id=%s workspace=%s user=%s", ids[stays.sub], team, stays.user),
 			}
+		}},
+		{"closings: a removal held by it, and one held before", func(t *testing.T, w *applyWorld) []string {
+			owner := w.person(t)
+			team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""})
+			w.put(t, owner, docSpec{teams: []docTeam{{id: team, role: "owner"}}})
+			now, before := w.person(t), w.person(t)
+			for _, p := range []applyPerson{now, before} {
+				w.join(t, team, applyMember{p.user, "member", ""})
+				w.reads(t, team, w.number(t, team), p.user)
+				w.keychain(t, team, p.user, w.at(t, "-1 hour"))
+			}
+			w.put(t, before, docSpec{})
+			w.apply(t, before)
+			holds, err := w.c.Holds(context.Background(), true)
+			if err != nil || len(holds) != 1 || holds[0].SavedKeys != 1 {
+				t.Fatalf("the holds: %+v %v", holds, err)
+			}
+			at := w.at(t, "-1 minute")
+			var want []string
+			for _, p := range []applyPerson{now, before} {
+				w.put(t, p, docSpec{status: "closed", disabled: &at})
+				want = append(want, line("account_suspended sub=%s user=%s sessions=0 keys=0 connections=0 invites=0", p.sub, p.user),
+					line("closing_seen sub=%s user=%s", p.sub, p.user))
+			}
+			return append(want,
+				line("member_lost sub=%s user=%s workspace=%s role=member held=strands stranded=1 sessions=0 keys=0 connections=0 grants=1 "+
+					"permissions=1 keychain=1 invites=0", now.sub, now.user, team),
+				line("hold_saved_keys id=%s workspace=%s user=%s keychain=1", holds[0].ID, team, before.user),
+				line("hold_open id=%s workspace=%s user=%s", holds[0].ID, team, before.user))
 		}},
 		{"service accounts with no membership", func(t *testing.T, w *applyWorld) []string {
 			p := w.person(t)

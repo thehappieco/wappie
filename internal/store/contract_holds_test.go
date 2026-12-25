@@ -453,6 +453,79 @@ func TestHeldSavedKeysMeetARecovery(t *testing.T) {
 	}
 }
 
+// A closed account's saved AI keys go though its removal is held, one held
+// before the closing too, and the hold keeps every envelope. In a generation
+// that is not settled they wait for it. Their own workspace's stay, and so
+// does everybody else's. A closing taken back brings none again.
+func TestHoldOfAClosedAccount(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		for _, settled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("held before %v, settled %v", before, settled), func(t *testing.T) {
+				w := newHeldWorld(t)
+				past := w.at(t, "-1 hour")
+				item, theirs, own := w.keychain(t, w.team, w.p.user, past), w.keychain(t, w.team, w.owner.user, past), w.keychain(t, w.p.personal, w.p.user, past)
+				conn := w.aiConnection(t, w.team, w.p.user, item, past)
+				envelopes := w.live(t, w.p)
+				if before {
+					w.removed(t, w.p)
+				}
+				if !settled {
+					w.settle(t, "unread")
+				}
+				w.put(t, w.p, docSpec{status: "closed", disabled: &past})
+				r := w.apply(t, w.p)
+				open := w.open(t)
+				if len(open) != 1 {
+					t.Fatalf("the holds: %+v", open)
+				}
+				h := open[0]
+				now, late := []uuid.UUID(nil), int64(0)
+				if before || !settled {
+					now, late = []uuid.UUID{item}, 1
+				}
+				if !before {
+					if a := action(t, r, store.ApplyMemberLost); a.Hold != h.ID || a.Lost.Keychain != 1-late {
+						t.Fatalf("the removal: %+v", a)
+					}
+				}
+				if got := w.saved(t, w.team, w.p); !slices.Equal(got, now) {
+					t.Fatalf("after the closing, the saved AI keys: %v, want %v", got, now)
+				}
+				if !settled {
+					if r := w.recheck(t); r.Open != 1 || len(r.Emptied) != 0 || !slices.Equal(w.saved(t, w.team, w.p), now) {
+						t.Fatalf("not settled, the recheck: %+v", r)
+					}
+					w.settle(t, "")
+				}
+				re := w.recheck(t)
+				if re.Open != 1 || len(re.Ended) != 0 || len(re.Emptied) != int(late) || late == 1 && re.Emptied[0].Lost.Keychain != 1 {
+					t.Fatalf("the recheck: %+v", re)
+				}
+				if again := w.recheck(t); len(again.Emptied) != 0 || again.Open != 1 {
+					t.Fatalf("a second recheck: %+v", again)
+				}
+				if got := w.saved(t, w.team, w.p); len(got) != 0 || !w.revoked(t, "mcp_connections", conn) {
+					t.Fatalf("the saved AI keys: %v", got)
+				}
+				if got := w.kept(t, h); !slices.Equal(got, envelopes) {
+					t.Fatalf("the hold keeps\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(envelopes, "\n"))
+				}
+				if got := w.saved(t, w.team, w.owner); !slices.Equal(got, []uuid.UUID{theirs}) {
+					t.Fatalf("another person's: %v", got)
+				}
+				if got := w.saved(t, w.p.personal, w.p); !slices.Equal(got, []uuid.UUID{own}) {
+					t.Fatalf("their own workspace's: %v", got)
+				}
+				w.put(t, w.p, docSpec{disabled: &past, teams: []docTeam{{id: w.team, role: "member"}}})
+				w.apply(t, w.p)
+				if got := w.live(t, w.p); !slices.Equal(got, envelopes) || len(w.saved(t, w.team, w.p)) != 0 {
+					t.Fatalf("back with %v", got)
+				}
+			})
+		}
+	}
+}
+
 // Every envelope and flag of the person in the workspace is sealed aside,
 // byte for byte: each epoch, a deleted number's, a number others read too,
 // and flags with no key; none of another workspace, and nobody else's.
