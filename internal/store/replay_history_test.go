@@ -14,7 +14,7 @@ import (
 )
 
 // The replay's rule over generated histories of one number: what people and
-// operators did to it, copies of the database at any moment, and one or two
+// operators did to it, copies of the database at any moment, and up to three
 // restores of them. The generator keeps the truth, the number as it was right
 // before the restore, beside the ledger's lines, and models the store's acts
 // as their own code does them; TestReplayRuleOnTheStore holds the model of the
@@ -57,7 +57,12 @@ func (n NumberForTest) excluded() bool { return !n.Gone && !n.DeletedAt.IsZero()
 // gated is that a closing not approved stops its purge.
 func (n NumberForTest) gated() bool { return n.Closing && !n.Approved && !n.Team }
 
-func (n NumberForTest) due(now time.Time) bool { return n.excluded() && !n.PurgeAfter.After(now) }
+// Due is that its date is over.
+func (n NumberForTest) Due(now time.Time) bool { return n.excluded() && !n.PurgeAfter.After(now) }
+
+// whole is live, or deleted and still to be recovered, now or once a closing
+// ends.
+func (n NumberForTest) whole(now time.Time) bool { return !n.Gone && !n.Started && !n.Due(now) }
 
 func (n NumberForTest) workspace() uuid.UUID {
 	if n.Team {
@@ -197,7 +202,7 @@ func (h *numberHistory) possible() []historyAct {
 			}{n.copied(), h.now})
 		}},
 		{"delete", 4, n.Live() && !n.Closing, func() { h.delete(true) }},
-		{"recover", 4, n.excluded() && !n.Started && !n.due(h.now) && !n.Closing, h.recover},
+		{"recover", 4, n.excluded() && !n.Started && !n.Due(h.now) && !n.Closing, h.recover},
 		{"move", 4, n.Live() && n.Team, func() { h.line(ledger.TypeMovedOut); n.Team = false }},
 		{"closing", 3, !n.Gone && !n.Team && !n.Closing, func() {
 			n.Closing = true
@@ -230,8 +235,8 @@ func (h *numberHistory) possible() []historyAct {
 		{"cancel held", 2, n.Held() && !n.Closing && !n.Team && !n.ByPerson && !n.Started, h.recover},
 		{"purge now", 2, n.excluded() && !n.Closing, func() { h.sooner(h.now) }},
 		{"operator's -now", 1, n.excluded() && !n.gated(), func() { h.sooner(h.now); h.purge() }},
-		{"purge begins", 2, n.due(h.now) && !n.gated(), func() { n.Started = true }},
-		{"purge", 4, n.due(h.now) && !n.gated(), h.purge},
+		{"purge begins", 2, n.Due(h.now) && !n.gated(), func() { n.Started = true }},
+		{"purge", 4, n.Due(h.now) && !n.gated(), h.purge},
 	}
 }
 
@@ -264,7 +269,7 @@ func (h *numberHistory) restore() bool {
 	}
 	d := devices[0]
 	out.ledgerSays = d.State
-	row := replayRow{tenant: out.Copy.workspace(), due: out.Copy.due(h.now), purgeStarted: out.Copy.Started}
+	row := replayRow{tenant: out.Copy.workspace(), now: h.now, purgeStarted: out.Copy.Started}
 	if !out.Copy.Live() {
 		row.deletedAt, row.purgeAfter = &out.Copy.DeletedAt, &out.Copy.PurgeAfter
 	}
@@ -298,17 +303,17 @@ func (h *numberHistory) replayed(step replayStep) {
 		n.DeletedAt, n.PurgeAfter, n.ByPerson, n.Unledgered = time.Time{}, time.Time{}, false, false
 		return
 	}
-	at, until := d.DeletedAt, d.PurgeAfter
+	at, until := d.DeletedAt, step.until
 	switch {
-	case step.held:
-		until = ClosingHoldDate
+	case d.State == ledger.StatePurged:
+		until = d.PurgeAfter
 	case step.fresh:
 		at, until = h.now, h.now.Add(deletionWindow)
 		if n.Started {
 			until = ClosingHoldDate
 		}
 	}
-	if step.held {
+	if d.State == ledger.StateExcluded {
 		n.PurgeAfter = until
 	}
 	if !n.DeletedAt.Equal(at) {
@@ -326,27 +331,31 @@ func (h *numberHistory) act(a historyAct) {
 	a.do()
 }
 
-// historyLeads are acts before the first restore and before the second, which
-// a third of the histories do in this order among the others: ways into what
-// chance alone comes to once in ten thousand.
-var historyLeads = [][2][]string{
+// historyLeads are acts before each restore, which a third of the histories do
+// in this order among the others: ways into what chance alone comes to once in
+// ten thousand.
+var historyLeads = [][3][]string{
 	{{"closing", "approve", "purge begins", "copy", "purge"}, {"closing", "cancel"}},
 	{{"delete", "copy", "purge now", "purge begins", "purge"}, {"closing", "cancel", "recover"}},
 	{{"copy", "delete", "copy", "recover", "move"}, {"operator's -now"}},
 	{{"copy", "move", "closing"}, {"recover", "delete"}},
+	{{"delete", "copy", "closing", "approve", "copy", "cancel"}, {"closing", "approve", "copy", "cancel"}},
+	{{"delete", "copy", "purge now", "purge begins", "copy"}, {"recover", "delete"}},
+	{{"delete", "copy", "purge now", "purge begins", "copy", "recover"}, {"purge now", "purge begins", "copy"}, {"copy"}},
+	{{"copy", "move", "copy"}, {"copy"}, {"copy"}},
 }
 
-// ReplayHistoryForTest is the restores of one generated history, one or two.
+// ReplayHistoryForTest is the restores of one generated history, up to three.
 func ReplayHistoryForTest(seed uint64) []RestoreForTest {
 	h := &numberHistory{r: rand.New(rand.NewPCG(seed, 131)), stamps: map[time.Time]bool{}, //nolint:gosec // a fixed seed is the point
 		now: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), db: NumberForTest{Team: true, purges: map[time.Time]time.Time{}}}
 	h.device = h.id()
-	var leads [2][]string
+	var leads [3][]string
 	if h.r.IntN(3) == 0 {
 		leads = historyLeads[h.r.IntN(len(historyLeads))]
 	}
 	h.db.Team = h.r.IntN(4) > 0
-	for leg := range 1 + h.r.IntN(2) {
+	for leg := range 1 + h.r.IntN(3) {
 		for range 3 + h.r.IntN(12) {
 			h.clock()
 			if lead := &leads[leg]; len(*lead) > 0 && h.r.IntN(3) > 0 {
@@ -380,25 +389,37 @@ func ReplayHistoryForTest(seed uint64) []RestoreForTest {
 }
 
 // Broken says which part of the replay's rule a restore breaks, or nothing.
-// after is the number then, reported whether the replay's report names it.
-func (r RestoreForTest) Broken(after NumberForTest, reported bool) string {
+// after is the number then, reported whether the replay's report names it, and
+// half whether it says that a purge of it had started.
+func (r RestoreForTest) Broken(after NumberForTest, reported, half bool) string {
 	switch {
 	case r.ledgerSays == "" || strings.HasPrefix(r.Action, "refused"):
 		return "the replay cannot finish"
 	case r.Truth.Live() && after.Gone:
 		return "a live number was purged"
-	case r.Truth.Live() && after.due(r.Now):
+	case r.Truth.Live() && after.Due(r.Now):
 		return "a live number is due"
 	case r.Truth.Live() && !after.Live() && !r.NeedsLeave:
 		return "a live number is deleted, and nobody asked for it"
-	case r.Truth.Live() && !after.Live() && after.PurgeAfter.Before(r.Now.Add(deletionWindow)):
+	case r.Truth.Live() && !after.Live() && !after.DeletedAt.Equal(r.Copy.DeletedAt) && after.PurgeAfter.Before(r.Now.Add(deletionWindow)):
 		return "a live number left excluded has less than its 30 days"
+	case r.Truth.Live() && !after.Live() && after.PurgeAfter.Before(r.Now.Add(closingEndWindow)):
+		return "a live number that stays excluded has less than 7 days"
 	case r.Truth.Gone && after.Live():
 		return "a purged number is back"
 	case r.Truth.excluded() && !r.Truth.Unledgered && after.Live():
 		return "a deleted number is back"
-	case r.Truth.Held() && !r.Truth.ByPerson && !r.Truth.Unledgered && r.ledgerSays == ledger.StateExcluded && after.due(r.Now) && !after.gated():
+	case r.Truth.Held() && !r.Truth.ByPerson && !r.Truth.Unledgered && r.ledgerSays == ledger.StateExcluded && after.Due(r.Now) && !after.gated():
 		return "a closing's number held back is due, and nobody approved it"
+	// One the ledger has as purged was given up once: that a restore brought
+	// it back, and a closing's end then gave it days, does not undo that. The
+	// day is for the clock's steps back.
+	case r.Truth.excluded() && r.Truth.whole(r.Now) && r.ledgerSays != ledger.StatePurged && after.PurgeAfter.Before(r.Truth.PurgeAfter.Add(-historyDay)) && !after.gated():
+		return "a deleted number that can be recovered is purged sooner than in truth"
+	case r.Truth.whole(r.Now) && after.Started && !r.NeedsLeave && !after.DeletedAt.Equal(r.Copy.DeletedAt):
+		return "a whole number is left half purged under a new deletion, and nobody asked for it"
+	case after.Started && !half:
+		return "a number is half purged, and the report does not say so"
 	case after.excluded() && !reported:
 		return "a deleted number is not in the report"
 	}
@@ -408,8 +429,8 @@ func (r RestoreForTest) Broken(after NumberForTest, reported bool) string {
 // Kind is what the replay had before it, in a few words: the store's test
 // takes some histories of each.
 func (r RestoreForTest) Kind() string {
-	return fmt.Sprintf("the ledger %s, the copy live %v, half purged %v, held %v, due %v, in another workspace %v",
-		r.ledgerSays, r.Copy.Live(), r.Copy.Started, r.Copy.Held(), r.Copy.due(r.Now), r.NeedsLeave && !r.Copy.Started)
+	return fmt.Sprintf("the ledger %s, the copy live %v, half purged %v, held %v, due %v, refused %v",
+		r.ledgerSays, r.Copy.Live(), r.Copy.Started, r.Copy.Held(), r.Copy.Due(r.Now), r.NeedsLeave)
 }
 
 func (r RestoreForTest) String() string {
@@ -424,19 +445,23 @@ func (r RestoreForTest) String() string {
 
 // Whatever happened to a number, and whichever copy is put back, once or
 // twice: one live in truth is never purged nor due without a new act of a
-// person or an operator, one purged never comes back readable, unless a
+// person or an operator, one that could be recovered is never purged sooner
+// than it would have been, one purged never comes back readable, unless a
 // closing's end gave it back, and every one left deleted is in the report.
 func TestReplayRule(t *testing.T) {
 	broken, first := map[string]int{}, map[string]string{}
-	actions, seconds := map[string]int{}, 0
+	actions, seconds, thirds := map[string]int{}, 0, 0
 	for seed := range uint64(60000) {
 		restores := ReplayHistoryForTest(seed)
-		if len(restores) == 2 {
+		if len(restores) > 1 {
 			seconds++
+		}
+		if len(restores) > 2 {
+			thirds++
 		}
 		for _, r := range restores {
 			actions[r.Action]++
-			if what := r.Broken(r.After, r.Action != ""); what != "" {
+			if what := r.Broken(r.After, r.Action != "", r.Action != ""); what != "" {
 				if broken[what]++; first[what] == "" {
 					first[what] = fmt.Sprintf("seed %d, %s", seed, r)
 				}
@@ -451,8 +476,8 @@ func TestReplayRule(t *testing.T) {
 			t.Errorf("only %d restores came to %q: %v", actions[a], a, actions)
 		}
 	}
-	if seconds < 10000 {
-		t.Errorf("only %d histories have two restores", seconds)
+	if seconds < 10000 || thirds < 5000 {
+		t.Errorf("only %d histories have a second restore, and %d a third", seconds, thirds)
 	}
-	t.Logf("%v, %d with two restores", actions, seconds)
+	t.Logf("%v, %d with a second restore, %d with a third", actions, seconds, thirds)
 }

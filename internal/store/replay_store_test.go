@@ -98,6 +98,7 @@ func (w *storeHistories) restore(t *testing.T, lines []ledger.Line, needs func(*
 		if needs != nil && refused != needs(n) {
 			t.Fatalf("refused %v without -leave-excluded: %s", refused, n.r)
 		}
+		n.r.NeedsLeave = refused
 		if refused {
 			opts.LeaveExcluded = append(opts.LeaveExcluded, n.id)
 		}
@@ -119,15 +120,25 @@ func (w *storeHistories) holds(t *testing.T, what string, r store.ReplayReport) 
 		after := w.read(t, n)
 		check := n.r
 		check.Truth, check.Now = n.truth, now.Add(-time.Minute)
-		named := strings.Contains(report, n.id.String()+" in "+n.tenant.String()+" deleted "+after.DeletedAt.UTC().Format(time.RFC3339))
-		if broken := check.Broken(after, named); broken != "" {
+		var line string
+		for l := range strings.Lines(report) {
+			if strings.Contains(l, n.id.String()) {
+				line += l
+			}
+		}
+		named := strings.Contains(line, n.id.String()+" in "+n.tenant.String()+" deleted "+after.DeletedAt.UTC().Format(time.RFC3339))
+		if broken := check.Broken(after, named, strings.Contains(line, "its purge had started")); broken != "" {
 			t.Errorf("%s: %s: truth %+v, after %+v\n%s", what, broken, n.truth, after, n.r)
+		}
+		// due in the report is what the first pass purges, no more and no less.
+		if due := strings.Contains(line, ", due: "); due != after.Due(now) {
+			t.Errorf("%s: due in the report %v: after %+v: %s\n%s", what, due, after, line, n.r)
 		}
 	}
 }
 
 // janitor purges what is due, as a pass does, and takes no number that was
-// live in truth.
+// live in truth or could be recovered.
 func (w *storeHistories) janitor(t *testing.T, what string) {
 	t.Helper()
 	ctx := context.Background()
@@ -143,8 +154,8 @@ func (w *storeHistories) janitor(t *testing.T, what string) {
 		}
 	}
 	for _, n := range w.numbers {
-		if n.truth.Live() && w.read(t, n).Gone {
-			t.Errorf("%s: a live number was purged: %s", what, n.r)
+		if (n.truth.Live() || n.truth.PurgeAfter.After(w.at(t, "0 seconds"))) && !n.truth.Started && w.read(t, n).Gone {
+			t.Errorf("%s: a number was purged that was live, or could be recovered: %s", what, n.r)
 		}
 	}
 }
@@ -301,6 +312,7 @@ func TestReplayRuleOnTheStore(t *testing.T) {
 		if i%2 == 0 || n.truth.Gone {
 			w.put(t, n, n.r.Copy)
 		}
+		n.r.Copy = w.read(t, n)
 	}
 	for _, tenant := range []uuid.UUID{w.team, w.home.personal, w.closing.personal} {
 		w.in(t, tenant, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, `DELETE FROM item_events`); return err })

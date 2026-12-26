@@ -42,7 +42,10 @@ import (
 // the ledger's: the restored copy may know nothing of the closing, and then
 // no gate would stop its purge (closing_gate.go). One left excluded in the
 // team it had not moved out of yet is held so too, and there no closing
-// reaches it: an operator or an owner decides on it. And every open closing
+// reaches it: an operator or an owner decides on it. What a person deleted
+// in their own workspace is never purged sooner than it could be in truth: the
+// end of a closing may have given it days that no line has (decideReplay). And
+// every open closing
 // of the copy needs a new confirmation and a new approval: an operator may
 // have cancelled it since.
 
@@ -73,13 +76,19 @@ type ReplayOptions struct {
 	// it is, with the ledger's dates, or now and 30 days on for a number the
 	// ledger has as live, held back when an account's closing deleted it,
 	// and left due when the ledger says it was purged. Or numbers whose
-	// purge had started and whose deletion the ledger says was recovered:
-	// what is left of each is held back.
+	// purge had started under another deletion than the ledger's, or that
+	// the ledger has as live: what is left of each is excluded by the
+	// ledger's deletion, or held back.
 	LeaveExcluded []uuid.UUID
 }
 
-// deletionWindow is a deletion's 30 days, which its ledger line has too.
-const deletionWindow = 30 * 24 * time.Hour
+// deletionWindow is a deletion's 30 days, which its ledger line has too, and
+// closingEndWindow the least that a closing's end leaves a number its person
+// had deleted (giveBackTx), which no line has.
+const (
+	deletionWindow   = 30 * 24 * time.Hour
+	closingEndWindow = 7 * 24 * time.Hour
+)
 
 // What a replay did to a number.
 const (
@@ -105,9 +114,12 @@ type ReplayChange struct {
 	// an operator approves the closing, or, left excluded in a team, purges
 	// it by hand. PurgeAfter is the ledger's then.
 	Held bool
-	// HalfPurged is what a started purge left of a number: held too, and
-	// nothing recovers it.
+	// HalfPurged is what a started purge left of a number: nothing recovers
+	// it.
 	HalfPurged bool
+	// Later is that PurgeAfter is 7 days from the replay, past the 30 days of
+	// the deletion.
+	Later bool
 	// Team is that Workspace is no person's own: no closing reaches it.
 	Team bool
 	// Due is that the first janitor pass purges it.
@@ -143,8 +155,12 @@ type ReplayReport struct {
 type replayRow struct {
 	tenant                uuid.UUID
 	deletedAt, purgeAfter *time.Time
-	due, purgeStarted     bool
+	purgeStarted          bool
+	// now is when it was read, on the database's clock.
+	now time.Time
 }
+
+func (r replayRow) due() bool { return r.purgeAfter != nil && !r.purgeAfter.After(r.now) }
 
 type replayStep struct {
 	device ledger.Device
@@ -157,6 +173,13 @@ type replayStep struct {
 	fresh bool
 	// held is one that an account's closing deleted.
 	held bool
+	// until is the purge date of a number the ledger has as excluded.
+	until time.Time
+}
+
+// later is that until is past the 30 days of its deletion.
+func (s replayStep) later() bool {
+	return s.device.State == ledger.StateExcluded && !s.held && s.until.After(s.device.PurgeAfter)
 }
 
 // decideReplay says what the replay makes of one number, or why it refuses:
@@ -166,38 +189,65 @@ type replayStep struct {
 func decideReplay(d ledger.Device, row replayRow, leave, team bool) (step replayStep, refusal string) {
 	// Nobody but a closing deletes a personal workspace's number with no
 	// deleter's name.
-	step = replayStep{device: d, row: row, held: d.State == ledger.StateExcluded && d.DeletedBy == nil && !team}
+	excluded := d.State == ledger.StateExcluded
+	step = replayStep{device: d, row: row, held: excluded && d.DeletedBy == nil && !team}
+	switch {
+	case step.held:
+		step.until = ClosingHoldDate
+	case excluded:
+		// The latest date it can have in truth. The end of a closing gives the
+		// numbers their person had deleted in their own workspace their 30
+		// days again, which an approval may have cut short in the copy, and at
+		// least 7 from then. No line has either, and neither has one a purge
+		// asked for at once: its owner asks again.
+		step.until = d.PurgeAfter
+		if at := row.now.Add(closingEndWindow); !team && at.After(step.until) {
+			step.until = at
+		}
+	}
+	same := excluded && row.deletedAt != nil && row.deletedAt.Equal(d.DeletedAt)
+	// Part of its archive is gone from this copy, and may not be in truth: its
+	// purge had started under a deletion that is not the ledger's.
+	half := row.purgeStarted && !same && d.State != ledger.StatePurged
 	away := row.tenant != d.Workspace
 	if away && !leave {
-		return step, fmt.Sprintf("number %s is in workspace %s, and its ledger puts it in %s (a snapshot from before a move): "+
+		refusal = fmt.Sprintf("number %s is in workspace %s, and its ledger puts it in %s (a snapshot from before a move): "+
 			"pass --leave-excluded %s to exclude it where it is, or move it by hand after the replay", d.DeviceID, row.tenant, d.Workspace, d.DeviceID)
+		if half {
+			refusal += "; its purge had started in the restored database: only a snapshot from before that purge has it whole"
+		}
+		return step, refusal
 	}
-	reversal := -1
+	reversal, ends := -1, false
 	if row.deletedAt != nil {
+		ends = row.purgeAfter.Before(row.now.Add(closingEndWindow))
 		reversal = slices.IndexFunc(d.Reversed, func(r ledger.Reversal) bool { return r.DeletedAt.Equal(*row.deletedAt) })
 	}
 	switch {
-	case d.State == ledger.StateExcluded && row.deletedAt != nil && row.deletedAt.Equal(d.DeletedAt) &&
-		(!step.held || row.purgeAfter.Equal(ClosingHoldDate)):
-		// A closing's number that the copy has on a date, from an approval or
-		// a purge now, goes back to the hold date below.
+	case same && !row.purgeAfter.Before(step.until):
+		// One that the copy has on an earlier date, from an approval or a
+		// purge now, goes back to its own below.
 		step.action = ReplayStaysExcluded
+	case excluded && half && !leave:
+		return step, fmt.Sprintf("number %s: its purge had started in the restored database, "+
+			"under another deletion than the ledger's, so part of its archive is gone from it: restore a snapshot from before that purge, "+
+			"or pass --leave-excluded %s to exclude what is left of it by the ledger's deletion; nothing recovers it then", d.DeviceID, d.DeviceID)
 	case away && d.State != ledger.StateLive:
 		step.action = ReplayLeftExcluded
 	case d.State == ledger.StatePurged:
 		step.action = ReplayPurgeDue
-	case d.State == ledger.StateExcluded:
+	case excluded:
 		step.action = ReplayExcluded
 	case row.deletedAt == nil && !away:
 		// Live, as the ledger says.
-	case row.deletedAt != nil && reversal < 0 && !away:
+	case row.deletedAt != nil && reversal < 0 && !ends && !away:
 		step.action = ReplayKept
-	case row.deletedAt != nil && reversal < 0 && (!row.due || row.purgeStarted):
-		// An earlier -leave-excluded's: its days go on. Once they are over in
-		// the copy it gets new ones, below, since the first janitor pass would
+	case row.deletedAt != nil && reversal < 0 && !ends:
+		// An earlier -leave-excluded's: its days go on. With fewer than 7 left
+		// in the copy it gets new ones, below, since the janitor would soon
 		// purge a number the ledger has as live.
 		step.action = ReplayStaysExcluded
-	case away:
+	case away || reversal < 0 && !row.purgeStarted:
 		step.action, step.fresh = ReplayLeftExcluded, true
 	case row.purgeStarted && !leave:
 		// A started purge has deleted rows already: recovering it would bring
@@ -206,7 +256,7 @@ func decideReplay(d ledger.Device, row replayRow, leave, team bool) (step replay
 		// before an earlier restore. What is left takes a new deletion, so
 		// that its purge is not one the ledger has as undone.
 		return step, fmt.Sprintf("number %s: its purge had started in the restored database, "+
-			"and the ledger says its deletion was recovered; it cannot be recovered: restore a snapshot from before that purge, "+
+			"and the ledger has the number as live; it cannot be recovered: restore a snapshot from before that purge, "+
 			"or pass --leave-excluded %s to hold back what is left of it, and once the replay finished purge that with "+
 			"whatserverd devices purge-deleted -device %s -now", d.DeviceID, d.DeviceID, d.DeviceID)
 	case row.purgeStarted:
@@ -221,7 +271,7 @@ func decideReplay(d ledger.Device, row replayRow, leave, team bool) (step replay
 func (r replayRow) left(id uuid.UUID, action string, teams map[uuid.UUID]bool) ReplayChange {
 	held := r.purgeAfter.Equal(ClosingHoldDate)
 	c := ReplayChange{DeviceID: id, Workspace: r.tenant, Action: action, DeletedAt: *r.deletedAt, PurgeAfter: *r.purgeAfter,
-		Held: held, HalfPurged: held && r.purgeStarted, Team: teams[r.tenant], Due: r.due}
+		Held: held, HalfPurged: r.purgeStarted, Team: teams[r.tenant], Due: r.due()}
 	if held {
 		c.PurgeAfter = r.deletedAt.Add(deletionWindow)
 	}
@@ -294,8 +344,8 @@ func ReplayLedger(ctx context.Context, pool *pgxpool.Pool, lines []ledger.Line, 
 				return err
 			}
 			return withQuarantine(ctx, tx, func() error {
-				rows, err := tx.Query(ctx, `SELECT id, deleted_at, purge_after, coalesce(purge_after <= clock_timestamp(), false),
-					purge_started_at IS NOT NULL FROM devices WHERE id = ANY($1) OR deleted_at IS NOT NULL`, ids)
+				rows, err := tx.Query(ctx, `SELECT id, deleted_at, purge_after, purge_started_at IS NOT NULL, clock_timestamp()
+					FROM devices WHERE id = ANY($1) OR deleted_at IS NOT NULL`, ids)
 				if err != nil {
 					return err
 				}
@@ -303,7 +353,7 @@ func ReplayLedger(ctx context.Context, pool *pgxpool.Pool, lines []ledger.Line, 
 				for rows.Next() {
 					var id uuid.UUID
 					r := replayRow{tenant: tenant}
-					if err := rows.Scan(&id, &r.deletedAt, &r.purgeAfter, &r.due, &r.purgeStarted); err != nil {
+					if err := rows.Scan(&id, &r.deletedAt, &r.purgeAfter, &r.purgeStarted, &r.now); err != nil {
 						return err
 					}
 					found[id] = r
@@ -443,7 +493,7 @@ const replayPlacedSQL = `UPDATE devices SET placed_at = greatest(placed_at, $2) 
 // numbers visible.
 func replayStepTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, s replayStep) (ReplayChange, error) {
 	d := s.device
-	change := ReplayChange{DeviceID: d.DeviceID, Workspace: tenant, Action: s.action}
+	change := ReplayChange{DeviceID: d.DeviceID, Workspace: tenant, Action: s.action, HalfPurged: s.row.purgeStarted, Later: s.later()}
 	if s.action == ReplayRecovered {
 		// Paused as the owner's recovery leaves a number: theirs. Its
 		// replayed row keeps no label: it takes the number's when it is
@@ -475,10 +525,12 @@ func replayStepTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, s replayStep
 			OccurredAt: s.reversal.OccurredAt, ActorKind: actorPerson, DeletedAt: &at})
 	}
 
-	deletedAt, purgeAfter := d.DeletedAt, d.PurgeAfter
-	if s.held {
-		change.Held, purgeAfter = true, ClosingHoldDate
+	purge := d.State == ledger.StatePurged
+	deletedAt, purgeAfter := d.DeletedAt, s.until
+	if purge {
+		purgeAfter = d.PurgeAfter
 	}
+	change.Held = s.held
 	if s.fresh {
 		if err := tx.QueryRow(ctx, `SELECT t, t + interval '30 days' FROM (SELECT clock_timestamp() AS t) now`).Scan(&deletedAt, &purgeAfter); err != nil {
 			return change, err
@@ -487,8 +539,6 @@ func replayStepTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, s replayStep
 			change.Held, purgeAfter = true, ClosingHoldDate
 		}
 	}
-	purge := d.State == ledger.StatePurged
-	change.Due = purge
 	same := s.row.deletedAt != nil && s.row.deletedAt.Equal(deletedAt)
 	// The fingerprint of the session the restore brought back, as
 	// Quarantine takes it: only for a number restored live, whose session
@@ -519,11 +569,12 @@ func replayStepTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, s replayStep
 		jid, reg = &session.JID, &session.RegistrationID
 	}
 	if same {
-		// Already excluded by this deletion: a purge only makes it due, a
-		// closing's goes back to the hold date, and its fingerprint stays the
+		// Already excluded by this deletion: a purge only makes it due, an
+		// earlier date goes back to until, and its fingerprint stays the
 		// deletion's.
-		err = tx.QueryRow(ctx, `UPDATE devices SET purge_after = CASE WHEN $3 THEN $2 ELSE least(purge_after, $2, clock_timestamp()) END
-			WHERE id = $1 RETURNING deleted_at, purge_after`, d.DeviceID, purgeAfter, s.held).Scan(&change.DeletedAt, &change.PurgeAfter)
+		err = tx.QueryRow(ctx, `UPDATE devices SET purge_after = CASE WHEN $3 THEN least(purge_after, $2, clock_timestamp()) ELSE $2 END
+			WHERE id = $1 RETURNING deleted_at, purge_after, purge_after <= clock_timestamp()`, d.DeviceID, purgeAfter, purge).
+			Scan(&change.DeletedAt, &change.PurgeAfter, &change.Due)
 		if err != nil {
 			return change, err
 		}
@@ -560,21 +611,26 @@ func replayStepTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, s replayStep
 			status_reason = CASE WHEN status IN ('logged_out', 'banned') THEN status_reason ELSE '`+reasonDeleted+`' END,
 			wa_leftover = CASE WHEN deleted_at IS NOT NULL THEN wa_leftover
 			                   WHEN $6::text IS NULL THEN NULL ELSE jsonb_build_object('jid', $6::text, 'registration_id', $7::bigint) END
-			WHERE id = $1 RETURNING deleted_at, purge_after`, d.DeviceID, deletedAt, purgeAfter, purge, d.DeletedBy, jid, reg).
-			Scan(&change.DeletedAt, &change.PurgeAfter)
+			WHERE id = $1 RETURNING deleted_at, purge_after, purge_after <= clock_timestamp()`, d.DeviceID, deletedAt, purgeAfter, purge, d.DeletedBy, jid, reg).
+			Scan(&change.DeletedAt, &change.PurgeAfter, &change.Due)
 		if err != nil {
 			return change, err
 		}
 	}
 	if change.Held {
-		change.HalfPurged, change.PurgeAfter = s.row.purgeStarted, deletedAt.Add(deletionWindow)
+		change.PurgeAfter = deletedAt.Add(deletionWindow)
+	}
+	if s.fresh || d.State == ledger.StateExcluded && !s.held {
+		// A notice the copy has of its deletion, or of the one this replaces,
+		// names the new date.
+		if _, err := tx.Exec(ctx, `UPDATE device_notices SET until = $2
+			WHERE device_id = $1 AND kind IN ('`+NoticeNumberDeleted+`', '`+NoticeNumberStranded+`') AND until IS NOT NULL`, d.DeviceID, change.PurgeAfter); err != nil {
+			return change, err
+		}
 	}
 	if s.fresh {
-		// No line to mirror: the exclusion is the restore's own. A notice of
-		// the deletion it replaces names the new date.
-		_, err := tx.Exec(ctx, `UPDATE device_notices SET until = $2
-			WHERE device_id = $1 AND kind IN ('`+NoticeNumberDeleted+`', '`+NoticeNumberStranded+`') AND until IS NOT NULL`, d.DeviceID, change.PurgeAfter)
-		return change, err
+		// No line to mirror: the exclusion is the restore's own.
+		return change, nil
 	}
 	if !same && d.State == ledger.StateExcluded {
 		var actor *uuid.UUID
@@ -617,7 +673,7 @@ func (r ReplayReport) String() string {
 			fmt.Fprintf(&b, " deleted %s", stamp(c.DeletedAt))
 		}
 		switch {
-		case c.HalfPurged:
+		case c.Held && c.HalfPurged:
 			fmt.Fprintf(&b, " held back: its purge had started, so nothing recovers it; "+
 				"whatserverd devices purge-deleted -device %s -now purges what is left, after the approval if a closing of its account is open", c.DeviceID)
 		case c.Held && c.Team:
@@ -629,6 +685,12 @@ func (r ReplayReport) String() string {
 			fmt.Fprintf(&b, " purge after %s", stamp(c.PurgeAfter))
 			if c.Due {
 				b.WriteString(", due: the first hourly pass purges it, unless a closing of its account waits")
+			}
+			if c.Later {
+				b.WriteString(", 7 days from this replay: the end of a closing may have given it as many, which the ledger does not have")
+			}
+			if c.HalfPurged {
+				b.WriteString("; its purge had started, so nothing recovers it")
 			}
 		}
 		if c.Action == ReplayKept {

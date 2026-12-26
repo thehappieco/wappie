@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"whatserver2/internal/ledger"
 	"whatserver2/internal/store"
@@ -316,5 +317,77 @@ func TestCancelledCopyGivesItsNumbersBack(t *testing.T) {
 	w.clears(t, p)
 	if _, err := w.c.ConfirmClosing(ctx, p.sub); err != nil {
 		t.Fatalf("taken up again: %v", err)
+	}
+}
+
+// The end of a closing gives a number its person had deleted at least 7 days
+// more, and no line has them. Whatever the copy, its restore leaves the person
+// as many to recover the number, and the report says so.
+func TestRestoreKeepsTheDaysAClosingsEndGave(t *testing.T) {
+	ctx := context.Background()
+	for _, cancel := range []bool{true, false} {
+		w := newApplyWorld(t)
+		p := w.person(t)
+		devices := store.NewDevices(w.pool)
+		// The copies: from before the deletion, from after it, and from after an
+		// approval that cut the number's days short.
+		live, deleted, cut := w.number(t, p.personal), w.number(t, p.personal), w.number(t, p.personal)
+		numbers := []uuid.UUID{live, deleted, cut}
+		for _, id := range numbers {
+			w.messages(t, p.personal, id, 3)
+			w.deletes(t, p, id)
+		}
+		var at, until, cutAt, cutUntil time.Time
+		if err := w.pool.QueryRow(ctx, `SELECT a, a + interval '30 days', b, b + interval '30 days'
+			FROM (SELECT clock_timestamp() - interval '31 days' AS a, clock_timestamp() - interval '12 days' AS b) x`).Scan(&at, &until, &cutAt, &cutUntil); err != nil {
+			t.Fatal(err)
+		}
+		line := func(id uuid.UUID, at, until time.Time) ledger.Line {
+			return ledger.Line{V: ledger.Version, EventID: uuid.New(), Type: ledger.TypeDeleted, WorkspaceID: p.personal, DeviceID: id,
+				DeletedAt: &at, PurgeAfter: &until, DeletedBy: &p.user, OccurredAt: at}
+		}
+		lines := []ledger.Line{line(live, at, until), line(deleted, at, until), line(cut, cutAt, cutUntil)}
+		for id, dates := range map[uuid.UUID][2]time.Time{live: {at, until}, deleted: {at, until}, cut: {cutAt, cutUntil}} {
+			w.in(t, p.personal, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `UPDATE devices SET deleted_at = $2, purge_after = $3 WHERE id = $1`, id, dates[0], dates[1])
+				return err
+			})
+		}
+		w.closes(t, p)
+		w.ends(t, p, cancel)
+		truth := map[uuid.UUID]time.Time{}
+		for _, id := range numbers {
+			truth[id] = w.purgeAfter(t, p, id)
+		}
+
+		w.exec(t, `DELETE FROM contract_closings`)
+		w.in(t, p.personal, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `UPDATE devices SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL WHERE id = $1`, live); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE devices SET purge_after = $2 WHERE id = $1`, deleted, until); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `UPDATE devices SET purge_after = clock_timestamp() WHERE id = $1`, cut)
+			return err
+		})
+		r, err := store.ReplayLedger(ctx, w.pool, lines, store.ReplayOptions{SnapshotTime: w.at(t, "-1 day"), LedgerAddsNothing: true})
+		if err != nil || len(r.Changes) != 3 || strings.Count(r.String(), "7 days from this replay") != 2 || strings.Contains(r.String(), ", due") {
+			t.Errorf("cancel %v: the replay: %v\n%s", cancel, err, r)
+		}
+		for i, id := range numbers {
+			if got := w.purgeAfter(t, p, id); got.Before(truth[id]) {
+				t.Errorf("cancel %v: copy %d is purged at %s, in truth at %s", cancel, i, got, truth[id])
+			}
+			if _, err := store.PurgeDevice(ctx, w.pool, p.personal, id, nil, store.PurgeOptions{}); !errors.Is(err, store.ErrNotDue) {
+				t.Errorf("cancel %v: the purge of copy %d: %v", cancel, i, err)
+			}
+			if _, err := devices.Recover(ctx, p.personal, p.user, id); err != nil {
+				t.Errorf("cancel %v: the recovery of copy %d: %v", cancel, i, err)
+			}
+			if n := w.count(t, p.personal, `SELECT count(*) FROM messages WHERE device_id = $1`, id); n != 3 {
+				t.Errorf("cancel %v: copy %d has %d messages", cancel, i, n)
+			}
+		}
 	}
 }

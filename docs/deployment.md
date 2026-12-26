@@ -566,12 +566,13 @@ whatever its status. An owner may bring the date to now from the console
 nothing is deleted in the request, and the janitor's next pass purges the
 number as any due one, so it ends within about an hour, and not while
 `WS_DELETED_NUMBER_PURGE=hold`. The ledger has no line for the new date: a
-restore from a snapshot taken before that request, and before the purge
-ended, brings the number back with its deletion's own 30-day date, and the
-owner purges it again. Every deletion, recovery, purge and move to Personal
-is also appended to the **deletion ledger**, a file outside the database
-that a restore replays over an older snapshot, so that no number deleted,
-purged or moved since the snapshot comes back as it was. The events behind
+restore replayed before the purge ended, whether or not its snapshot has
+that request, brings the number back with its deletion's own 30-day date, or
+in Personal 7 days from the replay if that is later, and the owner purges it
+again. Every deletion, recovery, purge and move to Personal is also appended
+to the **deletion ledger**, a file outside the database that a restore
+replays over an older snapshot, so that no number deleted, purged or moved
+since the snapshot comes back as it was. The events behind
 it are described in [item events](item-events.md).
 
 **The file.** `WS_DELETION_LEDGER`, by default
@@ -861,44 +862,54 @@ stopped:
      where it is instead (with the ledger's dates, or now and 30 days on for
      a number the ledger has as live), or the move can be redone by hand after
      the replay. A copy that has such a live number deleted, by a deletion the
-     ledger says was recovered or on a date that is over, gives it the new
-     dates too: the old ones would purge it at the first pass. One that an
+     ledger says was recovered or on a date less than 7 days away, gives it the
+     new dates too: the old ones would soon purge it. One that an
      account's closing deleted is held back there, with no
      date: it is in a team, where no closing and no approval reaches it. An
      owner of the team recovers it, or `whatserverd devices purge-deleted
      -device ID -now` purges it, once it is logged out of WhatsApp; until then
      `contract closings` lists it and `contract status --check` counts it.
-   - A number whose purge had started in the snapshot, and whose deletion the
-     ledger says was recovered since, makes it refuse too: part of its archive
+   - A number whose purge had started in the snapshot, under a deletion that is
+     not the ledger's (it was recovered since), makes it refuse too, whether the
+     ledger has the number as live or as deleted again: part of its archive
      is gone from this copy, so it is not recovered, and no other number is
      replayed meanwhile. That comes of a copy taken after an earlier restore.
      The way out is a snapshot from before that purge, the only place that has
-     the number whole, or, for this copy, `-leave-excluded ID`: what is left
-     is held back under a new deletion, everything else is replayed, and after
-     the replay `whatserverd devices purge-deleted -device ID -now` purges it.
+     the number whole, or, for this copy, `-leave-excluded ID`, and everything
+     else is replayed. One deleted again is excluded by that deletion, purged on
+     its date, and nobody can recover it. For one the ledger has as live, what is
+     left is held back under a new deletion, and after the replay
+     `whatserverd devices purge-deleted -device ID -now` purges it.
      Never run that before the replay: the ledger would have the purge as
      undone, and the next restore would bring the number back. With a closing of
      its account open in the copy, the purge waits for its approval.
    - Then, per workspace in one transaction, every exclusion and purge
      before any recovery. A number the ledger says is deleted is excluded
      again with the ledger's dates, off every restricted key, its assistant
-     connections ended. One an account's [closing](contract.md#closing-an-account)
-     deleted is held back instead, whatever its date, also one that the copy
-     has on a date from an approval or a purge at once: the copy may know nothing
-     of the closing, and it is purged only once the closing is recorded and
-     approved again. Every open closing in the copy loses its confirmation and
-     its approval, which the report counts: it may have been cancelled since.
-     One it says was purged is excluded and left due, by whoever had deleted
-     it, so the first janitor pass purges it. One it says was recovered is
-     recovered with no window or capacity check, and a workspace left over
-     its plan is reported. A recovery that cannot apply (the phone is
-     linked again as another number) refuses, and that workspace's transaction
-     rolls back.
+     connections ended. Its date is never earlier than its own 30 days, also
+     when the copy has one that is, from an approval or a purge at once. One its
+     person deleted in Personal has at least 7 days from the replay to be
+     recovered too: the end of a closing gives it as many, and the ledger has no
+     line of that. The report says `7 days from this replay` for one whose 30
+     days end sooner, and a replay run again counts them again. One an
+     account's [closing](contract.md#closing-an-account) deleted is held back
+     instead, whatever its date, also one that the copy has on a date from an
+     approval or a purge at once: the copy may know nothing of the closing,
+     and it is purged only once the closing is recorded and approved again.
+     Every open closing in the copy loses its confirmation and its approval,
+     which the report counts: it may have been cancelled since. One it says
+     was purged is excluded and left due, by whoever had deleted it, so the
+     first janitor pass purges it. One it says was recovered is recovered with
+     no window or capacity check, and a workspace left over its plan is
+     reported. A recovery that cannot apply (the phone is linked again as
+     another number) refuses, and that workspace's transaction rolls back.
    - Its report names every number left deleted: the ones it changed, then
      `stays_excluded`, as the copy already had it, and `kept`, by a deletion the
      ledger does not have, each with the date of its purge, and `due` for one
-     that the first pass purges. Read that list before the server starts: an
-     owner recovers a number only before its date.
+     that the first pass purges: one the ledger says was purged, or one whose
+     date is over. It says `its purge had started` of every one
+     that nobody can recover for that. Read that list before the server starts:
+     an owner recovers a number only before its date.
    - It sends no notice. Each change writes its event row with the ledger
      line's own `event_id`, marked ledgered and replayed, so it can run
      again.
@@ -910,10 +921,10 @@ stopped:
    [Restoring with the contract](#restoring-with-the-contract) says when to take
    it off.
 
-A snapshot taken while a number was deleted keeps its `purge_after`, so the
-janitor still purges it on time. If the host is lost, a deletion made after
-the last off-host copy of the ledger is lost with everything else made after
-it, and its owner has to delete again.
+A snapshot taken while a number was deleted keeps its `purge_after`, or gets
+the later one above from the replay, and the janitor purges it then. If the
+host is lost, a deletion made after the last off-host copy of the ledger is
+lost with everything else made after it, and its owner has to delete again.
 
 ### Rolling back below 0050
 
