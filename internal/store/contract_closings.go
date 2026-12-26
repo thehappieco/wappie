@@ -431,6 +431,9 @@ type ClosingCancel struct {
 	// deleted, which stay deleted; Begun those whose purge began, which
 	// cannot come back whole.
 	Back, Own, Begun []uuid.UUID
+	// Gone are those the closing deleted that were purged whole since it was
+	// seen, and OwnGone the same of those the person had deleted.
+	Gone, OwnGone []uuid.UUID
 	// Enabled: the account is active again. OperatorDisable: an operator
 	// disabled it, and it stays so.
 	Enabled, OperatorDisable bool
@@ -445,9 +448,10 @@ type ClosingCancel struct {
 // numbers it deleted come back, paused, and the person is active again
 // unless an operator disabled them. What the suspension ended does not come
 // back. It refuses one whose person was scrubbed (ErrClosingScrubbed), and
-// one with a purge begun (ErrClosingPurging, with what it would do) unless
-// partly: those numbers stay at the hold date, half purged. A number, or the
-// workspace, that something else holds refuses the whole of it (ErrApplyBusy).
+// one with a purge begun or done (ErrClosingPurging, with what it would do)
+// unless partly: a number half purged stays so, at the hold date. A number,
+// or the workspace, that something else holds refuses the whole of it
+// (ErrApplyBusy).
 //
 // The record stays while the stored document says closed, so that it is not
 // applied again. With no record, but numbers held back by one an older
@@ -487,7 +491,8 @@ func (c *Contract) CancelClosing(ctx context.Context, sub uuid.UUID, by string, 
 	if err != nil {
 		return ClosingCancel{}, err
 	}
-	obs.LoggerFrom(ctx).Info("contract closing: cancelled", "sub", sub, "by", by, "back", len(out.Back), "half_purged", len(out.Begun), "enabled", out.Enabled)
+	obs.LoggerFrom(ctx).Info("contract closing: cancelled", "sub", sub, "by", by, "back", len(out.Back), "half_purged", len(out.Begun), "purged", len(out.Gone)+len(out.OwnGone),
+		"enabled", out.Enabled)
 	return out, nil
 }
 
@@ -529,7 +534,10 @@ func cancelClosingTx(ctx context.Context, tx pgx.Tx, st applyState, c Closing, d
 			return err
 		}
 		out.Back, out.Own, out.Begun = numbers.back, numbers.own, numbers.begun
-		if len(numbers.begun) > 0 && !partly {
+		if out.Gone, out.OwnGone, err = goneNumbersTx(ctx, tx, *c.Workspace, c.SeenAt); err != nil {
+			return err
+		}
+		if len(out.Begun)+len(out.Gone)+len(out.OwnGone) > 0 && !partly {
 			return ErrClosingPurging
 		}
 	}
@@ -553,6 +561,34 @@ func cancelClosingTx(ctx context.Context, tx pgx.Tx, st applyState, c Closing, d
 	tag, err := tx.Exec(ctx, `UPDATE contract_closings SET canceled_at = clock_timestamp(), canceled_by = $2
 		WHERE sub = $1 AND canceled_at IS NULL AND forgotten_at IS NULL`, c.Sub, by)
 	return oneRow(tag.RowsAffected(), err, "the cancelled closing")
+}
+
+// goneNumbersTx lists the numbers of the workspace, which tx is scoped to,
+// purged whole since a closing was seen; nothing but an approval let a purge
+// go from then on. Their events are all that is left of them. Those the
+// person had deleted are apart; one whose deletion's event is gone too
+// counts as the closing's.
+func goneNumbersTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, seen time.Time) (gone, own []uuid.UUID, err error) {
+	rows, err := tx.Query(ctx, `SELECT e.item_id, EXISTS (SELECT 1 FROM item_events d WHERE d.tenant_id = $1 AND d.item_id = e.item_id
+				AND d.type = '`+eventDeleted+`' AND d.deleted_at = e.deleted_at AND d.actor_user_id IS NOT NULL)
+		FROM item_events e WHERE e.tenant_id = $1 AND e.type = '`+eventPurged+`' AND e.occurred_at >= $2 ORDER BY e.item_id`, workspace, seen)
+	if err != nil {
+		return nil, nil, err
+	}
+	err = forEachRow(rows, func(row pgx.Rows) error {
+		var id uuid.UUID
+		var theirs bool
+		if err := row.Scan(&id, &theirs); err != nil {
+			return err
+		}
+		if theirs {
+			own = append(own, id)
+		} else {
+			gone = append(gone, id)
+		}
+		return nil
+	})
+	return gone, own, err
 }
 
 // cancelEnablesTx makes the closing's person active again, only from a

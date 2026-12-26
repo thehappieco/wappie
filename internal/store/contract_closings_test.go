@@ -507,6 +507,70 @@ func TestCancelAgainstPurgeStart(t *testing.T) {
 	}
 }
 
+// A number purged whole leaves no row to name it: a cancel tells it all the
+// same, however long ago, and the person's own apart. One gone before the
+// closing is no part of it.
+func TestCancelTellsWhatIsGone(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p := w.person(t)
+	before, own, gone, whole := w.number(t, p.personal), w.number(t, p.personal), w.number(t, p.personal), w.number(t, p.personal)
+	w.deletes(t, p, before)
+	if res, err := w.purge(before, p, store.PurgeOptions{Now: true}); err != nil || !res.Final {
+		t.Fatalf("a purge before the closing: %+v %v", res, err)
+	}
+	w.deletes(t, p, own)
+	w.waits(t, p, "0 days")
+	w.approved(t, p, true)
+	for _, d := range []uuid.UUID{own, gone} {
+		if res, err := w.purge(d, p, store.PurgeOptions{}); err != nil || !res.Final {
+			t.Fatalf("the purge: %+v %v", res, err)
+		}
+	}
+	told := func(what string, r store.ClosingCancel) {
+		t.Helper()
+		if !slices.Equal(r.Gone, []uuid.UUID{gone}) || !slices.Equal(r.OwnGone, []uuid.UUID{own}) || !slices.Equal(r.Back, []uuid.UUID{whole}) || len(r.Begun) != 0 {
+			t.Fatalf("%s: %+v", what, r)
+		}
+	}
+	refused := func(what string) {
+		t.Helper()
+		w.unchanged(t, what, store.ErrClosingPurging, func() error {
+			r, err := w.c.CancelClosing(context.Background(), p.sub, "ana", false)
+			told(what, r)
+			return err
+		})
+	}
+	refused("after the purges")
+	// An approval taken back, as by another generation, says nothing of what
+	// went under it.
+	w.exec(t, `UPDATE contract_closings SET confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL`)
+	refused("with the approval gone")
+	w.settles(t)
+	w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - interval '40 days'`)
+	w.in(t, p.personal, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE item_events SET occurred_at = occurred_at - interval '40 days', created_at = created_at - interval '40 days'`)
+		return err
+	})
+	housekeeping := func() {
+		t.Helper()
+		if _, err := store.DeletionHousekeeping(ctx, w.pool, p.personal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	housekeeping()
+	refused("40 days later")
+	r, err := w.c.CancelClosing(ctx, p.sub, "ana", true)
+	if err != nil || !r.Enabled || !w.live(t, p, whole) {
+		t.Fatalf("partly: %+v %v", r, err)
+	}
+	told("partly", r)
+	housekeeping()
+	if n := w.count(t, p.personal, `SELECT count(*) FROM item_events WHERE type = 'purged'`); n != 0 {
+		t.Fatalf("%d events of purges outlive the closing", n)
+	}
+}
+
 // Cancelled on day 20 and restarted, a closing's 28 days do not begin again.
 func TestRestartKeepsTheClock(t *testing.T) {
 	w := newApplyWorld(t)
