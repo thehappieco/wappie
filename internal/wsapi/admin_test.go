@@ -47,7 +47,11 @@ type console struct {
 
 func newConsole(t *testing.T) *console {
 	t.Helper()
-	pool := pgtest.Fresh(t, migrate.Run)
+	return newConsoleOn(t, pgtest.Fresh(t, migrate.Run))
+}
+
+func newConsoleOn(t *testing.T, pool *pgxpool.Pool) *console {
+	t.Helper()
 	ctx := context.Background()
 
 	var tenantID string
