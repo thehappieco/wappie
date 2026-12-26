@@ -391,3 +391,107 @@ func TestRestoreKeepsTheDaysAClosingsEndGave(t *testing.T) {
 		}
 	}
 }
+
+// A copy from between a number's purge and the restore that brought it back
+// has nothing of it. With the ledger having it live, or deleted and not purged,
+// the replay stops and names the snapshot that has it; one purged for good is
+// no more than a line.
+func TestReplayStopsForANumberTheCopyLost(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p := w.person(t)
+	device, again, old := w.number(t, p.personal), w.number(t, p.personal), w.number(t, p.personal)
+	path := filepath.Join(t.TempDir(), "deletion-ledger.jsonl")
+	qOld := w.deletes(t, p, old)
+	w.closes(t, p)
+	q, qAgain := w.excludes(t, p, device), w.excludes(t, p, again)
+	purges := []ledger.Line{w.purgedLine(t, p, q), w.purgedLine(t, p, qAgain), w.purgedLine(t, p, qOld)}
+	w.replayedOver(t, p, append(w.lines(t, p, path), purges...))
+	w.waits(t, p, "0 days")
+	w.ends(t, p, true)
+	if !w.live(t, p, device) || !w.live(t, p, again) || w.live(t, p, old) {
+		t.Fatal("the cancel did not give the closing's numbers back")
+	}
+	if _, err := store.NewDevices(w.pool).Quarantine(ctx, p.personal, p.user, again, nil); err != nil {
+		t.Fatal(err)
+	}
+	late := uuid.New()
+	at, until := w.at(t, "-1 hour"), w.at(t, "-1 hour")
+	if err := w.pool.QueryRow(ctx, `SELECT $1::timestamptz + interval '30 days'`, at).Scan(&until); err != nil {
+		t.Fatal(err)
+	}
+	lines := append(append(w.lines(t, p, path), purges...), ledger.Line{V: ledger.Version, EventID: uuid.New(), Type: ledger.TypeDeleted,
+		WorkspaceID: p.personal, DeviceID: late, DeletedAt: &at, PurgeAfter: &until, DeletedBy: &p.user, OccurredAt: at})
+	w.in(t, p.personal, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.device_quarantine', 'on', true)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM devices`)
+		return err
+	})
+	opts := store.ReplayOptions{SnapshotTime: w.at(t, "-1 day"), LedgerAddsNothing: true}
+	r, err := store.ReplayLedger(ctx, w.pool, lines, opts)
+	if !errors.Is(err, store.ErrReplayRefused) || len(r.Refusals) != 2 {
+		t.Fatalf("without the flag: %v\n%s", err, r)
+	}
+	for id, is := range map[uuid.UUID]string{device: "LIVE", again: "deleted"} {
+		if !slices.ContainsFunc(r.Refusals, func(s string) bool {
+			return strings.Contains(s, "number "+id.String()) && strings.Contains(s, "has it "+is+" in "+p.personal.String()) &&
+				strings.Contains(s, "restore a snapshot from before that purge") && strings.Contains(s, "--leave-excluded "+id.String())
+		}) {
+			t.Fatalf("%s:\n%s", is, r)
+		}
+	}
+	opts.LeaveExcluded = []uuid.UUID{device, again}
+	if r, err = store.ReplayLedger(ctx, w.pool, lines, opts); err != nil || len(r.Missing) != 4 || r.Missing[3].DeviceID != old {
+		t.Fatalf("with the flag: %v\n%s", err, r)
+	}
+	for _, want := range []string{device.String() + ": in no workspace, skipped; the ledger has it LIVE in " + p.personal.String() + ": only a snapshot from before its purge",
+		again.String() + ": in no workspace, skipped; the ledger has it deleted in " + p.personal.String() + ": only a snapshot from before its purge",
+		late.String() + ": in no workspace, skipped; the ledger has it deleted in " + p.personal.String() + ": it was linked after",
+		old.String() + ": in no workspace, skipped; the ledger has it purged\n"} {
+		if !strings.Contains(r.String(), want) {
+			t.Errorf("no %q in\n%s", want, r)
+		}
+	}
+}
+
+// An approval puts a number whose own date passed while the closing waited on
+// the closing's date, weeks on. That date ends with the closing: its person has
+// 7 days then, as a restore gives, not a date that no line has.
+func TestAClosingsDateEndsWithIt(t *testing.T) {
+	ctx := context.Background()
+	for _, cancel := range []bool{true, false} {
+		w := newApplyWorld(t)
+		p := w.person(t)
+		own := w.number(t, p.personal)
+		w.deletes(t, p, own)
+		var at, until time.Time
+		w.in(t, p.personal, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `UPDATE devices SET deleted_at = clock_timestamp() - interval '31 days',
+				purge_after = clock_timestamp() - interval '31 days' + interval '30 days' WHERE id = $1 RETURNING deleted_at, deleted_at + interval '30 days'`, own).Scan(&at, &until)
+		})
+		w.waits(t, p, "2 days")
+		c, _, err := w.c.ApproveClosing(ctx, p.sub, store.ClosingApproval{By: "ana", Numbers: 1})
+		if err != nil || !w.purgeAfter(t, p, own).Equal(*c.PurgeDueAt) || c.PurgeDueAt.Before(w.at(t, "20 days")) {
+			t.Fatalf("the approval: %+v %v, the number on %s", c, err, w.purgeAfter(t, p, own))
+		}
+		w.ends(t, p, cancel)
+		truth := w.purgeAfter(t, p, own)
+		if truth.After(w.at(t, "7 days")) || truth.Before(w.at(t, "6 days")) {
+			t.Fatalf("cancel %v: after the closing it is purged at %s", cancel, truth)
+		}
+		// The copy from the night before the approval.
+		w.exec(t, `DELETE FROM contract_closings`)
+		w.in(t, p.personal, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE devices SET purge_after = $2 WHERE id = $1`, own, until)
+			return err
+		})
+		r, err := store.ReplayLedger(ctx, w.pool, []ledger.Line{{V: ledger.Version, EventID: uuid.New(), Type: ledger.TypeDeleted, WorkspaceID: p.personal,
+			DeviceID: own, DeletedAt: &at, PurgeAfter: &until, DeletedBy: &p.user, OccurredAt: at}},
+			store.ReplayOptions{SnapshotTime: w.at(t, "-1 day"), LedgerAddsNothing: true})
+		if got := w.purgeAfter(t, p, own); err != nil || got.Before(truth) {
+			t.Fatalf("cancel %v: restored it is purged at %s, in truth at %s: %v\n%s", cancel, got, truth, err, r)
+		}
+	}
+}

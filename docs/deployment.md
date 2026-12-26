@@ -568,9 +568,9 @@ number as any due one, so it ends within about an hour, and not while
 `WS_DELETED_NUMBER_PURGE=hold`. The ledger has no line for the new date: a
 restore replayed before the purge ended, whether or not its snapshot has
 that request, brings the number back with its deletion's own 30-day date, or
-in Personal 7 days from the replay if that is later, and the owner purges it
-again. Every deletion, recovery, purge and move to Personal is also appended
-to the **deletion ledger**, a file outside the database that a restore
+7 days from the replay if that is later, and the owner purges it again. Every
+deletion, recovery, purge and move to Personal is also appended to the
+**deletion ledger**, a file outside the database that a restore
 replays over an older snapshot, so that no number deleted, purged or moved
 since the snapshot comes back as it was. The events behind
 it are described in [item events](item-events.md).
@@ -860,9 +860,10 @@ stopped:
      workspace than its ledger says (a snapshot from before a move to
      Personal) makes it refuse; `-leave-excluded ID` excludes that number
      where it is instead (with the ledger's dates, or now and 30 days on for
-     a number the ledger has as live), or the move can be redone by hand after
-     the replay. A copy that has such a live number deleted, by a deletion the
-     ledger says was recovered or on a date less than 7 days away, gives it the
+     a number the ledger has as live). The refusal says which of the three the
+     ledger has it as: `LIVE`, `deleted` or `purged`. A live one is deleted
+     by the flag, and is purged unless step 6 is done. A copy that has such a
+     live number deleted, by a deletion the ledger says was recovered or on a date less than 7 days away, gives it the
      new dates too: the old ones would soon purge it. One that an
      account's closing deleted is held back there, with no
      date: it is in a team, where no closing and no approval reaches it. An
@@ -883,15 +884,22 @@ stopped:
      Never run that before the replay: the ledger would have the purge as
      undone, and the next restore would bring the number back. With a closing of
      its account open in the copy, the purge waits for its approval.
+   - A number in no workspace is reported as `missing`, with what the ledger
+     has it as, and skipped: `purged`, or linked after the snapshot. But one
+     that the ledger has as `LIVE` or `deleted` after a purge that was undone
+     makes it refuse: the snapshot is from between that purge and the restore
+     that brought the number back, and has nothing of it. Restore a snapshot
+     from before that purge, or pass `-leave-excluded ID` to go on without the
+     number: its history is lost once no such snapshot is left.
    - Then, per workspace in one transaction, every exclusion and purge
      before any recovery. A number the ledger says is deleted is excluded
      again with the ledger's dates, off every restricted key, its assistant
      connections ended. Its date is never earlier than its own 30 days, also
-     when the copy has one that is, from an approval or a purge at once. One its
-     person deleted in Personal has at least 7 days from the replay to be
-     recovered too: the end of a closing gives it as many, and the ledger has no
-     line of that. The report says `7 days from this replay` for one whose 30
-     days end sooner, and a replay run again counts them again. One an
+     when the copy has one that is, from an approval or a purge at once. It has
+     at least 7 days from the replay to be recovered too, in a team or in
+     Personal: the ledger may be an off-host copy that lacks its recovery, and
+     has no line of the days that the end of a closing gives. The report says
+     `7 days from this replay` for one whose 30 days end sooner, and a replay run again counts them again. One an
      account's [closing](contract.md#closing-an-account) deleted is held back
      instead, whatever its date, also one that the copy has on a date from an
      approval or a purge at once: the copy may know nothing of the closing,
@@ -908,8 +916,11 @@ stopped:
      ledger does not have, each with the date of its purge, and `due` for one
      that the first pass purges: one the ledger says was purged, or one whose
      date is over. It says `its purge had started` of every one
-     that nobody can recover for that. Read that list before the server starts:
-     an owner recovers a number only before its date.
+     that nobody can recover for that. And it says `the ledger has it LIVE` of
+     every one that is deleted here alone, by this replay or by an earlier one:
+     its history is purged on that date unless somebody acts (step 6). Read that
+     list before the server starts, and keep it: an owner recovers a number only
+     before its date.
    - It sends no notice. Each change writes its event row with the ledger
      line's own `event_id`, marked ledgered and replayed, so it can run
      again.
@@ -920,11 +931,24 @@ stopped:
    was ever closed at the platform or the copy's contract is on:
    [Restoring with the contract](#restoring-with-the-contract) says when to take
    it off.
+6. **Recover each number the report has as `LIVE`**, before the date on its
+   line. Only the report says so: no notice is sent. An owner of the workspace the
+   line names recovers it in the console. If the line says to move it again,
+   the person it belongs to then [moves it to
+   Personal](device-personal-transfer.md): until then whoever could read it in
+   the snapshot can again, and the next replay refuses it if it stays. One whose `purge had
+   started` cannot be recovered: only the earlier snapshot has it.
 
 A snapshot taken while a number was deleted keeps its `purge_after`, or gets
 the later one above from the replay, and the janitor purges it then. If the
-host is lost, a deletion made after the last off-host copy of the ledger is
-lost with everything else made after it, and its owner has to delete again.
+host is lost, what was done after the last off-host copy of the ledger is lost
+with everything else made after it. A deletion: its owner has to delete again.
+A recovery: the number is deleted again, and purged on its date, 7 days
+from the replay at the earliest. So tell every owner to look through their
+deleted numbers within those 7 days, and to recover each one they want: neither
+the report nor anything else can say which had been recovered. One recovered
+after its purge, as only the end of a closing over a restored copy lets happen,
+is `due`, and nobody can recover it here: only the snapshot has it.
 
 ### Rolling back below 0050
 

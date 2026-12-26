@@ -168,21 +168,43 @@ func TestLedgerReplay(t *testing.T) {
 		}
 	})
 
-	// The first pass purges it, as in truth: the report says so.
+	// The ledger may be an off-host copy that lacks its recovery: an owner has 7
+	// days for it, and the report says so. One the ledger has as purged is due.
 	t.Run("a deletion whose days are over", func(t *testing.T) {
+		ctx := context.Background()
 		w := newDelWorld(t)
-		over, open := w.number(t, "Passado"), w.number(t, "Aberto")
+		over, open, purged := w.number(t, "Passado"), w.number(t, "Aberto"), w.number(t, "Purgado")
+		// The copy has the one deleted, as the ledger does.
+		w.quarantine(t, over)
 		overAt, overUntil := w.window(t, "-31 days")
 		openAt, openUntil := w.window(t, "-29 days")
+		w.scoped(t, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE devices SET deleted_at = $2, purge_after = $3 WHERE id = $1`, over, overAt, overUntil)
+			return err
+		})
+		before := w.dbTime(t, `clock_timestamp() + interval '7 days'`)
 		report, err := w.replay(t, []ledger.Line{w.line(ledger.TypeDeleted, over, &overAt, &overUntil, overAt),
-			w.line(ledger.TypeDeleted, open, &openAt, &openUntil, openAt)}, store.ReplayOptions{LedgerAddsNothing: true})
-		if err != nil || len(report.Changes) != 2 || !report.Changes[0].Due || report.Changes[1].Due || !strings.Contains(report.String(),
-			"excluded       "+over.String()+" in "+w.tenant.String()+" deleted "+overAt.UTC().Format(time.RFC3339)+
+			w.line(ledger.TypeDeleted, open, &openAt, &openUntil, openAt),
+			w.line(ledger.TypeDeleted, purged, &overAt, &overUntil, overAt), w.line(ledger.TypePurged, purged, &overAt, &overUntil, overUntil)},
+			store.ReplayOptions{LedgerAddsNothing: true})
+		if err != nil || len(report.Changes) != 3 || strings.Count(report.String(), "7 days from this replay") != 2 || !strings.Contains(report.String(),
+			"purge_due      "+purged.String()+" in "+w.tenant.String()+" deleted "+overAt.UTC().Format(time.RFC3339)+
 				" purge after "+overUntil.UTC().Format(time.RFC3339)+", due: ") || strings.Count(report.String(), ", due: ") != 1 {
 			t.Fatalf("the replay: %v\n%s", err, report)
 		}
-		if res, err := store.PurgeDevice(context.Background(), w.pool, w.tenant, over, nil, store.PurgeOptions{}); err != nil || !res.Final {
-			t.Fatalf("the first pass: %+v %v", res, err)
+		for _, id := range []uuid.UUID{over, open} {
+			if r, _ := w.row(t, w.tenant, id); !r.excluded || r.purgeAfter.Before(before) {
+				t.Fatalf("%s has less than 7 days: %+v", id, r)
+			}
+			if res, err := store.PurgeDevice(ctx, w.pool, w.tenant, id, nil, store.PurgeOptions{}); !errors.Is(err, store.ErrNotDue) {
+				t.Fatalf("the first pass: %+v %v", res, err)
+			}
+			if _, err := w.devices.Recover(ctx, w.tenant, w.owner, id); err != nil {
+				t.Fatalf("the owner's recovery: %v", err)
+			}
+		}
+		if res, err := store.PurgeDevice(ctx, w.pool, w.tenant, purged, nil, store.PurgeOptions{}); err != nil || !res.Final {
+			t.Fatalf("the first pass over the purged one: %+v %v", res, err)
 		}
 	})
 
@@ -383,6 +405,12 @@ func TestLedgerReplay(t *testing.T) {
 		if !errors.Is(err, store.ErrReplayRefused) || len(report.Refusals) != 2 {
 			t.Fatalf("a snapshot from before the moves: %v\n%s", err, report)
 		}
+		// Which of them somebody must act on is said, before and after.
+		if p, l := report.Refusals[0], report.Refusals[1]; !strings.Contains(p, "has it purged in "+personal.String()) || strings.Contains(p, "recover") ||
+			!strings.Contains(l, "has it LIVE in "+personal.String()) || !strings.Contains(l, "an owner of that workspace must then recover it") ||
+			strings.Contains(p+l, "by hand") {
+			t.Fatalf("the refusals:\n%s", report)
+		}
 		for _, device := range []uuid.UUID{moved, onlyMoved} {
 			if r, _ := w.row(t, w.tenant, device); r.excluded {
 				t.Fatalf("a refused replay changed %s: %+v", device, r)
@@ -392,6 +420,20 @@ func TestLedgerReplay(t *testing.T) {
 		if err != nil || len(report.Changes) != 2 {
 			t.Fatalf("with --leave-excluded: %v\n%s", err, report)
 		}
+		act := "; the ledger has it LIVE in " + personal.String() + ": an owner of this workspace must recover it before that date and move it again, or its history is purged"
+		says := func(report store.ReplayReport) {
+			t.Helper()
+			if s := report.String(); strings.Count(s, "LIVE") != 1 || !strings.Contains(s, onlyMoved.String()) ||
+				!strings.Contains(s[strings.Index(s, onlyMoved.String()):], act) {
+				t.Fatalf("what to do for the live one:\n%s", s)
+			}
+		}
+		says(report)
+		again, err := w.replay(t, lines, store.ReplayOptions{LeaveExcluded: []uuid.UUID{moved, onlyMoved}, LedgerAddsNothing: true})
+		if err != nil {
+			t.Fatalf("again: %v\n%s", err, again)
+		}
+		says(again)
 		if r, _ := w.row(t, w.tenant, moved); !r.excluded || !r.due {
 			t.Fatalf("the moved and purged number in its team: %+v", r)
 		}

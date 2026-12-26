@@ -203,7 +203,7 @@ func TestFoldByCause(t *testing.T) {
 	d2 := deleted(device, "2026-10-20T10:00:00Z")
 	d2.DeletedBy = &personal
 	devices, _ = Fold([]Line{d1, r1, d2})
-	if devices[0].State != StateExcluded || !devices[0].DeletedAt.Equal(*d2.DeletedAt) || devices[0].EventID != d2.EventID {
+	if devices[0].State != StateExcluded || devices[0].PurgeUndone || !devices[0].DeletedAt.Equal(*d2.DeletedAt) || devices[0].EventID != d2.EventID {
 		t.Fatalf("deleted again: %+v", devices)
 	}
 	d3 := deleted(device, "2026-10-21T10:00:00Z")
@@ -213,16 +213,17 @@ func TestFoldByCause(t *testing.T) {
 	// A purge is final, whatever came around it, and says who had deleted.
 	p := Line{V: Version, EventID: uuid.New(), Type: TypePurged, WorkspaceID: team, DeviceID: device,
 		DeletedAt: d2.DeletedAt, PurgeAfter: d2.PurgeAfter, OccurredAt: *d2.PurgeAfter}
-	if devices, _ := Fold([]Line{d2, p, r1}); devices[0].State != StatePurged || devices[0].EventID != p.EventID ||
+	if devices, _ := Fold([]Line{d2, p, r1}); devices[0].State != StatePurged || devices[0].PurgeUndone || devices[0].EventID != p.EventID ||
 		devices[0].DeletedBy == nil || *devices[0].DeletedBy != *d2.DeletedBy {
 		t.Fatalf("purged: %+v", devices)
 	}
 	// But the end of a closing over a restored copy, which gives the number
-	// back and names the very deletion that was purged.
+	// back and names the very deletion that was purged. That purge stays known,
+	// whatever comes after it: a copy from after it has nothing of the number.
 	back := recovered(device, "2026-10-20T10:00:00Z", "2026-12-01T10:00:00Z")
 	for _, lines := range [][]Line{{d1, r1, d2, p, back}, {back, p}} {
 		devices, problems := Fold(lines)
-		if len(problems) != 0 || devices[0].State != StateLive || !slices.ContainsFunc(devices[0].Reversed, func(r Reversal) bool {
+		if len(problems) != 0 || devices[0].State != StateLive || !devices[0].PurgeUndone || !slices.ContainsFunc(devices[0].Reversed, func(r Reversal) bool {
 			return r.EventID == back.EventID && r.DeletedAt.Equal(*d2.DeletedAt)
 		}) {
 			t.Fatalf("purged, and given back: %+v %v", devices, problems)
@@ -234,7 +235,7 @@ func TestFoldByCause(t *testing.T) {
 	if devices, _ := Fold([]Line{d2, p, back, d3, p3}); devices[0].State != StatePurged || devices[0].EventID != p3.EventID {
 		t.Fatalf("purged again: %+v", devices)
 	}
-	if devices, _ := Fold([]Line{d2, p, back, d3}); devices[0].State != StateExcluded || devices[0].EventID != d3.EventID {
+	if devices, _ := Fold([]Line{d2, p, back, d3}); devices[0].State != StateExcluded || !devices[0].PurgeUndone || devices[0].EventID != d3.EventID {
 		t.Fatalf("deleted again: %+v", devices)
 	}
 }

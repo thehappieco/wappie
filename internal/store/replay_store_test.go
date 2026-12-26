@@ -42,9 +42,13 @@ type storeHistories struct {
 	pn            map[uuid.UUID]string
 }
 
-// put makes n the database's number, whole or as a purge left it.
+// put makes n the database's number, whole or as a purge left it; one purged
+// from the copy was never there.
 func (w *storeHistories) put(t *testing.T, n *storeNumber, c store.NumberForTest) {
 	t.Helper()
+	if c.Gone {
+		return
+	}
 	w.in(t, n.tenant, func(tx pgx.Tx) error {
 		ctx := context.Background()
 		if _, err := tx.Exec(ctx, `INSERT INTO devices (id, tenant_id, label, pn, status) VALUES ($1, $2, 'Vendas', $3, 'online') ON CONFLICT (id) DO NOTHING`,
@@ -154,7 +158,7 @@ func (w *storeHistories) janitor(t *testing.T, what string) {
 		}
 	}
 	for _, n := range w.numbers {
-		if (n.truth.Live() || n.truth.PurgeAfter.After(w.at(t, "0 seconds"))) && !n.truth.Started && w.read(t, n).Gone {
+		if (n.truth.Live() || n.truth.PurgeAfter.After(w.at(t, "0 seconds"))) && !n.truth.Started && !n.r.Copy.Gone && !n.r.GivenUp() && w.read(t, n).Gone {
 			t.Errorf("%s: a number was purged that was live, or could be recovered: %s", what, n.r)
 		}
 	}
@@ -244,9 +248,20 @@ func TestReplayRuleOnTheStore(t *testing.T) {
 	w.holds(t, "the first restore", report)
 	// The model of the replay that TestReplayRule runs on is the real one.
 	for _, n := range w.numbers {
+		// The ledger's word on one left deleted that is live there, but by a
+		// deletion that the ledger lacks, is in the report.
+		live := n.r.LedgerLive() && (n.r.Action == store.ReplayLeftExcluded || n.r.Action == store.ReplayStaysExcluded || n.r.Copy.Gone)
+		for l := range strings.Lines(report.String()) {
+			if strings.Contains(l, n.id.String()) && strings.Contains(l, "the ledger has it LIVE") != live {
+				t.Errorf("live in the ledger %v: %s", live, l)
+			}
+		}
 		got, want := w.read(t, n), n.r.After
 		near := func(a, b time.Time) bool { return a.Sub(b).Abs() < time.Minute || !a.After(now) && !b.After(now) }
-		if got.Live() != want.Live() || got.Held() != want.Held() || got.Started != want.Started || got.ByPerson != want.ByPerson ||
+		if got.Gone && want.Gone {
+			continue
+		}
+		if got.Gone != want.Gone || got.Live() != want.Live() || got.Held() != want.Held() || got.Started != want.Started || got.ByPerson != want.ByPerson ||
 			!near(got.DeletedAt, want.DeletedAt) || !near(got.PurgeAfter, want.PurgeAfter) {
 			t.Errorf("the store has %+v, the model %+v: %s", got, want, n.r)
 		}
@@ -312,7 +327,7 @@ func TestReplayRuleOnTheStore(t *testing.T) {
 		if i%2 == 0 || n.truth.Gone {
 			w.put(t, n, n.r.Copy)
 		}
-		n.r.Copy = w.read(t, n)
+		n.r.Copy, n.r.Lost = w.read(t, n), false
 	}
 	for _, tenant := range []uuid.UUID{w.team, w.home.personal, w.closing.personal} {
 		w.in(t, tenant, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, `DELETE FROM item_events`); return err })

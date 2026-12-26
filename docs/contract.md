@@ -2816,7 +2816,7 @@ needs a new one like any other; `approve` says that only the account is left.
   keeps its own date if that is sooner and still to come: each is named with
   its date, before the approval and after it, and a cancel saves it only until
   then. One whose own date passed while the closing waited goes on the
-  closing's, never at once. It is refused with nothing approved
+  closing's, never at once, and that date ends with the closing. It is refused with nothing approved
   when the closing is `not confirmed yet`, when there is `no fresh answer from
   the platform` or it `now answers something else`, when the generation is not
   settled, below `enforce`, when it was cancelled, when the numbers are not `N`,
@@ -2826,7 +2826,7 @@ needs a new one like any other; `approve` says that only the account is left.
   warns that nothing is purged and nobody forgotten.
 - **`closings cancel`** undoes a closing in any mode, until the name and
   address are gone: its numbers come back paused, those the person had deleted
-  stay deleted, and the account is enabled unless an operator had disabled it.
+  stay deleted, with their 30 days again and at least 7 from then, and the account is enabled unless an operator had disabled it.
   What the suspension ended does not come back. Once a number's purge began it
   is refused, naming each such number, and `-partly` saves the rest: a number
   half purged [stays so](#suspension-recovery-and-closing). While the

@@ -139,7 +139,7 @@ func replayCommand(args []string, out io.Writer) error {
 	dryRun := fs.Bool("dry-run", false, "run every step and roll it back: say what would change, and what would refuse, and change nothing")
 	addsNothing := fs.Bool("ledger-adds-nothing", false, "go on with a ledger that holds nothing newer than the snapshot")
 	var leave ids
-	fs.Var(&leave, "leave-excluded", "a number found in another workspace than its ledger says, excluded where it is, or one whose purge had started and that was recovered since, of which the rest stays deleted (repeatable)")
+	fs.Var(&leave, "leave-excluded", "a number found in another workspace than its ledger says, excluded where it is, or one whose purge had started and that was recovered since, of which the rest stays deleted, or one the restored database does not have at all, purged in it and brought back since, to go on without it (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

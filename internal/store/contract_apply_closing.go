@@ -145,7 +145,8 @@ func closingNumbersTx(ctx context.Context, tx pgx.Tx, lock bool) (closingNumbers
 // its workspace, whose row tx holds and which it is scoped to. Those it
 // deleted come back, paused. Those the person had deleted stay deleted, with
 // their 30 days again, which an approval may have cut short, and at least 7
-// from now to recover them. One whose purge began cannot come back whole: it
+// from now to recover them; the date an approval gave one ends with the closing,
+// and a replay gives as many days (decideReplay). One whose purge began cannot come back whole: it
 // goes to the hold date, where only an operator's -now, or its owner's purge
 // now, goes on with it.
 func (n closingNumbers) giveBackTx(ctx context.Context, tx pgx.Tx, workspace, sub uuid.UUID) error {
@@ -159,7 +160,7 @@ func (n closingNumbers) giveBackTx(ctx context.Context, tx pgx.Tx, workspace, su
 			return err
 		}
 		_, err := tx.Exec(ctx, `WITH own AS (
-				UPDATE devices SET purge_after = greatest(purge_after, deleted_at + interval '30 days', clock_timestamp() + interval '7 days')
+				UPDATE devices SET purge_after = greatest(deleted_at + interval '30 days', clock_timestamp() + interval '7 days')
 				WHERE id = ANY ($1) RETURNING id, purge_after)
 			UPDATE device_notices n SET until = own.purge_after FROM own
 			WHERE n.device_id = own.id AND n.kind IN ('`+NoticeNumberDeleted+`', '`+NoticeNumberStranded+`') AND n.until IS NOT NULL`, n.own)

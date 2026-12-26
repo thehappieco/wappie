@@ -43,6 +43,10 @@ type Device struct {
 	// Reversed are the deletions recoveries undid, whether or not they have a
 	// deleted line: one that a replay's -leave-excluded made has none.
 	Reversed []Reversal
+	// PurgeUndone is that one of them had been purged: a restore had brought
+	// the number back, and a copy from between that purge and that restore has
+	// nothing of it.
+	PurgeUndone bool
 }
 
 // Problem is a number whose lines cannot be folded into one state: lines
@@ -114,7 +118,9 @@ func fold(id uuid.UUID, lines []Line) (Device, error) {
 		if l.Type != TypePurged {
 			continue
 		}
-		if !recovered[l.DeletedAt.UTC()] && (purged == nil || l.PurgeAfter.Before(*purged.PurgeAfter)) {
+		if recovered[l.DeletedAt.UTC()] {
+			d.PurgeUndone = true
+		} else if purged == nil || l.PurgeAfter.Before(*purged.PurgeAfter) {
 			purged = l
 		}
 	}
