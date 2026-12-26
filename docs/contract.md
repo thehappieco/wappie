@@ -2272,7 +2272,9 @@ operator disable stands", "contract apply: failed; it is tried again" and
 sweep or the pass itself (`what`) that failed for 10 minutes. Another ERROR,
 not recorded, comes at each pass until an operator looks: "contract apply: an
 open closing names another workspace, with deleted numbers: it is not
-replaced" (`personal_mismatch`). A failure's `class` is `busy`, `timeout`,
+replaced" (`personal_mismatch`). So does "contract closing: the database
+refuses to forget the person; nothing is written" (its `sqlstate`, `table` and
+`constraint`), once a closing's last step runs. A failure's `class` is `busy`, `timeout`,
 `sqlstate_` and the code, or `other`, never its message. A refused sign-in is
 WARN "contract: sign-in refused" (`reason` `account_disabled`,
 `account_closed`, `stale`, `not_applied` or `unread`).
@@ -2512,7 +2514,10 @@ A hold ends as:
   them. It needs a confirmed generation (at enforce, a settled one), a signed
   answer of the platform newer than the hold and at most 5 minutes old that
   is the stored document and leaves the person out, and the right count of
-  the numbers that become unreadable. A live number nobody can read any more,
+  the numbers that become unreadable. Over 13 months after the person's
+  closing the platform answers `not_found` for ever: when nothing but the
+  account is left of them, the answer that confirmed the closing stands for a
+  new one. A live number nobody can read any more,
   and whose current key no other open hold keeps, stops, with the cause
   `no_reader`;
 - `gone`: no number's key was left to keep. The pass ends such a hold by
@@ -2640,7 +2645,8 @@ refusal after 5 seconds.
   the person's saved AI keys there. Without `-unreadable` it says which
   numbers nobody will be able to read afterwards, and stops there. With it,
   it asks the platform about the person and waits up to 30 seconds for the
-  answer; with none, or one that lists them, the hold stays.
+  answer; with none, or one that lists them, the hold stays (but for a
+  [closed person](#held-removals) of over 13 months ago).
 - **`member remove`** removes a person from a team as a document would,
   with the same effects, event and hold: for a removal the platform tells
   while the contract is at `observe` or off. At enforce a person with a

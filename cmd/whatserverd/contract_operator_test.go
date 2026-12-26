@@ -927,6 +927,27 @@ func TestOperatorReleaseWithoutAnAnswer(t *testing.T) {
 	w.refuses(t, release, "this hold ended already")
 }
 
+// TestOperatorReleaseOutlivesTheClosing: over 13 months after a closing the
+// platform answers nothing more, and the release of a hold of its emptied
+// account goes on without it.
+func TestOperatorReleaseOutlivesTheClosing(t *testing.T) {
+	old := releaseAnswerWait
+	t.Cleanup(func() { releaseAnswerWait = old })
+	releaseAnswerWait = 300 * time.Millisecond
+	w, h := removedReader(t)
+	release := words("holds release %s -unreadable 1 -by ana", h)
+	w.exec(t, w.p.user, `DELETE FROM tenants WHERE id = $1`, w.p.user)
+	w.exec(t, w.p.user, `UPDATE users SET email = 'closed-' || id || '@invalid', status = 'disabled' WHERE id = $1`, w.p.user)
+	execSQL(t, w.pool, `UPDATE contract_accounts SET status = 'closed', generation = NULL, version = NULL, answer_at = NULL, answer_version = NULL,
+		answer_agrees = NULL WHERE sub = $1`, w.p.sub)
+	execSQL(t, w.pool, `UPDATE contract_holds SET opened_at = opened_at - interval '14 months'`)
+	execSQL(t, w.pool, `INSERT INTO contract_closings (sub, user_id, seen_at, confirmed_at, purge_due_at, approved_at, approved_by)
+		SELECT $1, $2, at, at, at, at, 'ana' FROM (SELECT clock_timestamp() - interval '12 months' AS at) q`, w.p.sub, w.p.user)
+	w.refuses(t, release, "no fresh answer from the platform; the hold stays")
+	execSQL(t, w.pool, `UPDATE contract_closings SET seen_at = seen_at - interval '32 days'`)
+	w.does(t, 0, release, "released hold "+h.String())
+}
+
 // operatorLines are command lines that write, each by nobody yet.
 func operatorLines(w *reader, h uuid.UUID) []string {
 	return []string{

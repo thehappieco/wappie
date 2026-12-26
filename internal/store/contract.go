@@ -819,11 +819,19 @@ func (c *Contract) Intend(ctx context.Context, sub uuid.UUID) (time.Time, error)
 // ForgetIntent removes sub's row after the platform's signed unsubscribe,
 // only while it is the intent seen and the sub is still not linked; false
 // when a newer PUT or a link came meanwhile, and the caller subscribes
-// again.
-func (c *Contract) ForgetIntent(ctx context.Context, sub uuid.UUID, seen time.Time) (bool, error) {
-	tag, err := c.pool.Exec(ctx, `DELETE FROM contract_accounts WHERE sub = $1 AND subscribed_at = $2
-		AND NOT EXISTS (SELECT 1 FROM platform_identities WHERE sub = $1)`, sub, seen)
-	return tag.RowsAffected() == 1, err
+// again. A closing of the sub whose person is forgotten is then done.
+func (c *Contract) ForgetIntent(ctx context.Context, sub uuid.UUID, seen time.Time) (removed bool, err error) {
+	err = pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM contract_accounts WHERE sub = $1 AND subscribed_at = $2
+			AND NOT EXISTS (SELECT 1 FROM platform_identities WHERE sub = $1)`, sub, seen)
+		if removed = tag.RowsAffected() == 1; err != nil || !removed {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE contract_closings SET unsubscribed_at = clock_timestamp()
+			WHERE sub = $1 AND forgotten_at IS NOT NULL AND unsubscribed_at IS NULL`, sub)
+		return err
+	})
+	return removed && err == nil, err
 }
 
 // ContractIntent is a subscription's row as the sweep reads it.

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -201,3 +202,16 @@ func TakeBackForTest(ctx context.Context, pool *pgxpool.Pool, tenant, device, su
 	})
 	return out, err
 }
+
+// UserKeysForTest is userKeys: each foreign key to users, as table.column,
+// with what a closing does with it.
+func UserKeysForTest() map[string]string {
+	out := map[string]string{}
+	for _, k := range userKeys {
+		out[k.table+"."+k.column] = string(k.end)
+	}
+	return out
+}
+
+// ContractRowsForTest is contractRows.
+func ContractRowsForTest() []string { return slices.Clone(contractRows) }

@@ -966,6 +966,9 @@ func (r *applyRun) run(ctx context.Context) error {
 	}
 
 	if !r.closed {
+		if err := r.reopen(ctx, r.doc.Workspaces[0].ID); err != nil {
+			return err
+		}
 		if personal := r.doc.Workspaces[0].ID; personal != r.personal {
 			r.hold(HeldPersonalMismatch, personal)
 		}

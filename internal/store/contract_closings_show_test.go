@@ -1,0 +1,331 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"whatserver2/internal/store"
+)
+
+// What an operator reads of the closings, and the return to the release
+// before them.
+
+// row is p's closing in the whole list.
+func (w *applyWorld) row(t *testing.T, p applyPerson) store.ClosingRow {
+	t.Helper()
+	list, err := w.c.Closings(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(list.Closings, func(r store.ClosingRow) bool { return r.Sub == p.sub })
+	if i < 0 {
+		t.Fatalf("%s is not in the list %+v", p.sub, list.Closings)
+	}
+	return list.Closings[i]
+}
+
+func (w *applyWorld) detail(t *testing.T, p applyPerson) store.ClosingDetail {
+	t.Helper()
+	d, err := w.c.ClosingOf(context.Background(), p.sub, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// A closing's state in the list, from the closed document to its end. A
+// look writes nothing.
+func TestClosingsListStates(t *testing.T) {
+	ctx := context.Background()
+	w := newHeldWorld(t)
+	p := w.p
+	own, live := w.number(t, p.personal), w.number(t, p.personal)
+	w.lists(t, p, "member")
+	w.apply(t, p)
+	hold, _ := w.removed(t, p)
+	w.deletes(t, p, own)
+	is := func(want store.ClosingState, numbers, liveNumbers, begun, dated int) store.ClosingRow {
+		t.Helper()
+		sum := w.checksum(t)
+		r := w.row(t, p)
+		if r.State != want || r.Numbers != numbers || r.Live != liveNumbers || r.Begun != begun || r.Dated != dated {
+			t.Fatalf("the row: %+v, want %s %d %d %d %d", r, want, numbers, liveNumbers, begun, dated)
+		}
+		if d := w.detail(t, p); d.State != want || len(d.Numbers) != numbers+liveNumbers {
+			t.Fatalf("the detail: %+v", d)
+		}
+		if w.checksum(t) != sum {
+			t.Fatal("a look wrote")
+		}
+		return r
+	}
+	w.put(t, p, docSpec{status: "closed"})
+	if r := is(store.ClosingNotRecorded, 1, 1, 0, 0); r.User == nil || *r.User != p.user || r.Workspace == nil || *r.Workspace != p.personal {
+		t.Fatalf("a closed document not applied: %+v", r)
+	}
+	w.closes(t, p)
+	is(store.ClosingSeen, 1, 1, 0, 0)
+	w.answers(t, p)
+	w.clears(t, p)
+	is(store.ClosingSeen, 2, 0, 0, 0)
+	w.answers(t, p)
+	if _, err := w.c.ConfirmClosing(ctx, p.sub); err != nil {
+		t.Fatal(err)
+	}
+	if r := is(store.ClosingWaiting, 2, 0, 0, 0); r.PurgeDueAt == nil || r.AnsweredAt == nil || !r.Agrees || !r.StoredClosed {
+		t.Fatalf("waiting: %+v", r)
+	}
+	w.approved(t, p, true)
+	if r := is(store.ClosingApproved, 2, 0, 0, 2); r.ApprovedBy != "ana" {
+		t.Fatalf("approved: %+v", r)
+	}
+	w.in(t, p.personal, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE devices SET purge_started_at = clock_timestamp() WHERE id = $1`, live)
+		return err
+	})
+	is(store.ClosingApproved, 2, 0, 1, 2)
+	for _, d := range []uuid.UUID{own, live} {
+		if r, err := w.purge(d, p, store.PurgeOptions{}); err != nil || !r.Final {
+			t.Fatalf("the purge: %+v %v", r, err)
+		}
+	}
+	w.settles(t)
+	w.answers(t, p)
+	w.cleans(t, p)
+	if d := w.detail(t, p); !slices.Equal(d.Blockers, []store.ClosingBlocker{store.BlockerHoldOpen}) || len(d.Holds) != 1 || d.Holds[0].ID != hold.ID {
+		t.Fatalf("before the end: %v, holds %+v", d.Blockers, d.Holds)
+	}
+	if end := w.forgets(t, p); !end.Scrubbed {
+		t.Fatalf("%+v", end)
+	}
+	is(store.ClosingHeld, 0, 0, 0, 0)
+	if _, err := w.c.ReleaseHold(ctx, hold.ID, "ana", 1); err != nil {
+		t.Fatal(err)
+	}
+	w.cleans(t, p)
+	w.answers(t, p)
+	w.forgotten(t, p)
+	if r := is(store.ClosingForgotten, 0, 0, 0, 0); r.User != nil || r.Workspace != nil || r.ForgottenAt == nil {
+		t.Fatalf("forgotten: %+v", r)
+	}
+	if list, err := w.c.Closings(ctx, false); err != nil || len(list.Closings) != 1 {
+		t.Fatalf("not unsubscribed yet: %+v %v", list, err)
+	}
+	w.exec(t, `UPDATE contract_closings SET unsubscribed_at = clock_timestamp()`)
+	is(store.ClosingDone, 0, 0, 0, 0)
+	if list, err := w.c.Closings(ctx, false); err != nil || len(list.Closings) != 0 || list.Mode != store.ContractEnforce {
+		t.Fatalf("done: %+v %v", list, err)
+	}
+	if _, err := w.c.ClosingOf(ctx, w.owner.sub, nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a person with no closing: %v", err)
+	}
+}
+
+// Numbers held back with no open closing are listed by workspace, a purge
+// that had begun apart.
+func TestClosingsListUnrecorded(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	half, whole := w.number(t, p.personal), w.number(t, p.personal)
+	w.waits(t, p, "0 days")
+	list, err := w.c.Closings(context.Background(), false)
+	if err != nil || len(list.Unrecorded) != 0 {
+		t.Fatalf("with its closing open: %+v %v", list.Unrecorded, err)
+	}
+	w.in(t, p.personal, func(tx pgx.Tx) error {
+		_, err := tx.Exec(context.Background(), `UPDATE devices SET purge_started_at = clock_timestamp() WHERE id = $1`, half)
+		return err
+	})
+	w.exec(t, `DELETE FROM contract_closings`)
+	if list, err = w.c.Closings(context.Background(), false); err != nil || len(list.Unrecorded) != 1 {
+		t.Fatalf("with none: %+v %v", list.Unrecorded, err)
+	}
+	if h := list.Unrecorded[0]; h.Workspace != p.personal || !slices.Equal(h.Whole, []uuid.UUID{whole}) || !slices.Equal(h.HalfPurged, []uuid.UUID{half}) {
+		t.Fatalf("the numbers: %+v", h)
+	}
+}
+
+// Each number tells its logout, its date and whether its purge began, and a
+// logout still waited for is a blocker of its own.
+func TestClosingShowsItsNumbers(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	devices := store.NewDevices(w.pool)
+	sessionStore(t, w.pool)
+	p := w.person(t)
+	waiting, failed, confirmed, none, own := w.number(t, p.personal), w.number(t, p.personal), w.number(t, p.personal), w.number(t, p.personal), w.number(t, p.personal)
+	var jid string
+	for i, d := range []uuid.UUID{waiting, failed, confirmed} {
+		jid = w.linked(t, p.personal, d, int64(i+1))
+	}
+	deleted := map[uuid.UUID]store.Quarantined{own: w.deletes(t, p, own)}
+	w.closes(t, p)
+	for _, d := range []uuid.UUID{waiting, failed, confirmed, none} {
+		deleted[d] = w.excludes(t, p, d)
+	}
+	w.answers(t, p)
+	if _, err := w.c.ConfirmClosing(ctx, p.sub); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range w.detail(t, p).Numbers {
+		if d.Held == d.Own || d.PurgeAfter == nil || !d.PurgeAfter.Equal(deleted[d.ID].PurgeAfter) {
+			t.Fatalf("waiting: %+v, deleted %+v", d, deleted[d.ID])
+		}
+	}
+	w.approved(t, p, true)
+	record := func(d uuid.UUID, ok bool) {
+		t.Helper()
+		if _, err := devices.RecordUnlink(ctx, p.personal, d, deleted[d].DeletedAt, ok); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(waiting, false)
+	for range store.MaxUnlinkAttempts {
+		record(failed, false)
+	}
+	w.exec(t, `DELETE FROM whatsmeow_device WHERE jid = $1`, jid)
+	record(confirmed, true)
+	d := w.detail(t, p)
+	type logout struct {
+		is       store.ClosingLogout
+		attempts int
+	}
+	want := map[uuid.UUID]logout{waiting: {store.LogoutWaiting, 1}, failed: {store.LogoutFailed, store.MaxUnlinkAttempts}, confirmed: {store.LogoutConfirmed, 0},
+		none: {store.LogoutNone, 0}, own: {store.LogoutNone, 0}}
+	for _, n := range d.Numbers {
+		if got := (logout{n.Logout, n.Attempts}); got != want[n.ID] || n.Held || n.PurgeStarted || n.Own != (n.ID == own) {
+			t.Errorf("%+v, want %+v", n, want[n.ID])
+		}
+		delete(want, n.ID)
+	}
+	if len(want) != 0 || !slices.Equal(d.Blockers, []store.ClosingBlocker{store.BlockerNumbersLeft, store.BlockerLogoutWaits, store.BlockerEventsLeft}) {
+		t.Fatalf("missing %v, blockers %v", want, d.Blockers)
+	}
+}
+
+// Before an approval an operator reads what every team loses, and each
+// number of a team that nobody else can read: with the person's own live
+// key, or in their open hold.
+func TestClosingShowsWhatTeamsLose(t *testing.T) {
+	ctx := context.Background()
+	w := newHeldWorld(t)
+	p := w.p
+	past := w.at(t, "-1 hour")
+	w.lists(t, p, "member")
+	w.apply(t, p)
+	shared := w.number(t, w.team)
+	w.reads(t, w.team, shared, p.user)
+	w.reads(t, w.team, shared, w.owner.user)
+	w.removed(t, p)
+	w.waits(t, p, "0 days")
+	// A place the closing did not end.
+	other := w.applyWorld.team(t, "Suporte", applyMember{w.owner.user, "owner", ""}, applyMember{p.user, "member", ""})
+	alone, both := w.number(t, other), w.number(t, other)
+	w.reads(t, other, alone, p.user)
+	w.reads(t, other, both, p.user)
+	w.reads(t, other, both, w.owner.user)
+	w.keychain(t, other, p.user, past)
+	w.connection(t, other, p.user, past)
+	w.exec(t, `CREATE TABLE cloud_stripe_subscriptions (tenant_id uuid, status text)`)
+	w.exec(t, `INSERT INTO cloud_stripe_subscriptions VALUES ($1, 'active')`, p.personal)
+	d := w.detail(t, p)
+	want := map[uuid.UUID]uuid.UUID{w.team: w.device, other: alone}
+	for _, u := range d.Unreadable {
+		if !slices.Equal(u.Numbers, []uuid.UUID{want[u.Workspace]}) {
+			t.Errorf("unreadable: %+v, want %s", u, want[u.Workspace])
+		}
+		delete(want, u.Workspace)
+	}
+	if len(want) != 0 {
+		t.Errorf("not listed: %v", want)
+	}
+	if !slices.Contains(d.Losses, store.ClosingLoss{Workspace: other, SavedKeys: 1, Assistants: 1}) {
+		t.Errorf("the losses: %+v", d.Losses)
+	}
+	if len(d.Billing) != 1 {
+		t.Errorf("the billing: %v", d.Billing)
+	}
+	for _, b := range []store.ClosingBlocker{store.BlockerNotAllowed, store.BlockerAssistantsLeft, store.BlockerBillingLive, store.BlockerStillMember, store.BlockerHoldOpen} {
+		if !slices.Contains(d.Blockers, b) {
+			t.Errorf("no %s in %v", b, d.Blockers)
+		}
+	}
+	f := w.files(t, p.personal, bucketKeys{p.personal.String() + "/aa/lost"})
+	if d, err := w.c.ClosingOf(ctx, p.sub, f); err != nil || !slices.Contains(d.Blockers, store.BlockerFilesLeft) {
+		t.Errorf("with a lost file: %v %v", d.Blockers, err)
+	}
+	w.exec(t, `UPDATE contract_closings SET user_id = $1`, w.owner.user)
+	if d := w.detail(t, p); !d.Mismatch {
+		t.Error("another account's record is not told")
+	}
+}
+
+// Every state against the release before closings, whose janitor purges on a
+// number's date alone.
+func TestClosingsCheckRollback(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		do           func(t *testing.T, w *applyWorld, p applyPerson)
+		refuse, warn bool
+	}{
+		{"no closing", func(t *testing.T, w *applyWorld, p applyPerson) {}, false, false},
+		{"not recorded", func(t *testing.T, w *applyWorld, p applyPerson) { w.put(t, p, docSpec{status: "closed"}) }, false, false},
+		{"seen", func(t *testing.T, w *applyWorld, p applyPerson) { w.closes(t, p); w.answers(t, p); w.clears(t, p) }, false, false},
+		{"seen, with the person's own deletion", func(t *testing.T, w *applyWorld, p applyPerson) {
+			w.deletes(t, p, w.number(t, p.personal))
+			w.closes(t, p)
+		}, false, false},
+		{"seen, a number replayed from the ledger", func(t *testing.T, w *applyWorld, p applyPerson) {
+			w.closes(t, p)
+			w.answers(t, p)
+			w.clears(t, p)
+			w.restored(t, p)
+			w.closes(t, p)
+		}, true, false},
+		{"waiting", func(t *testing.T, w *applyWorld, p applyPerson) { w.waits(t, p, "0 days") }, false, false},
+		{"approved", func(t *testing.T, w *applyWorld, p applyPerson) { w.waits(t, p, "0 days"); w.approved(t, p, false) }, true, false},
+		{"approval cleared at observe", func(t *testing.T, w *applyWorld, p applyPerson) {
+			w.waits(t, p, "0 days")
+			w.approved(t, p, false)
+			w.exec(t, `UPDATE contract_state SET mode = 'observe'`)
+			w.put(t, p, docSpec{})
+			w.put(t, p, docSpec{status: "closed"})
+			if r := w.row(t, p); r.State == store.ClosingApproved {
+				t.Fatalf("the approval stands: %+v", r)
+			}
+		}, true, false},
+		{"cancelled", func(t *testing.T, w *applyWorld, p applyPerson) {
+			w.waits(t, p, "0 days")
+			if _, err := w.c.CancelClosing(context.Background(), p.sub, "ana", false); err != nil {
+				t.Fatal(err)
+			}
+		}, false, true},
+		{"forgotten", func(t *testing.T, w *applyWorld, p applyPerson) { w.purged(t, p); w.forgotten(t, p) }, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newApplyWorld(t)
+			p := w.person(t)
+			w.number(t, p.personal)
+			c.do(t, w, p)
+			r, err := w.c.CheckRollback(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (len(r.Refuse) == 1 && r.Refuse[0].Sub == p.sub) != c.refuse || (len(r.Warn) == 1 && r.Warn[0].Sub == p.sub) != c.warn ||
+				len(r.Refuse)+len(r.Warn) > 1 {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+	t.Run("held", func(t *testing.T) {
+		w, _, _ := scrubbed(t, nil)
+		if r, err := w.c.CheckRollback(context.Background()); err != nil || len(r.Refuse) != 1 || r.Refuse[0].State != store.ClosingHeld {
+			t.Fatalf("%+v %v", r, err)
+		}
+	})
+}

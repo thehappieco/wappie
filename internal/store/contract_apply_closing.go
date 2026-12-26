@@ -215,6 +215,33 @@ func (r *applyRun) closing(ctx context.Context) error {
 	return err
 }
 
+// reopen makes the empty personal workspace again of a person whose closing
+// deleted theirs and kept the account for a hold (scrubTx), once the
+// platform's document names it. Nobody else is without one, and nothing else
+// makes one.
+func (r *applyRun) reopen(ctx context.Context, personal uuid.UUID) error {
+	if r.personal != uuid.Nil || r.email != closedAddress(r.user) || r.facts[personal].local {
+		return nil
+	}
+	if !r.writes() {
+		r.personal = personal
+		return nil
+	}
+	if _, err := r.tx.Exec(ctx, `INSERT INTO tenants (id, name, kind, personal_owner_id) VALUES ($1, 'Personal', 'personal', $2)`, personal, r.user); err != nil {
+		return err
+	}
+	if err := r.inWorkspace(ctx, personal); err != nil {
+		return err
+	}
+	if _, err := r.tx.Exec(ctx, `INSERT INTO workspace_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'owner')`, personal, r.user); err != nil {
+		return err
+	}
+	r.personal, r.changed[personal] = personal, true
+	obs.LoggerFrom(ctx).Warn("contract apply: a person whose closing had deleted everything but the account is back, with an empty personal workspace",
+		"sub", r.sub, "user", r.user, "workspace", personal)
+	return nil
+}
+
 // deletedIn reports whether the workspace has a deleted number not purged.
 func (r *applyRun) deletedIn(ctx context.Context, workspace uuid.UUID) (found bool, err error) {
 	if err := r.inWorkspace(ctx, workspace); err != nil {

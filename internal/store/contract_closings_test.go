@@ -46,6 +46,16 @@ func (w *applyWorld) waits(t *testing.T, p applyPerson, ago string) store.Closin
 	return c
 }
 
+// cancels is an operator's cancel of p's closing.
+func (w *applyWorld) cancels(t *testing.T, p applyPerson) store.ClosingCancel {
+	t.Helper()
+	r, err := w.c.CancelClosing(context.Background(), p.sub, "Operador", false)
+	if err != nil {
+		t.Fatalf("the cancel: %v", err)
+	}
+	return r
+}
+
 // deletedNumbers counts p's deleted numbers, as an operator approves them.
 func (w *applyWorld) deletedNumbers(t *testing.T, p applyPerson) int {
 	t.Helper()
@@ -96,7 +106,6 @@ func (w *applyWorld) unchanged(t *testing.T, what string, want error, do func() 
 // No step goes on without a fresh signed answer, after the closing was
 // seen, that repeats a closed document.
 func TestConfirmNeedsAFreshClosedAnswer(t *testing.T) {
-	ctx := context.Background()
 	for _, c := range []struct {
 		name string
 		do   func(t *testing.T, w *applyWorld, p applyPerson)
@@ -124,7 +133,7 @@ func TestConfirmNeedsAFreshClosedAnswer(t *testing.T) {
 			w.put(t, p, docSpec{status: "disabled", disabled: &at})
 		}, store.ErrClosingContradicted},
 		{"not_found", func(t *testing.T, w *applyWorld, p applyPerson) {
-			if err := w.c.Unfollowed(ctx, p.sub); err != nil {
+			if err := w.c.Unfollowed(context.Background(), p.sub); err != nil {
 				t.Fatal(err)
 			}
 		}, store.ErrClosingUnconfirmed},
@@ -153,8 +162,8 @@ func TestConfirmNeedsAFreshClosedAnswer(t *testing.T) {
 			w.excludes(t, p, device)
 			live := w.number(t, p.personal)
 			c.do(t, w, p)
-			w.unchanged(t, "the exclusion", c.want, func() error { _, err := w.c.ExcludeClosingNumber(ctx, p.sub); return err })
-			w.unchanged(t, "the confirmation", c.want, func() error { _, err := w.c.ConfirmClosing(ctx, p.sub); return err })
+			w.unchanged(t, "the exclusion", c.want, func() error { _, err := w.c.ExcludeClosingNumber(context.Background(), p.sub); return err })
+			w.unchanged(t, "the confirmation", c.want, func() error { _, err := w.c.ConfirmClosing(context.Background(), p.sub); return err })
 			if !w.live(t, p, live) {
 				t.Fatal("the live number was deleted")
 			}
@@ -165,11 +174,11 @@ func TestConfirmNeedsAFreshClosedAnswer(t *testing.T) {
 	w.closes(t, p)
 	w.answers(t, p)
 	seen, _ := w.closing(t, p)
-	c, err := w.c.ConfirmClosing(ctx, p.sub)
+	c, err := w.c.ConfirmClosing(context.Background(), p.sub)
 	if err != nil || c.ConfirmedAt == nil || !c.PurgeDueAt.Equal(seen.seen.Add(28*24*time.Hour)) {
 		t.Fatalf("the confirmation: %+v %v", c, err)
 	}
-	if again, err := w.c.ConfirmClosing(ctx, p.sub); err != nil || !again.ConfirmedAt.Equal(*c.ConfirmedAt) {
+	if again, err := w.c.ConfirmClosing(context.Background(), p.sub); err != nil || !again.ConfirmedAt.Equal(*c.ConfirmedAt) {
 		t.Fatalf("again: %+v %v", again, err)
 	}
 	if c := w.waits(t, w.person(t), "90 days"); !c.PurgeDueAt.Equal(*c.ConfirmedAt) {
@@ -244,7 +253,6 @@ func TestConfirmStopsMidway(t *testing.T) {
 
 // The approval asks everything again.
 func TestApproveRefusals(t *testing.T) {
-	ctx := context.Background()
 	billing := func(ddl, insert string) func(t *testing.T, w *applyWorld, p applyPerson) {
 		return func(t *testing.T, w *applyWorld, p applyPerson) {
 			w.exec(t, ddl)
@@ -280,7 +288,7 @@ func TestApproveRefusals(t *testing.T) {
 			w.exec(t, `UPDATE contract_accounts SET answer_at = answer_at - interval '6 minutes'`)
 		}, 2, store.ErrClosingUnconfirmed},
 		{"cancelled", func(t *testing.T, w *applyWorld, p applyPerson) {
-			if _, err := w.c.CancelClosing(ctx, p.sub, "ana", false); err != nil {
+			if _, err := w.c.CancelClosing(context.Background(), p.sub, "ana", false); err != nil {
 				t.Fatal(err)
 			}
 		}, 2, store.ErrClosingCancelled},
@@ -294,7 +302,7 @@ func TestApproveRefusals(t *testing.T) {
 			w.answers(t, p)
 			c.do(t, w, p)
 			w.unchanged(t, c.name, c.want, func() error {
-				_, _, err := w.c.ApproveClosing(ctx, p.sub, store.ClosingApproval{By: "ana", Numbers: c.n, Now: true})
+				_, _, err := w.c.ApproveClosing(context.Background(), p.sub, store.ClosingApproval{By: "ana", Numbers: c.n, Now: true})
 				return err
 			})
 		})
@@ -458,7 +466,6 @@ func TestCancelBusyChangesNothing(t *testing.T) {
 // began never comes back.
 func TestCancelAgainstPurgeStart(t *testing.T) {
 	w := newApplyWorld(t)
-	ctx := context.Background()
 	p := w.person(t)
 	begun, whole := w.number(t, p.personal), w.number(t, p.personal)
 	w.messages(t, p.personal, begun, 3)
@@ -466,14 +473,14 @@ func TestCancelAgainstPurgeStart(t *testing.T) {
 	w.approved(t, p, true)
 	res, err := w.purge(begun, p, store.PurgeOptions{Batch: 1, AfterBatch: func(string, int64) {
 		sum := w.checksum(t)
-		r, err := w.c.CancelClosing(ctx, p.sub, "ana", false)
+		r, err := w.c.CancelClosing(context.Background(), p.sub, "ana", false)
 		if !errors.Is(err, store.ErrClosingPurging) || !slices.Equal(r.Begun, []uuid.UUID{begun}) || !slices.Equal(r.Back, []uuid.UUID{whole}) {
 			t.Fatalf("a cancel after the purge began: %+v %v", r, err)
 		}
 		if w.checksum(t) != sum {
 			t.Fatal("a refused cancel wrote")
 		}
-		if r, err = w.c.CancelClosing(ctx, p.sub, "ana", true); err != nil || !slices.Equal(r.Begun, []uuid.UUID{begun}) {
+		if r, err = w.c.CancelClosing(context.Background(), p.sub, "ana", true); err != nil || !slices.Equal(r.Begun, []uuid.UUID{begun}) {
 			t.Fatalf("partly: %+v %v", r, err)
 		}
 	}})
@@ -489,7 +496,7 @@ func TestCancelAgainstPurgeStart(t *testing.T) {
 	w.messages(t, q.personal, device, 3)
 	w.waits(t, q, "0 days")
 	w.approved(t, q, true)
-	if _, err := w.c.CancelClosing(ctx, q.sub, "ana", false); err != nil {
+	if _, err := w.c.CancelClosing(context.Background(), q.sub, "ana", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := w.purge(device, q, store.PurgeOptions{Now: true}); err == nil || !w.live(t, q, device) {

@@ -297,7 +297,14 @@ func releaseHold(ctx context.Context, c *store.Contract, id uuid.UUID, unreadabl
 	case err != nil:
 		return err
 	case !came:
-		return refusal(name, store.ErrHoldNoAnswer, holdRefusals)
+		// Long after a closing the platform answers not_found for ever.
+		outlived, err := c.HoldOutlived(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !outlived {
+			return refusal(name, store.ErrHoldNoAnswer, holdRefusals)
+		}
 	case !answer.Agrees:
 		return refusal(name, store.ErrHoldListed, holdRefusals)
 	}

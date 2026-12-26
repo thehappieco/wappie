@@ -249,7 +249,8 @@ func (u *Users) UnlinkedLegacyAccount(ctx context.Context, email string) (bool, 
 // (ErrEmailTaken: the old one stays). A linked legacy account keeps its
 // users.email, which its legacy password wrap is bound to; migration 0049
 // deleted the wraps of the accounts linked by then, and their address stays
-// too.
+// too. One whose address a closing took away (closedAddress), and that the
+// platform opened again, takes the new one.
 func (u *Users) SyncPlatformEmail(ctx context.Context, ident PlatformIdentity, email string) error {
 	email = normaliseEmail(email)
 	if email == "" {
@@ -260,15 +261,13 @@ func (u *Users) SyncPlatformEmail(ctx context.Context, ident PlatformIdentity, e
 			return fmt.Errorf("store: platform e-mail: %w", err)
 		}
 	}
-	if ident.LinkedFrom != "new" {
-		return nil
-	}
 	home, err := u.identityTenant(ctx, ident.UserID)
 	if err != nil {
 		return fmt.Errorf("store: platform e-mail: %w", err)
 	}
 	err = pg.InTenantTx(ctx, u.pool, home.String(), func(tx pgx.Tx) error {
-		_, e := tx.Exec(ctx, `UPDATE users SET email = $2, updated_at = now() WHERE id = $1 AND email <> $2`, ident.UserID, email)
+		_, e := tx.Exec(ctx, `UPDATE users SET email = $2, updated_at = now() WHERE id = $1 AND email <> $2 AND ($3 OR email = $4)`,
+			ident.UserID, email, ident.LinkedFrom == "new", closedAddress(ident.UserID))
 		return e
 	})
 	if err = accountInsertError(err); err != nil {

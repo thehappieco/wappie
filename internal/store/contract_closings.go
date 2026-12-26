@@ -50,7 +50,11 @@ type closingStep struct {
 	status, email        string
 }
 
-func (s closingStep) scrubbed() bool { return s.email == closedAddress(s.user) }
+// scrubbed is scrubbedClosingSQL. An account the platform opened again has a
+// workspace, and this address until its next sign-in.
+func (s closingStep) scrubbed() bool {
+	return s.personal == uuid.Nil && s.email == closedAddress(s.user)
+}
 
 // closingStepTx takes sub's open closing for a step: ErrNotFound with no
 // record, ErrClosingForgotten and ErrClosingCancelled for one that is over,
@@ -107,10 +111,15 @@ func closingWorkspaceTx(ctx context.Context, tx pgx.Tx, st applyState, workspace
 		return err
 	}
 	left, err := lockTenantTx(ctx, tx, workspace)
-	if err == nil && left != "" {
-		err = fmt.Errorf("%w: %s", ErrApplyBusy, left)
+	switch {
+	case err != nil:
+		return err
+	case left == HeldWorkspaceMoving:
+		return errClosingMoving
+	case left != "":
+		return ErrApplyBusy
 	}
-	return err
+	return nil
 }
 
 // closingPersonTx locks a closing's person, in the scope of their home, and
@@ -502,7 +511,11 @@ func cancelClosingTx(ctx context.Context, tx pgx.Tx, st applyState, c Closing, d
 		if err := closingPersonTx(ctx, tx, st, *c.User, home, &status, &email); err != nil {
 			return err
 		}
-		if email == closedAddress(*c.User) {
+		var scrubbed bool
+		if err := tx.QueryRow(ctx, `SELECT `+scrubbedClosingSQL+` FROM contract_closings cl WHERE cl.sub = $1`, c.Sub).Scan(&scrubbed); err != nil {
+			return err
+		}
+		if scrubbed {
 			return ErrClosingScrubbed
 		}
 	}
@@ -682,3 +695,7 @@ func billingLiveTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) ([]strin
 	}
 	return slices.Clip(live), nil
 }
+
+// ClosingRetention is how long the record of a closing that ended is kept,
+// and that of an operator's act: ids, times and names.
+const ClosingRetention = HoldRetention
