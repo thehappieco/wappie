@@ -90,7 +90,9 @@ const (
 	ApplyServiceRemoved     = "service_removed"
 	ApplyServiceKept        = "service_kept"
 	ApplyClosingSeen        = "closing_seen"
-	ApplyOrphanKeysRevoked  = "orphan_keys_revoked"
+	// ApplyClosingEnded: a document that is not closed ended the closing.
+	ApplyClosingEnded      = "closing_ended"
+	ApplyOrphanKeysRevoked = "orphan_keys_revoked"
 	// ApplyHeld is a part left for a later pass; Reason says why.
 	ApplyHeld = "held"
 )
@@ -134,8 +136,8 @@ type ApplyAction struct {
 	// Local and Platform are the two roles: before and after for
 	// role_changed, Platform for member_added, Local for member_lost.
 	Local, Platform string
-	// Count is the numbers a member_lost strands or a HeldOrphanLastKey
-	// names, or the sessions of a sessions_ended.
+	// Count is the numbers a member_lost strands, a HeldOrphanLastKey names
+	// or a closing_ended brings back, or the sessions of a sessions_ended.
 	Count int64
 	// Reason is an ApplyHeld's, or why a member_lost or hold_opened is held
 	// (holdReasons), "" when it is not.
@@ -665,6 +667,8 @@ type applyRun struct {
 	personal   uuid.UUID
 	members    map[uuid.UUID]applyMembership
 	facts      map[uuid.UUID]applyFacts
+	// record is the sub's closing, nil for none.
+	record *Closing
 
 	// looking is the look; wanted is what it, or a plan, found.
 	looking bool
@@ -712,6 +716,9 @@ func applyAccountTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.UUID
 		held: map[heldPart]bool{}, changed: map[uuid.UUID]bool{}, locked: map[uuid.UUID]bool{}, left: map[uuid.UUID]string{},
 		wanted: map[uuid.UUID]bool{}}
 	out.Version = *acct.version
+	if r.record, err = closingTx(ctx, tx, sub, st.apply); err != nil {
+		return out, err
+	}
 	err = tx.QueryRow(ctx, `SELECT user_id FROM platform_identities WHERE sub = $1`, sub).Scan(&r.user)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return out, nil
@@ -939,13 +946,17 @@ func (r *applyRun) run(ctx context.Context) error {
 	if err := r.targets(ctx); err != nil {
 		return err
 	}
-	if !r.closed {
-		if err := r.dropClosing(ctx); err != nil {
+	if !r.canceled() {
+		if err := r.status(ctx); err != nil {
 			return err
 		}
 	}
-	if err := r.status(ctx); err != nil {
-		return err
+	// After the person's status: their numbers come back to them as they are
+	// now.
+	if !r.closed {
+		if err := r.endClosing(ctx); err != nil {
+			return err
+		}
 	}
 	if r.before != nil {
 		if err := r.endBefore(ctx); err != nil {
@@ -972,7 +983,7 @@ func (r *applyRun) run(ctx context.Context) error {
 	for id, m := range r.members {
 		f := r.facts[id]
 		if id != r.personal && m.role != RoleService && !m.deadline && r.doc.role(id) == "" &&
-			(f.recorded || r.closed && f.kind == "team") {
+			(f.recorded || r.closed && f.kind == "team") && !r.canceled() {
 			lost[id] = true
 		}
 	}
@@ -992,7 +1003,7 @@ func (r *applyRun) run(ctx context.Context) error {
 			return err
 		}
 	}
-	if r.closed {
+	if r.closed && !r.canceled() {
 		return r.closing(ctx)
 	}
 	return nil

@@ -381,24 +381,39 @@ func storeDocsTx(ctx context.Context, tx pgx.Tx, state ContractState, from Contr
 	}
 	var kept []storedName
 	other := false
+	// A document left out changes nothing, but one that is not closed still
+	// says that no closing may go on.
+	refuse := func(i int, why ContractDocOutcome) error {
+		out[i] = why
+		if docs[i].Status == "closed" {
+			return nil
+		}
+		return doubtClosingsTx(ctx, tx, &docs[i].Sub)
+	}
 next:
 	for _, i := range order {
 		d := docs[i]
 		if d.Generation != *generation {
-			out[i] = ContractDocOtherGeneration
 			other = true
+			if err := refuse(i, ContractDocOtherGeneration); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if reason := unstorable(d, objects[i], latest); reason != "" {
 			obs.LoggerFrom(ctx).Error("contract: a document cannot be stored", "sub", d.Sub, "version", d.Version, "reason", reason)
-			out[i] = ContractDocInvalid
+			if err := refuse(i, ContractDocInvalid); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		for _, w := range d.Workspaces {
 			if k := kinds[w.ID]; (k.recorded != "" && k.recorded != w.Kind) || (k.local != "" && k.local != w.Kind) {
 				obs.LoggerFrom(ctx).Error("contract: workspace kind changed: the document is not stored",
 					"sub", d.Sub, "workspace", w.ID, "kind", w.Kind, "recorded", k.recorded, "local", k.local)
-				out[i] = ContractDocKindChanged
+				if err := refuse(i, ContractDocKindChanged); err != nil {
+					return nil, err
+				}
 				continue next
 			}
 		}
@@ -579,21 +594,35 @@ func storeAccountTx(ctx context.Context, tx pgx.Tx, d ContractDoc, answer bool) 
 	}
 	newer := version == nil || generation == nil || *generation != d.Generation || d.Version > *version
 	agrees := newer || (d.Version == *version && d.Status == status && sameWorkspaces(previous, d.Workspaces))
-	_, err := tx.Exec(ctx, `UPDATE contract_accounts SET
+	// One clock: a closing is seen at applied_at, and only a later answer
+	// confirms it (closingAllowsSQL).
+	_, err := tx.Exec(ctx, `WITH now AS (SELECT clock_timestamp() AS t)
+		UPDATE contract_accounts SET
 		generation = CASE WHEN $2 THEN $3 ELSE generation END,
 		version    = CASE WHEN $2 THEN $4 ELSE version END,
 		status     = CASE WHEN $2 THEN $5 ELSE status END,
 		doc        = CASE WHEN $2 THEN $6::jsonb ELSE doc END,
-		applied_at = CASE WHEN $2 THEN clock_timestamp() ELSE applied_at END,
+		applied_at = CASE WHEN $2 THEN now.t ELSE applied_at END,
 		disabled_at            = greatest(disabled_at, $7),
 		sessions_revoked_at    = greatest(sessions_revoked_at, $8),
 		credentials_revoked_at = greatest(credentials_revoked_at, $9),
-		fresh_at       = CASE WHEN $10 THEN clock_timestamp() ELSE fresh_at END,
-		answer_at      = CASE WHEN $10 THEN clock_timestamp() ELSE answer_at END,
+		fresh_at       = CASE WHEN $10 THEN now.t ELSE fresh_at END,
+		answer_at      = CASE WHEN $10 THEN now.t ELSE answer_at END,
 		answer_version = CASE WHEN $10 THEN $4 ELSE answer_version END,
 		answer_agrees  = CASE WHEN $10 THEN $11 ELSE answer_agrees END
-		WHERE sub = $1`,
+		FROM now WHERE sub = $1`,
 		d.Sub, newer, d.Generation, d.Version, d.Status, d.Raw, d.DisabledAt, d.SessionsRevokedAt, d.CredentialsRevokedAt, answer, agrees)
+	if err != nil {
+		return newer, previous, err
+	}
+	// An approval belongs to one closing: a word that the account is not
+	// closed ends it here, in every mode, applied or not.
+	switch closed := d.Status == "closed"; {
+	case newer && (!closed || status != "" && status != "closed"):
+		err = restartClosingTx(ctx, tx, d.Sub, closed)
+	case answer && !closed:
+		err = doubtClosingsTx(ctx, tx, &d.Sub)
+	}
 	if err != nil || !answer || agrees {
 		return newer, previous, err
 	}

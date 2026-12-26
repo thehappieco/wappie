@@ -675,6 +675,8 @@ func (a ApplyAction) Line() string {
 		return fmt.Sprintf("%s workspace=%s", a.Kind, ws)
 	case PlanPersonMissing, ApplyAccountEnabled, ApplyOperatorDisable, ApplyClosingSeen:
 		return fmt.Sprintf("%s sub=%s user=%s", a.Kind, sub, user)
+	case ApplyClosingEnded:
+		return fmt.Sprintf("%s sub=%s user=%s workspace=%s numbers=%d", a.Kind, sub, user, ws, a.Count)
 	case ApplyMemberAdded:
 		return fmt.Sprintf("%s sub=%s user=%s workspace=%s role=%s", a.Kind, sub, user, ws, a.Platform)
 	case ApplyRoleChanged:

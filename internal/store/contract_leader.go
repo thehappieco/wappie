@@ -249,6 +249,11 @@ func (c *Contract) Restart(ctx context.Context, seenGeneration *uuid.UUID, seenC
 				WHERE version IS NOT NULL OR fresh_at IS NOT NULL OR answer_at IS NOT NULL`); err != nil {
 				return err
 			}
+			if !sameGeneration(state.Generation, gen) {
+				if err := doubtClosingsTx(ctx, tx, nil); err != nil {
+					return err
+				}
+			}
 			// In id order (DB23), as every writer of these rows.
 			if _, err := tx.Exec(ctx, `SELECT 1 FROM contract_workspaces ORDER BY workspace_id FOR UPDATE`); err != nil {
 				return err
