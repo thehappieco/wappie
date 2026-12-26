@@ -176,7 +176,7 @@ func strandCheckTx(ctx context.Context, tx pgx.Tx, tenant, target uuid.UUID, act
 	refusal := &ErrLastReaderOfDeleted{Numbers: []DeletedNumberRef{}}
 	live := false
 	err = withQuarantine(ctx, tx, func() error {
-		rows, err := tx.Query(ctx, `SELECT id, deleted_at IS NOT NULL, label, push_name, coalesce(pn,''), purge_after
+		rows, err := tx.Query(ctx, `SELECT id, deleted_at IS NOT NULL, label, push_name, coalesce(pn,''), `+purgeShownSQL("devices")+`
 			FROM devices WHERE id = ANY($1) ORDER BY id`, doomed)
 		if err != nil {
 			return err

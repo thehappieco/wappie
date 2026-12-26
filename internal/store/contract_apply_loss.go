@@ -281,7 +281,7 @@ func strandByAppTx(ctx context.Context, tx pgx.Tx, tenant, target, sub, hold uui
 		return err
 	}
 	return withQuarantine(ctx, tx, func() error {
-		rows, err := tx.Query(ctx, `SELECT id, label, coalesce(pn, ''), purge_after FROM devices WHERE id = ANY ($1) ORDER BY id`, devices)
+		rows, err := tx.Query(ctx, `SELECT id, label, coalesce(pn, ''), `+purgeShownSQL("devices")+` FROM devices WHERE id = ANY ($1) ORDER BY id`, devices)
 		if err != nil {
 			return err
 		}

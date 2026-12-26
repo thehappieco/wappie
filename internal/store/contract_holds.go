@@ -106,6 +106,15 @@ type Hold struct {
 // unsettled, those that hold, by commas.
 func (h Hold) Reasons() string { return holdReasons(h.LastOwner, h.Strands > 0, h.Unsettled) }
 
+// person is the hold's account, or an error once it is gone: such a hold has
+// nobody to give back to and none of their keys to delete.
+func (h Hold) person() (uuid.UUID, error) {
+	if h.User == nil {
+		return uuid.Nil, fmt.Errorf("store: the person of hold %s is gone", h.ID)
+	}
+	return *h.User, nil
+}
+
 // HoldNumber is one number an open hold keeps keys or flags of.
 type HoldNumber struct {
 	ID uuid.UUID
@@ -446,7 +455,11 @@ func (h heldAccount) role() string {
 
 // readmit is the person's return, by an operator or by the document.
 func (h heldAccount) readmit(ctx context.Context, tx pgx.Tx, role, operator string) (HoldEnded, error) {
-	ended, err := readmitTx(ctx, tx, h.Workspace, *h.User, role, operator)
+	user, err := h.person()
+	if err != nil {
+		return HoldEnded{}, err
+	}
+	ended, err := readmitTx(ctx, tx, h.Workspace, user, role, operator)
 	if err != nil {
 		return HoldEnded{}, err
 	}
@@ -468,7 +481,11 @@ func (h heldAccount) savedKeysEndTx(ctx context.Context, tx pgx.Tx, as HoldEnd) 
 			return nil, nil
 		}
 	}
-	items, err := savedKeysTx(ctx, tx, h.Workspace, *h.User, before)
+	user, err := h.person()
+	if err != nil {
+		return nil, err
+	}
+	items, err := savedKeysTx(ctx, tx, h.Workspace, user, before)
 	ids := make([]uuid.UUID, 0, len(items))
 	for _, k := range items {
 		ids = append(ids, k.id)
@@ -486,12 +503,27 @@ func (h heldAccount) emptySavedTx(ctx context.Context, tx pgx.Tx, as HoldEnd) (i
 }
 
 // closedKeysTx are the saved AI keys that go though the hold stays: all of
-// them, once a settled document says the account is closed.
+// them, once a settled document says the account is closed and no operator
+// cancelled that.
 func (h heldAccount) closedKeysTx(ctx context.Context, tx pgx.Tx) ([]uuid.UUID, error) {
 	if h.doc == nil || h.doc.Status != "closed" || !h.st.settled() {
 		return nil, nil
 	}
+	if canceled, err := h.canceledTx(ctx, tx); err != nil || canceled {
+		return nil, err
+	}
 	return h.savedKeysEndTx(ctx, tx, HoldGone)
+}
+
+// canceledTx reports a closing an operator cancelled, with the document
+// still closed: the hold stays, with everything it keeps.
+func (h heldAccount) canceledTx(ctx context.Context, tx pgx.Tx) (bool, error) {
+	if h.doc == nil || h.doc.Status != "closed" {
+		return false, nil
+	}
+	var canceled bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM contract_closings WHERE sub = $1 AND canceled_at IS NOT NULL)`, h.Sub).Scan(&canceled)
+	return canceled, err
 }
 
 // emptyTx empties the saved AI keys ids, and says how many.
@@ -499,9 +531,13 @@ func (h heldAccount) emptyTx(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) (i
 	if len(ids) == 0 {
 		return 0, nil
 	}
+	user, err := h.person()
+	if err != nil {
+		return 0, err
+	}
 	// No live connection uses them: those the person made ended with the
 	// removal, and only their own may.
-	_, n, err := emptyKeychainTx(ctx, tx, h.Workspace, *h.User, ids)
+	_, n, err := emptyKeychainTx(ctx, tx, h.Workspace, user, ids)
 	return n, err
 }
 
@@ -694,7 +730,8 @@ func (c *Contract) HoldTold(ctx context.Context, id uuid.UUID, by string) error 
 // key, was not the last owner's, and the generation is settled. It never
 // deletes a number's key: a row that says another person has it proves
 // nothing. The saved AI keys of a closed account go though its hold stays
-// (closedKeysTx). One hold's failure does not stop the next; the first is returned.
+// (closedKeysTx), but for one whose closing an operator cancelled, which ends
+// no hold either. One hold's failure does not stop the next; the first is returned.
 func (c *Contract) RecheckHolds(ctx context.Context, limit int) (HoldRecheck, error) {
 	var out HoldRecheck
 	if s, err := c.State(ctx); err != nil {
@@ -787,7 +824,9 @@ func (c *Contract) recheckHold(ctx context.Context, id uuid.UUID) (*HoldEnded, *
 			if err != nil {
 				return err
 			}
-			emptied = h.savedKeysAction(n)
+			if emptied, err = h.savedKeysAction(n); err != nil {
+				return err
+			}
 			return h.changed(ctx, tx)
 		}
 		ended := HoldEnded{}
@@ -810,8 +849,12 @@ func (c *Contract) recheckHold(ctx context.Context, id uuid.UUID) (*HoldEnded, *
 }
 
 // savedKeysAction says that n saved AI keys of the open hold went.
-func (h heldAccount) savedKeysAction(n int64) *ApplyAction {
-	return &ApplyAction{Kind: ApplyHoldSavedKeys, Hold: h.ID, Sub: h.Sub, User: *h.User, Workspace: h.Workspace, Lost: LossCounts{Keychain: n}}
+func (h heldAccount) savedKeysAction(n int64) (*ApplyAction, error) {
+	user, err := h.person()
+	if err != nil {
+		return nil, err
+	}
+	return &ApplyAction{Kind: ApplyHoldSavedKeys, Hold: h.ID, Sub: h.Sub, User: user, Workspace: h.Workspace, Lost: LossCounts{Keychain: n}}, nil
 }
 
 // gone ends a hold that keeps no number's key.
@@ -843,6 +886,9 @@ func (h heldAccount) end(ctx context.Context, tx pgx.Tx) (HoldEnd, error) {
 	}
 	if h.LastOwner {
 		return "", nil
+	}
+	if canceled, err := h.canceledTx(ctx, tx); err != nil || canceled {
+		return "", err
 	}
 	var keeps bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM contract_held_grants WHERE hold_id = $1)`, h.ID).Scan(&keeps); err != nil || keeps {

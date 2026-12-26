@@ -777,7 +777,7 @@ func TestQuarantineScopeHasOneDoor(t *testing.T) {
 	// The callers of withQuarantine, by function name (with its receiver's
 	// type for a method).
 	allowed := map[string]bool{
-		"Devices.Quarantine": true, "Devices.Recover": true, "Devices.RecoverCheck": true,
+		"quarantineTx": true, "takeBackTx": true, "closingNumbersTx": true, "closingNumbers.giveBackTx": true, "applyRun.deletedIn": true, "Devices.RecoverCheck": true,
 		"Devices.GetExcluded": true, "Devices.ListDeleted": true, "Devices.RecordUnlink": true,
 		"Devices.StillExcluded": true, "Devices.LeftoverSessions": true, "Devices.DueDeletions": true,
 		"PurgeDevice": true, "strandCheckTx": true, "anyExcludedTx": true, "excludedDevicesTx": true,

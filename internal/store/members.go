@@ -172,7 +172,7 @@ func memberStrandsTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) (map[uuid
 	live := map[uuid.UUID]bool{}
 	err := withQuarantine(ctx, tx, func() error {
 		rows, err := tx.Query(ctx, `SELECT h.user_id, h.device_id, d.id IS NOT NULL AND d.deleted_at IS NOT NULL,
-			coalesce(d.label, ''), coalesce(d.push_name, ''), coalesce(d.pn, ''), d.purge_after
+			coalesce(d.label, ''), coalesce(d.push_name, ''), coalesce(d.pn, ''), `+purgeShownSQL("d")+`
 			FROM `+lastHoldersSQL+` h LEFT JOIN devices d ON d.id = h.device_id
 			ORDER BY h.user_id, h.device_id`, tenant)
 		if err != nil {

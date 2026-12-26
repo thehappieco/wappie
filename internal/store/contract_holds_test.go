@@ -526,6 +526,49 @@ func TestHoldOfAClosedAccount(t *testing.T) {
 	}
 }
 
+// A closing an operator cancelled takes none of the person's saved AI keys,
+// though the document goes on saying closed and the generation settles only
+// afterwards: the hold stays, one that keeps no number's key too.
+func TestHoldOfACancelledClosing(t *testing.T) {
+	for _, keeps := range []bool{true, false} {
+		t.Run(fmt.Sprintf("keeps a number's key %v", keeps), func(t *testing.T) {
+			w := newHeldWorld(t)
+			past := w.at(t, "-1 hour")
+			item := w.keychain(t, w.team, w.p.user, past)
+			if !keeps {
+				w.in(t, w.team, func(tx pgx.Tx) error {
+					_, err := tx.Exec(context.Background(), `DELETE FROM device_key_grants WHERE user_id = $1`, w.p.user)
+					return err
+				})
+			}
+			w.settle(t, "unread")
+			w.put(t, w.p, docSpec{status: "closed", disabled: &past})
+			w.apply(t, w.p)
+			if open := w.open(t); len(open) != 1 {
+				t.Fatalf("the holds: %+v", open)
+			}
+			w.exec(t, `UPDATE contract_closings SET canceled_at = clock_timestamp(), canceled_by = 'Operador'`)
+			w.settle(t, "")
+			for _, a := range w.plan(t).Actions {
+				if a.Kind == store.ApplyHoldSavedKeys || a.Kind == store.ApplyHoldGone {
+					t.Fatalf("the plan: %+v", a)
+				}
+			}
+			if r := w.recheck(t); r.Open != 1 || len(r.Ended) != 0 || len(r.Emptied) != 0 {
+				t.Fatalf("the recheck: %+v", r)
+			}
+			if got := w.saved(t, w.team, w.p); !slices.Equal(got, []uuid.UUID{item}) {
+				t.Fatalf("the saved AI keys: %v, want %v", got, item)
+			}
+			// Not cancelled, they go.
+			w.exec(t, `UPDATE contract_closings SET canceled_at = NULL, canceled_by = NULL`)
+			if r := w.recheck(t); len(r.Ended)+len(r.Emptied) != 1 || len(w.saved(t, w.team, w.p)) != 0 {
+				t.Fatalf("the recheck with the closing open: %+v", r)
+			}
+		})
+	}
+}
+
 // Every envelope and flag of the person in the workspace is sealed aside,
 // byte for byte: each epoch, a deleted number's, a number others read too,
 // and flags with no key; none of another workspace, and nobody else's.

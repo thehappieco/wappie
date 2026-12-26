@@ -2269,7 +2269,10 @@ is in the way; it is tried again"; WARN "contract apply: a part waits" (its
 operator disable stands", "contract apply: failed; it is tried again" and
 "contract apply: orphan service accounts left"; and one ERROR, recorded,
 "contract apply: keeps failing", for a person, a workspace, the holds, the
-sweep or the pass itself (`what`) that failed for 10 minutes. A failure's `class` is `busy`, `timeout`,
+sweep or the pass itself (`what`) that failed for 10 minutes. Another ERROR,
+not recorded, comes at each pass until an operator looks: "contract apply: an
+open closing names another workspace, with deleted numbers: it is not
+replaced" (`personal_mismatch`). A failure's `class` is `busy`, `timeout`,
 `sqlstate_` and the code, or `other`, never its message. A refused sign-in is
 WARN "contract: sign-in refused" (`reason` `account_disabled`,
 `account_closed`, `stale`, `not_applied` or `unread`).
@@ -2328,7 +2331,7 @@ A document applies whole but for what must wait, which
 | `return_unsettled` | the return of a held person in a generation that is not settled |
 | `no_tenant` | a listed team with no workspace here yet |
 | `enable_unproven` | an account the document makes active without the disable Wappie saw |
-| `personal_mismatch` | the personal workspace, when the document names another than the local one |
+| `personal_mismatch` | the personal workspace, when the document names another than the local one; or the record of a closing, when an open one of the same `sub` names another workspace that has deleted numbers (an ERROR at each pass too: an operator decides) |
 
 An apply holds the contract's state while it runs, and storing a document
 waits for it, so its waits are short: 500 milliseconds for a workspace's
@@ -2407,7 +2410,23 @@ operator's command waits 5 seconds for a lock.
   their saved AI keys there, a [held removal's](#held-removals) too, and
   records the closing once (`contract_closings`). Nothing else happens to
   it in this release: their personal workspace, its numbers and saved AI
-  keys, and the person stay. Any other status deletes the record.
+  keys, and the person stay. While the record stands, no number of that
+  workspace is purged, logged out or recovered, one deleted before the
+  closing included, until an operator approves it, which nothing does yet.
+  The record's time (`seen_at`) is when the document was stored, at
+  `observe` too.
+- **Any other status ends a closing.** A document that is not closed, or an
+  answer that says so without replacing the stored one, takes back the
+  closing's confirmation and approval as soon as it is stored, in every
+  mode; so does another generation. Applied, a document that is not closed
+  brings back, paused, the numbers the closing had deleted, gives those the
+  person had deleted their 30 days again, at least 7 from then, and deletes
+  the record. A number whose purge had begun cannot come back: what is left
+  of it is held, and only an operator's `purge-deleted -device ID -now`, or
+  its active owner's [purge at once](devices.md#purging-at-once), goes on
+  with it. When a client still holds a number, its phone is linked again as
+  another, or the workspace is left (`workspace_busy`, `workspace_moving`),
+  the whole of it waits for the next pass, and nothing is purged meanwhile.
 
 In a workspace the pass had to leave (`workspace_busy`,
 `workspace_moving`), sessions and API keys end all the same, a
@@ -2528,6 +2547,7 @@ confirmed it plans as if it were read. Ids, codes and counts only.
 | `member_added`, `member_enabled`, `role_changed` | a place in a team |
 | `member_lost` | a removal, with everything it ends; `held=` says why it would be held, and `stranded=` how many numbers it leaves with no reader |
 | `account_suspended`, `account_enabled`, `sessions_ended`, `credentials_stopped`, `closing_seen` | the account; `window=` counts what an older session made after the recovery |
+| `closing_ended` | a closing that a document ends; `numbers=` is how many come back |
 | `service_removed`, `service_kept`, `orphan_service` | a service account |
 | `hold_ends` | an open hold, `as=returned` or `gone`; `keychain=` counts the saved AI keys that go with its end |
 | `part_held` | what would wait, with the `apply_held` above; with `workspace_moving`, what waits for the move has its own lines too |

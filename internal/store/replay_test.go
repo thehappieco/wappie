@@ -278,7 +278,7 @@ func TestLedgerReplay(t *testing.T) {
 			t.Fatalf("the recovered number's stranded notice: %+v", got)
 		}
 		// The first janitor pass finds nothing due.
-		if due, n, err := w.devices.DueDeletions(ctx, w.tenant, 5); err != nil || n != 0 || len(due) != 0 {
+		if due, n, _, err := w.devices.DueDeletions(ctx, w.tenant, 5); err != nil || n != 0 || len(due) != 0 {
 			t.Fatalf("due after the replay: %+v %d %v", due, n, err)
 		}
 		// A swept pair: the database has no rows of an old deleted and

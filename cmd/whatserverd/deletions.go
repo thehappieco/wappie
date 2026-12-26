@@ -226,8 +226,15 @@ func listDeleted(ctx context.Context, a *app, only string, out io.Writer) error 
 			return fmt.Errorf("workspace %s: %w", tenant, err)
 		}
 		for _, d := range listed {
-			state := "recoverable"
+			state, purgeAfter := "recoverable", d.PurgeAfter.UTC().Format(time.RFC3339)
+			if d.Held {
+				purgeAfter = "held"
+			}
 			switch {
+			case d.ClosingWaits:
+				state = "waits for the closing's approval"
+			case d.PurgeStarted && d.Held:
+				state = "half purged"
 			case d.PurgeStarted:
 				state = "purging"
 			case d.Due && d.DueFor > overdueAfter:
@@ -236,7 +243,7 @@ func listDeleted(ctx context.Context, a *app, only string, out io.Writer) error 
 				state = "due"
 			}
 			table.say("%s\t%s\t%s\t%s\t%s\t%s\t%v\n", tenant, d.DeviceID, d.DeletedAt.UTC().Format(time.RFC3339),
-				d.PurgeAfter.UTC().Format(time.RFC3339), state, d.Status, d.Leftover)
+				purgeAfter, state, d.Status, d.Leftover)
 			n++
 		}
 	}
@@ -298,6 +305,10 @@ func purgeDeleted(ctx context.Context, a *app, objects objectStore, only, device
 				continue
 			case errors.Is(err, store.ErrNotDue):
 				return fmt.Errorf("number %s is not due yet: pass -now to purge it before its date", id)
+			case errors.Is(err, store.ErrClosingWaits):
+				return fmt.Errorf("number %s waits for the closing of its account: not even -now purges it before an operator approves the closing", id)
+			case errors.Is(err, store.ErrLogoutWaits):
+				return fmt.Errorf("number %s waits for its WhatsApp logout, tried once an hour, %d times at most", id, store.MaxUnlinkAttempts)
 			case err != nil:
 				return err
 			case res.Busy:
@@ -310,13 +321,20 @@ func purgeDeleted(ctx context.Context, a *app, objects objectStore, only, device
 	devices := store.NewDevices(a.pools.API)
 	for _, tenant := range tenants {
 		for {
-			due, _, err := devices.DueDeletions(ctx, tenant, purgePerPass)
+			due, _, waiting, err := devices.DueDeletions(ctx, tenant, purgePerPass)
 			if err != nil {
 				return fmt.Errorf("workspace %s: %w", tenant, err)
+			}
+			if waiting > 0 {
+				p.say("%d deleted number(s) in %s wait for the closing of their account; skipped\n", waiting, tenant)
 			}
 			progress := false
 			for _, d := range due {
 				res, err := purge(tenant, d.DeviceID)
+				if errors.Is(err, store.ErrClosingWaits) || errors.Is(err, store.ErrLogoutWaits) || errors.Is(err, store.ErrNotDue) {
+					p.say("number %s: %v; skipped\n", d.DeviceID, err)
+					continue
+				}
 				if err != nil && !errors.Is(err, store.ErrNotFound) {
 					return fmt.Errorf("number %s: %w", d.DeviceID, err)
 				}

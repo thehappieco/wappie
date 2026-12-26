@@ -38,7 +38,8 @@ import (
 //     memberships_unconfirmed. Nothing here enforces it on its own, so the
 //     purge, which cannot be undone, is not the one act refused at observe.
 //  5. The store: a number the workspace does not have is not_found, a live
-//     one not_deleted, and one already due, whose purge has started, or
+//     one not_deleted, one of an account that is closing account_closing,
+//     and one already due, whose purge is under way, or
 //     already purged here (its purged event kept), answers as the first
 //     call did, with already true.
 func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {
@@ -79,6 +80,9 @@ func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, store.ErrNotDeleted):
 		fail(w, http.StatusConflict, "not_deleted", "this number is not deleted; only a deleted number can be deleted for good")
+		return
+	case errors.Is(err, store.ErrClosingWaits):
+		fail(w, http.StatusConflict, "account_closing", "this account is closing; its numbers go with it")
 		return
 	case err != nil:
 		h.log().Error("purging a deleted number now failed", "device", device, "error", err)

@@ -343,8 +343,8 @@ func identityLearnedTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID,
 // document has state.trial_ends_at, one item.identity_updated at the
 // recovery's time for each linked hosted number of the workspace the
 // document's items do not list, the recovered one included, the recoverer
-// its actor.
-func recoveryCodesTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, at time.Time, actor uuid.UUID) error {
+// its actor, or the app with none.
+func recoveryCodesTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, at time.Time, actor *uuid.UUID) error {
 	var raw []byte
 	var trial *time.Time
 	err := tx.QueryRow(ctx, `SELECT doc, trial_ends_at FROM contract_ent_docs WHERE workspace_id = $1 AND applied_at IS NOT NULL`,
@@ -363,7 +363,11 @@ func recoveryCodesTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, at time.T
 	if err != nil {
 		return err
 	}
-	_, err = identityUpdatedTx(ctx, tx, tenant, numbers, at, actorPerson, &actor)
+	kind := actorPerson
+	if actor == nil {
+		kind = actorApp
+	}
+	_, err = identityUpdatedTx(ctx, tx, tenant, numbers, at, kind, actor)
 	return err
 }
 
