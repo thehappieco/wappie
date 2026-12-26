@@ -385,7 +385,7 @@ type connectionInfo struct {
 	// FirstUsedAt is the first status check that answered active.
 	FirstUsedAt *time.Time `json:"first_used_at"`
 	// CreatedByEmail is the address of the person who consented, null
-	// when the account is gone; Seen says the viewer marked the row seen,
+	// 13 months after they left the workspace ("a former member"); Seen says the viewer marked the row seen,
 	// for the console's new-assistant banner.
 	CreatedByEmail *string `json:"created_by_email"`
 	Seen           bool    `json:"seen"`

@@ -497,6 +497,14 @@ messages. Restore backups into separate storage when testing rollback. Never
 run two runtimes against the same WhatsApp session. No archive migration or
 re-pairing is necessary for frontend extraction.
 
+## Former members' addresses
+
+The hourly janitor of every server process deletes the email address a
+workspace keeps of a person who left it, 13 months after they last left
+([a former member's address](accounts-workspaces.md#a-former-members-address)).
+There is nothing to configure. A pass that deletes any logs INFO "former
+members' addresses deleted" with the workspace and how many, never whose.
+
 ## Deleted numbers and the deletion ledger
 
 Migration 0050 keeps a deleted number 30 days, recoverable by an owner, and

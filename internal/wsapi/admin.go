@@ -157,7 +157,7 @@ func (s *session) handleAPIKeysList(ctx context.Context, f Frame) {
 func apiKeyInfo(k store.APIKeyInfo) APIKeyInfo {
 	info := APIKeyInfo{
 		Prefix: k.Prefix, Name: k.Name, Scope: string(k.Scope), ActsAs: k.ActsAs,
-		CreatedBy: k.CreatedBy, CreatedAt: k.CreatedAt,
+		CreatedBy: k.CreatedBy, CreatedByFormer: k.CreatedByFormer, CreatedAt: k.CreatedAt,
 		DevicesRestricted: k.DevicesRestricted, DeviceIDs: append([]string{}, k.DeviceIDs...),
 	}
 	if k.ActsAsID != nil {

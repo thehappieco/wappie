@@ -436,7 +436,8 @@ func (a *app) purged(ctx context.Context, tenant, device uuid.UUID, res store.Pu
 }
 
 // deletionHousekeeping exports each workspace's new events to the ledger,
-// then forgets the event rows and notices whose time is over.
+// then forgets the event rows, the notices and the former members' addresses
+// whose time is over.
 func (a *app) deletionHousekeeping(ctx context.Context, tenants []uuid.UUID) {
 	for _, tenant := range tenants {
 		a.exportLedger(ctx, tenant)
@@ -447,6 +448,9 @@ func (a *app) deletionHousekeeping(ctx context.Context, tenants []uuid.UUID) {
 		}
 		if counts.Events+counts.Notices > 0 {
 			a.log.Info("deleted-number housekeeping", "tenant", tenant, "events", counts.Events, "notices", counts.Notices)
+		}
+		if counts.FormerMembers > 0 {
+			a.log.Info("former members' addresses deleted", "tenant", tenant, "addresses", counts.FormerMembers)
 		}
 		if counts.Unledgered > 0 {
 			a.log.Error("event rows 30 days old are still not in the deletion ledger; they stay until it takes them",
