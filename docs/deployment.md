@@ -1122,7 +1122,10 @@ whatserverd contract settings off|read [--platform-told]
 whatserverd contract settings status [--check]
 whatserverd contract apply -dry-run [-sub S]
 whatserverd contract ask [-wait 2m]
-whatserverd contract holds [-all]
+whatserverd contract holds [-all] [-sub S]
+whatserverd contract closings [-all] [-check-rollback]
+whatserverd contract closings show S
+whatserverd contract snapshot WORKSPACE
 ```
 
 Run them as the server's user, with the socket's group and its
@@ -1174,6 +1177,11 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
 - `contract holds`, `member`, `account`, `team` and `services` are what an
   operator does by hand; those that write take `-by NAME` and work with the
   server stopped, but for `holds release` ([by hand](contract.md#by-hand)).
+- `contract closings` lists the closed accounts that Wappie still holds
+  something of, and `closings approve`, which alone lets their numbers, their
+  personal workspace and the account be deleted, `cancel` and `restart` are an
+  operator's too; `contract snapshot` has the server send one workspace's
+  access snapshot at once ([closing an account](contract.md#closing-an-account)).
 
 `whatserverd contract-secret seal|promote|unpromote|drop|reset|capabilities`
 is root's, at the owner's prompt only, and reads no `.env` and no database
@@ -1301,6 +1309,19 @@ generation, or `gone`, and subscribes everyone again by itself. If a
 rotation happened after the platform's backup, Wappie holds a secret the
 platform no longer has: `contract check` exits `3`, and the owner
 reinstalls it (`contract-secret reset`, then the install).
+
+### Rolling back with a closing open
+
+A binary from before `whatserverd contract closings` may run on the same
+schema, but its janitor knows no approval: it purges a number on its date, at
+`observe` too. So before going back, with the binary that is live:
+
+1. `whatserverd contract closings -check-rollback` must exit `0`. When it
+   exits `3`, finish or [cancel](contract.md#closing-an-account) each closing
+   it names. A cancelled one is only warned about: the older binary disables
+   the account again with its next document, and deletes nothing.
+2. In an emergency set `WS_DELETED_NUMBER_PURGE=hold` first, which stops the
+   older janitor, and not its `devices purge-deleted`.
 
 ### Rolling back below 0058
 

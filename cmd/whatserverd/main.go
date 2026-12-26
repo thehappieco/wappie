@@ -101,12 +101,16 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
                    trial-key init|check --probe|suspend|resume | cloud on|off|status |
                    assistants on|off|status |
                    apply -dry-run [-sub S] | apply -read HEX -by NAME | ask [-wait 2m] |
-                   holds [-all] | holds told|lift H -by NAME | holds release H [-unreadable N -by NAME] |
+                   holds [-all] [-sub S] | holds told|lift H -by NAME |
+                   holds release H [-unreadable N -by NAME] |
                    member remove -workspace W -sub S|-user U -dry-run|-by NAME |
                    account lift|adopt -sub S -by NAME | team lift|adopt -workspace W -by NAME |
                    services | services end -workspace W -user U [-confirmed -by NAME] |
                    services inviter -workspace W -user U -sub S|-none -by NAME |
-                   recovery-notice on|off [-all]|status|closed -sub S
+                   closings [-all] [-check-rollback] | closings show S |
+                   closings approve S [-numbers N -by NAME [-now]] |
+                   closings cancel S -by NAME [-partly] | closings restart S -by NAME |
+                   snapshot WORKSPACE | recovery-notice on|off [-all]|status|closed -sub S
        whatserverd contract-secret seal | promote | unpromote | drop | reset | capabilities ...
 `
 

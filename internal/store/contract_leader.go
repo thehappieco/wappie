@@ -571,9 +571,8 @@ type ContractStatus struct {
 	// HoldsUntold those the platform was not told of, the ended ones too.
 	HoldsOpen, HoldsUntold int
 	HoldsSince             *time.Time
-	// TeamsSuspended are the teams a document suspended, ClosingsSeen the
-	// closed accounts seen.
-	TeamsSuspended, ClosingsSeen int
+	// TeamsSuspended are the teams a document suspended.
+	TeamsSuspended int
 }
 
 // ContractApplyPart is a part of sub's document that waits (apply_held).
@@ -691,8 +690,7 @@ func applyStatusTx(ctx context.Context, tx pgx.Tx, out *ContractStatus) error {
 			p.n, p.since, coalesce(p.held, ''),
 			(SELECT count(*) FROM contract_workspaces w LEFT JOIN tenants t ON t.id = w.workspace_id WHERE `+workspacePendingSQL+`),
 			h.open, h.untold, h.since,
-			(SELECT count(*) FROM contract_workspaces WHERE applied_status = 'closed'),
-			(SELECT count(*) FROM contract_closings)
+			(SELECT count(*) FROM contract_workspaces WHERE applied_status = 'closed')
 		FROM contract_state s
 		CROSS JOIN LATERAL (SELECT count(*) AS n, min(a.applied_at) AS since, (array_agg(a.apply_held ORDER BY a.applied_at, a.sub))[1] AS held
 			FROM contract_accounts a JOIN platform_identities pi ON pi.sub = a.sub WHERE `+accountPendingSQL+`) p
@@ -700,7 +698,7 @@ func applyStatusTx(ctx context.Context, tx pgx.Tx, out *ContractStatus) error {
 				min(opened_at) FILTER (WHERE closed_at IS NULL) AS since
 			FROM contract_holds) h`).Scan(&out.ApplyReadGeneration, &out.ApplyReadAt, &out.ApplyReadBy,
 		&out.ApplyPending, &out.ApplyPendingSince, &held, &out.ApplyWorkspaces,
-		&out.HoldsOpen, &out.HoldsUntold, &out.HoldsSince, &out.TeamsSuspended, &out.ClosingsSeen); err != nil {
+		&out.HoldsOpen, &out.HoldsUntold, &out.HoldsSince, &out.TeamsSuspended); err != nil {
 		return err
 	}
 	if out.ApplyPending > 0 {

@@ -521,7 +521,7 @@ func TestWayBackSaysWhatStays(t *testing.T) {
 	w.enforce(t)
 	commands(t, 0, "mode observe", "\nwhat enforce already did stays: 2 accounts disabled, 3 workspaces suspended, 1 removals held (whatserverd contract holds)\n")
 	w.enforce(t)
-	execSQL(t, w.pool, `ALTER TABLE contract_closings RENAME TO contract_closings_away`)
+	execSQL(t, w.pool, `ALTER TABLE contract_holds RENAME TO contract_holds_away`)
 	if out := commands(t, 0, "mode observe"); out != "contract mode: enforce -> observe\n"+
 		"refusals lift within 5 seconds; nothing more is applied\n"+
 		"tell the platform: it stops invitations and names each removal, made here by command\n" {

@@ -27,8 +27,13 @@ import (
 // statusRun is contract status --check's findings and exit status.
 func statusRun(t *testing.T, c *store.Contract, cfg config.Contract) (string, []string, int) {
 	t.Helper()
+	return statusWith(t, c, cfg, closingTools{})
+}
+
+func statusWith(t *testing.T, c *store.Contract, cfg config.Contract, tools closingTools) (string, []string, int) {
+	t.Helper()
 	var out bytes.Buffer
-	err := contractStatus(context.Background(), c, cfg, true, &out)
+	err := contractStatus(context.Background(), c, cfg, tools, true, &out)
 	code := 0
 	var exit exitError
 	switch {
@@ -736,7 +741,7 @@ func TestStatusNamesHoldsAndKeptServices(t *testing.T) {
 	w.quiet(t)
 	out := w.finds(t, "observing, with no hold", config.Contract{})
 	for _, line := range []string{"apply: no dry run read", "holds: 0 open; 0 not told to the platform", "kept services: 0",
-		"suspended by a document: 0 accounts, 0 teams", "closings seen: 0"} {
+		"suspended by a document: 0 accounts, 0 teams", "closings: 0 open (0 not confirmed, 0 waiting for approval, 0 approved), 0 forgotten and not unsubscribed, 0 cancelled"} {
 		if !strings.Contains(out, line+"\n") {
 			t.Fatalf("no %q in:\n%s", line, out)
 		}
@@ -776,7 +781,7 @@ func TestStatusNamesHoldsAndKeptServices(t *testing.T) {
 		"kept services: 1\n",
 		"  service workspace=" + w.team.String() + " user=" + kept.user.String() + " since ",
 		"suspended by a document: 1 accounts, 1 teams\n",
-		"closings seen: 1\n",
+		"closings: 1 open (1 not confirmed, 0 waiting for approval, 0 approved), 0 forgotten and not unsubscribed, 0 cancelled\n",
 	} {
 		if !strings.Contains(out, line) {
 			t.Fatalf("no %q in:\n%s", line, out)

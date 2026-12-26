@@ -464,6 +464,26 @@ func (c *Contract) SnapshotsDirty(ctx context.Context, ids []uuid.UUID, all bool
 	})
 }
 
+// SnapshotNow makes one recorded workspace's snapshot due now, whatever the
+// sender is at: it stamps one due already too, so that a snapshot measured
+// before is followed by another (SnapshotSent's Again), and a workspace
+// backing off gets a try at once. It returns that time. ErrNotFound for a
+// workspace no document recorded; a parked one stays parked, and parked is
+// since when.
+func (c *Contract) SnapshotNow(ctx context.Context, workspace uuid.UUID) (at time.Time, parked *time.Time, err error) {
+	err = pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT parked_at FROM contract_workspaces WHERE workspace_id = $1 FOR UPDATE`, workspace).Scan(&parked); err != nil || parked != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `UPDATE contract_workspaces SET snapshot_due_at = clock_timestamp() WHERE workspace_id = $1 RETURNING snapshot_due_at`,
+			workspace).Scan(&at)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return at, parked, err
+}
+
 // ContractSnapshotOutcome is what became of a snapshot sent.
 type ContractSnapshotOutcome int
 

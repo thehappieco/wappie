@@ -60,14 +60,20 @@ func age(now time.Time, t *time.Time) string {
 	return fmt.Sprintf("%ds ago", int(d.Seconds()))
 }
 
-// holdsArgs is contract holds [-all] | told H | lift H | release H.
+// holdsArgs is contract holds [-all] [-sub S] | told H | lift H | release H.
 func holdsArgs(args []string) (contractRun, error) {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		var all *bool
-		if err := operatorArgs("holds", args, func(fs *flag.FlagSet) { all = fs.Bool("all", false, "the ended holds too") }); err != nil {
+		var sub *uuid.UUID
+		if err := operatorArgs("holds", args, func(fs *flag.FlagSet) {
+			all = fs.Bool("all", false, "the ended holds too")
+			sub = idFlag(fs, "sub", "one person's only")
+		}); err != nil {
 			return nil, err
 		}
-		return bounded(func(ctx context.Context, c *store.Contract, out io.Writer) error { return listHolds(ctx, c, *all, out) }), nil
+		return bounded(func(ctx context.Context, c *store.Contract, out io.Writer) error {
+			return listHolds(ctx, c, *sub, *all, out)
+		}), nil
 	}
 	name := "holds " + args[0]
 	if !slices.Contains([]string{"told", "lift", "release"}, args[0]) {
@@ -112,11 +118,21 @@ func holdsArgs(args []string) (contractRun, error) {
 
 // listHolds prints the open holds, or all of them, the oldest first, each
 // with its numbers, and after them what the documents cannot tell of an open
-// one.
-func listHolds(ctx context.Context, c *store.Contract, all bool, out io.Writer) error {
+// one. With sub they are that person's alone, and that there is no open one
+// is said, with the mode when it is one that holds nothing.
+func listHolds(ctx context.Context, c *store.Contract, sub uuid.UUID, all bool, out io.Writer) error {
 	holds, err := c.Holds(ctx, !all)
 	if err != nil {
 		return err
+	}
+	mode := store.ContractEnforce
+	if sub != uuid.Nil {
+		holds = slices.DeleteFunc(holds, func(h store.Hold) bool { return h.Sub != sub })
+		state, err := c.State(ctx)
+		if err != nil {
+			return err
+		}
+		mode = state.Mode
 	}
 	subs := make([]uuid.UUID, 0, len(holds)+1)
 	for _, h := range holds {
@@ -161,6 +177,11 @@ func listHolds(ctx context.Context, c *store.Contract, all bool, out io.Writer) 
 	}
 	if open {
 		w.f("%s", mailer.HoldRemovedAnyway)
+	} else if sub != uuid.Nil {
+		w.f("no open hold for sub %s", sub)
+	}
+	if mode != store.ContractEnforce {
+		w.f("the mode is %s: no document is applied, so none holds a removal", mode)
 	}
 	return w.err
 }

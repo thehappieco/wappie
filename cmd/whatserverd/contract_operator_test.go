@@ -220,6 +220,15 @@ type opTeam struct {
 // put stores p's next document, as an answer of the platform.
 func (w *opWorld) put(t *testing.T, p opPerson, status string, disabled *time.Time, teams ...opTeam) {
 	t.Helper()
+	w.next(t, p, status, disabled, teams...)
+	if out := w.answer(t, w.last[p.sub]); out != store.ContractDocStored {
+		t.Fatalf("the document of %s was %s", p.sub, out)
+	}
+}
+
+// next is p's next document at the platform, which has not come yet.
+func (w *opWorld) next(t *testing.T, p opPerson, status string, disabled *time.Time, teams ...opTeam) {
+	t.Helper()
 	w.ver[p.sub]++
 	d := store.ContractDoc{Sub: p.sub, Generation: w.gen, Version: w.ver[p.sub], Status: status, DisabledAt: disabled}
 	raw := []map[string]any{}
@@ -242,9 +251,6 @@ func (w *opWorld) put(t *testing.T, p opPerson, status string, disabled *time.Ti
 		t.Fatal(err)
 	}
 	w.last[p.sub] = d
-	if out := w.answer(t, d); out != store.ContractDocStored {
-		t.Fatalf("the document of %s was %s", p.sub, out)
-	}
 }
 
 func (w *opWorld) answer(t *testing.T, d store.ContractDoc) store.ContractDocOutcome {
