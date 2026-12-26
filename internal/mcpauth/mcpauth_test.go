@@ -1099,6 +1099,13 @@ func TestRelayClient(t *testing.T) {
 	if err := relay.Bundle(ctx, "x", mcpauth.BundleRelay{ConnectionID: "x"}); !errors.Is(err, mcpauth.ErrReaderRefused) || !strings.Contains(err.Error(), "already_answered") {
 		t.Fatalf("409: %v", err)
 	}
+	// What is no code never gets into an error, which the log prints.
+	for _, code := range []string{"see you at eight, Maria", "5511999998888", "Already_answered", ""} {
+		status, body = http.StatusConflict, `{"code":"`+code+`"}`
+		if err := relay.Bundle(ctx, "x", mcpauth.BundleRelay{ConnectionID: "x"}); err == nil || err.Error() != "mcpauth: the reader refused the relay: unspecified" {
+			t.Fatalf("409 with code %q: %v", code, err)
+		}
+	}
 	status, body = http.StatusNotFound, ``
 	if err := relay.Revoke(ctx, "x"); err != nil {
 		t.Fatalf("a revoke the reader does not know is not an error: %v", err)

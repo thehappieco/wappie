@@ -122,7 +122,7 @@ func (c *SignedRelay) AIJob(ctx context.Context, in AIJobRequest) (AIJobStarted,
 			RetryAfter int    `json:"retry_after_s"`
 			Limit      string `json:"limit"`
 		}
-		if json.Unmarshal(body, &refusal) != nil || refusal.Code == "" {
+		if json.Unmarshal(body, &refusal) != nil || !codePattern.MatchString(refusal.Code) {
 			refusal.Code = "unspecified"
 		}
 		return AIJobStarted{}, &AIJobError{Status: status, Code: refusal.Code, RetryAfter: refusal.RetryAfter, Limit: budgetLimit(refusal.Code, refusal.Limit)}
