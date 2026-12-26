@@ -284,6 +284,7 @@ func (s *session) handleGroupLeave(ctx context.Context, f Frame) {
 		s.replyError(f.ReqID, ErrCodeConflict, err.Error())
 		return
 	}
+	s.srv.cfg.Router.GroupChanging(t.deviceID, t.chat)
 	if s.srv.cfg.Groups != nil {
 		identity := t.device.Identity()
 		for _, participant := range info.Participants {

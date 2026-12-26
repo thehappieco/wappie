@@ -22,6 +22,9 @@ type serveOptions struct {
 	maintenance bool
 	// allow names the declared change's writes, from maintenanceWrites.
 	allow []string
+	// nameSteps replace what a normal start does for names and groups once
+	// it listens (refreshNames); only the tests set them.
+	nameSteps []nameStep
 }
 
 // parseServe reads serve's flags. Anything it does not know is a usage

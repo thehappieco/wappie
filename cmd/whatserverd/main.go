@@ -253,6 +253,8 @@ type app struct {
 	purgeTurn atomic.Uint64
 	// compacted is when this process last compacted the ledger.
 	compacted time.Time
+	// ownNameSteps replace refreshNames' steps: a test's, from serveOptions.
+	ownNameSteps []nameStep
 	// contract is the client of the platform's product contract, and
 	// secrets loads its secret; both nil unless a transport is configured
 	// (WS_CONTRACT_SOCKET).
@@ -706,6 +708,7 @@ func runServe(ctx context.Context, hup <-chan os.Signal, opts serveOptions, list
 		return err
 	}
 	defer closeAll()
+	a.ownNameSteps = opts.nameSteps
 	// Before the "starting" line, which the deploy watches for, and never a
 	// reason not to start: the export is at least once, so nothing is lost
 	// while the file cannot be written, and a refusal would crash-loop the
@@ -912,17 +915,6 @@ func (a *app) begin(ctx context.Context) error {
 	// device receiving anything at all for the length of a bootstrap.
 	a.spawn(ctx, "history worker", a.router.RunHistory)
 
-	// Names whatsmeow already has, moved somewhere sealed. Runs before the
-	// avatar worker so the pictures land on rows that mean something.
-	a.started = append(a.started, "contact import", "group sync", "group identities")
-	a.importContacts(ctx)
-	a.syncGroups(ctx)
-	a.seedGroupIdentities(ctx)
-
-	// Profile pictures. Paced on purpose: each question is a query over the
-	// same socket that carries messages.
-	a.spawn(ctx, "avatar worker", a.avatars.Run)
-
 	// Retention windows and housekeeping, once an hour. Nothing here runs
 	// for a tenant that has not asked for it.
 	a.spawn(ctx, "janitor", a.maintain)
@@ -931,18 +923,63 @@ func (a *app) begin(ctx context.Context) error {
 	// than in SQL keeps a single implementation of the derivation: a mismatch
 	// between a Go version and a SQL version would be silent, and would only
 	// surface as names that refuse to open.
-	// Names before pictures: a group sender addressed by LID matches no contact
-	// until this runs, and everything downstream shows them as a stranger.
-	a.started = append(a.started, "phone number backfill", "chat identity backfill")
-	if err := a.linkPhoneNumbers(ctx); err != nil {
-		return err
-	}
-
+	a.started = append(a.started, "chat identity backfill")
 	if err := a.backfillChatIdentities(ctx); err != nil {
 		return err
 	}
 
+	// Beside the listener, not before it: over a minute for one busy number,
+	// and nobody could connect for all of it, although the names and groups of
+	// the last start are in the archive already.
+	a.spawn(ctx, "names and groups", a.refreshNames)
 	return nil
+}
+
+// refreshNames copies what WhatsApp knows of people and groups into the
+// archive, then keeps asking for their pictures: the names first, so that the
+// pictures land on rows that mean something, and one step after the other, as
+// each reads what the one before it wrote. Every step is idempotent and logs
+// its own failures, so a stop in the middle leaves the rest to the next start.
+func (a *app) refreshNames(ctx context.Context) {
+	began := time.Now()
+	for _, step := range a.nameSteps() {
+		if ctx.Err() != nil {
+			return
+		}
+		step.run(ctx)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	// The line a deploy waits for before it compares contacts and groups.
+	a.log.Info("names and groups are up to date", "took_ms", time.Since(began).Milliseconds())
+
+	// Profile pictures. Paced on purpose: each question is a query over the
+	// same socket that carries messages.
+	a.avatars.Run(ctx)
+}
+
+// nameStep is one of refreshNames' steps.
+type nameStep struct {
+	name string
+	run  func(context.Context)
+}
+
+// nameSteps are refreshNames' steps, in their order.
+func (a *app) nameSteps() []nameStep {
+	if a.ownNameSteps != nil {
+		return a.ownNameSteps
+	}
+	return []nameStep{
+		{"contact import", a.importContacts},
+		{"group sync", a.syncGroups},
+		{"group identities", a.seedGroupIdentities},
+		// Names before pictures: a group sender addressed by LID matches no
+		// contact until this runs, and everything downstream shows them as a
+		// stranger. After the groups, whose answer teaches whatsmeow the
+		// pairs this reads.
+		{"phone number backfill", a.linkPhoneNumbers},
+	}
 }
 
 // spawn runs run in a goroutine of its own, named in a.started.

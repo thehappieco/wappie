@@ -39,6 +39,7 @@ func (r *Router) handleJoinedGroup(ctx context.Context, deviceID string, evt *ev
 	if err != nil {
 		return
 	}
+	r.GroupChanging(device, evt.JID)
 	r.recordGroup(ctx, info.TenantID, device, evt.JID,
 		evt.GroupName, &evt.GroupEphemeral, evt.GroupCreated,
 		audienceOf(&evt.GroupInfo))
@@ -107,7 +108,8 @@ func (r *Router) recordGroup(ctx context.Context, tenant, device uuid.UUID,
 	r.EnsureIdentity(ctx, tenant, device, chat)
 }
 
-// SyncGroups records every group this device is in.
+// SyncGroups records groups just read from WhatsApp. A pass over all of a
+// device's groups, whose answer ages while it is written, is a GroupSync.
 //
 // Two symptoms, one cause, and both were reported from the field: groups whose
 // name never appeared, and groups joined without a message that were not in the
@@ -131,15 +133,23 @@ func (r *Router) SyncGroups(ctx context.Context, tenant, device uuid.UUID,
 		if g == nil || g.JID.IsEmpty() {
 			continue
 		}
-		r.recordGroup(ctx, tenant, device, g.JID, g.GroupName, &g.GroupEphemeral,
-			g.GroupCreated, audienceOf(g))
-		if err := r.SnapshotGroup(ctx, tenant, device, g); err != nil {
-			r.log.Debug("could not snapshot a group", "chat", g.JID, "error", err)
-			continue
+		r.GroupChanging(device, g.JID)
+		if r.syncGroup(ctx, tenant, device, g) {
+			n++
 		}
-		n++
 	}
 	return n
+}
+
+// syncGroup records one group whole, and says whether its members were stored.
+func (r *Router) syncGroup(ctx context.Context, tenant, device uuid.UUID, g *types.GroupInfo) bool {
+	r.recordGroup(ctx, tenant, device, g.JID, g.GroupName, &g.GroupEphemeral,
+		g.GroupCreated, audienceOf(g))
+	if err := r.SnapshotGroup(ctx, tenant, device, g); err != nil {
+		r.log.Debug("could not snapshot a group", "chat", g.JID, "error", err)
+		return false
+	}
+	return true
 }
 
 // audienceOf is how many people are in a group.
@@ -182,6 +192,7 @@ func (r *Router) handleGroupInfo(ctx context.Context, deviceID string, evt *even
 	if err != nil {
 		return
 	}
+	r.GroupChanging(device, evt.JID)
 	chat := evt.JID.ToNonAD().String()
 
 	actor := domain.Address{}
