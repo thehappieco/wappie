@@ -124,6 +124,13 @@ func TestContractTimingsMatchTheDocs(t *testing.T) {
 		"relink session": spoken(wa.RelinkWindow),
 		"QR ahead":       spoken(numberacts.PairingAheadMax),
 		"pairing hold":   spoken(kc.PairingHold),
+		// The closings of accounts (closings.go).
+		"closings every":      spoken(closingEvery),
+		"closing ask":         spoken(closingAskIdle),
+		"closing step ask":    spoken(closingAskEvery),
+		"closing ask backoff": spoken(closingAskMax),
+		"closing end":         span(closingEndMin, closingEndMax),
+		"closing files":       spoken(closingFilesWait),
 	}
 	for name, want := range ours {
 		if got := rows[name]; got != want {

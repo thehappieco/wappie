@@ -2101,7 +2101,8 @@ clean until its bounds pass:
   `result_parked`, `person_invalid`, and the entitlements part's
   `ent_feed_silent`, `ent_reset_loop`, `ent_ack_failing`,
   `ent_enforce_in_e0`, `usage_mismatch`, `usage_invalid`, and slice 19's
-  `trial_key`, `event_record`, and the apply's `apply_failed`;
+  `trial_key`, `event_record`, the apply's `apply_failed`, and the closings'
+  `closing_contradicted`;
 - `the mode is <mode>, and WS_CONTRACT_EXPECTED_MODE says <mode>`, at once,
   when the database's mode is the lower: a restored copy from before a
   switch, or a way back that `WS_CONTRACT_EXPECTED_MODE` was not told of;
@@ -2295,7 +2296,15 @@ not recorded, comes at each pass until an operator looks: "contract apply: an
 open closing names another workspace, with deleted numbers: it is not
 replaced" (`personal_mismatch`). So does "contract closing: the database
 refuses to forget the person; nothing is written" (its `sqlstate`, `table` and
-`constraint`), once a closing's last step runs. A failure's `class` is `busy`, `timeout`,
+`constraint`), once a closing's last step runs. The other ERRORs of the
+closings come once for as long as they stay: "contract closing: the platform
+does not say again that the account is closed; nothing goes on"
+(`closing_contradicted`, recorded) and "contract closing: the look for the
+person in every workspace took too long; they are not forgotten". Every other
+step that does not go on is WARN "contract closing: a step does not go on; it
+is tried again", once too: its `class` is one of a failure's, or `files` (the
+bucket could not be read), `unsettled`, `mismatch`, `active` or
+`numbers_left`. A failure's `class` is `busy`, `timeout`,
 `sqlstate_` and the code, or `other`, never its message. A refused sign-in is
 WARN "contract: sign-in refused" (`reason` `account_disabled`,
 `account_closed`, `stale`, `not_applied` or `unread`).
@@ -2434,10 +2443,10 @@ operator's command waits 5 seconds for a lock.
   invitation is.
 - **`closed`** suspends the person, takes them out of every team, with
   their saved AI keys there, a [held removal's](#held-removals) too, and
-  records the closing once (`contract_closings`). What goes on from there
-  is [an operator's](#closing-an-account); in this release their personal
-  workspace, its numbers and saved AI keys, and the person stay by
-  themselves. The record of a closing that ended is kept for
+  records the closing once (`contract_closings`). Their personal workspace,
+  its numbers and saved AI keys, and the person go by
+  [a closing's steps](#closing-an-account), and only once an operator
+  approved it. The record of a closing that ended is kept for
   13 months. While the record stands, no number of that
   workspace is purged, logged out or recovered, one deleted before the
   closing included, until an operator approves it.
@@ -2717,6 +2726,33 @@ it was. Ids, counts and times only: never a name, an address or a phone
 number. They need the database, and `approve` the running server and a new
 answer of the platform too.
 
+At `enforce` the leader takes each closing as far as it goes by itself, one
+step at a time, in a loop of its own that no suspension waits for. Every step
+reads everything again, refuses with nothing written, and is tried again:
+
+1. it asks the platform about the person: at once, every 5 minutes while a
+   step waits for the answer and every 30 minutes otherwise, less often, up to
+   an hour, while no document comes. No step goes on without a signed answer
+   under 5 minutes old that the account is closed, or before the stored
+   document is wholly applied;
+2. it deletes the person's numbers, one by one, each held back: no date
+   purges it. Then the closing is confirmed, and waits for an operator;
+3. once it is approved, the janitor purges the numbers from the closing's
+   date on;
+4. with no number left, it takes what is left of the person out of each other
+   workspace, looks at the bucket, asks the platform one last time, and
+   deletes the personal workspace and the account. A file under the
+   workspace's prefix that no row names, or a bucket that could not be read,
+   keeps them: nothing is ever deleted by its prefix, and an operator decides
+   on such a file. What keeps the person is logged once, and it is tried again
+   after 5 minutes, then less often, up to every 30;
+5. the [sweep](#sign-in-the-round-and-the-sweep) unsubscribes them. A late sign-in of theirs is
+   refused and subscribes us to them again, until the next sweep.
+
+An answer that the account is not closed, while the stored document says it
+is, is an ERROR (`closing_contradicted`), and nothing goes on. A maintenance
+start moves no closing, and neither does `observe`.
+
 A closing stands at one of these:
 
 | State | What it is |
@@ -2787,9 +2823,6 @@ A closing stands at one of these:
 
 ### Not in this release
 
-- the steps of a closing between an operator's: the ask that confirms one,
-  the deletion of its numbers, and what deletes the account once they are
-  purged. Without them a closing stays `seen`, and nothing of it is deleted;
 - the reconciliation of the pilot's team and the retirement of the teams no
   document names.
 
@@ -2818,6 +2851,12 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | round | 1 minute | how often a round that is done is asked again |
 | apply every | 1 minute | how often the leader looks for documents not applied, beside what wakes it at once |
 | apply late | 10 minutes | how long one apply may keep failing before its ERROR |
+| closings every | 1 minute | how often the leader looks at the open closings |
+| closing ask | 30 minutes | between two asks about a closing with no step to take |
+| closing step ask | 5 minutes | the same while a step waits for the answer |
+| closing ask backoff | 1 hour | the longest wait after asks about a closing that got no document, each twice the one before |
+| closing end | 5 minutes to 30 minutes | between two tries to delete a person that the same things keep |
+| closing files | 3 minutes | one look at the bucket before a person is deleted |
 | orphan sweep | 1 hour | how often the pass sweeps the orphan service accounts, beside the leader's start |
 | leader retry | 30 seconds | how often a process that does not lead tries the lock |
 | heartbeat | 10 seconds | how often the lock's connection is checked |

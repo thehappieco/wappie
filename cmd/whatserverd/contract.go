@@ -112,9 +112,21 @@ func (a *app) startContract(ctx context.Context, hup <-chan os.Signal) {
 	// leader's work writes. Sign-in still asks the contract through the
 	// transport.
 	if a.members != nil && a.maintenance == nil {
-		a.leader = &membership.Leader{Members: a.members, Pool: a.pools.API, Log: a.log, Settings: a.settingsConfig()}
+		a.leader = &membership.Leader{Members: a.members, Pool: a.pools.API, Log: a.log, Settings: a.settingsConfig(),
+			Closings: a.closingsConfig()}
 		go a.leader.Run(ctx)
 	}
+}
+
+// closingsConfig is what the leader's closings use of this process: the
+// bucket and the deletion ledger.
+func (a *app) closingsConfig() membership.ClosingsConfig {
+	cfg := membership.ClosingsConfig{Ledger: a.exportLedger}
+	// Never a typed nil: with no bucket nobody's files are known.
+	if a.blob.Configured() {
+		cfg.Files = a.blob
+	}
+	return cfg
 }
 
 // logContractStart logs the contract's start line: the mode the database

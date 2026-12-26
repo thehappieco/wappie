@@ -606,12 +606,13 @@ type ClosingEnd struct {
 // (closingLook), and one that runs out of time is ErrClosingLook.
 func (c *Contract) ForgetClosing(ctx context.Context, sub uuid.UUID, files *ClosingFiles) (ClosingEnd, error) {
 	var out ClosingEnd
+	var emptied bool
 	var look *closingLook
 	err := c.applyAfterTx(ctx, applyLockTimeout, false, func(ctx context.Context, tx pgx.Tx) (err error) {
 		look, err = closingLookTx(ctx, tx, sub)
 		return err
 	}, func(ctx context.Context, tx pgx.Tx, st applyState) error {
-		out = ClosingEnd{}
+		out, emptied = ClosingEnd{}, false
 		s, err := closingStepTx(ctx, tx, st, sub)
 		if err != nil {
 			return err
@@ -639,7 +640,7 @@ func (c *Contract) ForgetClosing(ctx context.Context, sub uuid.UUID, files *Clos
 			return err
 		}
 		if held {
-			out.Scrubbed = true
+			out.Scrubbed, emptied = true, true
 			return s.scrubTx(ctx, tx)
 		}
 		out.Forgotten = true
@@ -659,7 +660,7 @@ func (c *Contract) ForgetClosing(ctx context.Context, sub uuid.UUID, files *Clos
 	switch {
 	case out.Forgotten:
 		obs.LoggerFrom(ctx).Info("contract closing: the person is forgotten", "sub", sub)
-	case out.Scrubbed:
+	case emptied:
 		obs.LoggerFrom(ctx).Info("contract closing: only the account is left, for an open hold", "sub", sub)
 	}
 	return out, nil

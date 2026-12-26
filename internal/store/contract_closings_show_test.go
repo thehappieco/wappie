@@ -405,3 +405,78 @@ func TestRetainClosings(t *testing.T) {
 		t.Fatalf("%d acts, %v", acts, err)
 	}
 }
+
+// What the leader's loop reads of the open closings, at each step: whether
+// an answer still serves, the date passed, a number got loose, and the
+// platform keeps the closing no more. A look writes nothing.
+func TestOpenClosings(t *testing.T) {
+	ctx := context.Background()
+	w := newHeldWorld(t)
+	p := w.p
+	w.number(t, p.personal)
+	is := func(when string, want store.OpenClosing) {
+		t.Helper()
+		sum := w.checksum(t)
+		open, err := w.c.OpenClosings(context.Background())
+		if err != nil || len(open) != 1 || open[0].Sub != p.sub {
+			t.Fatalf("%s: %+v %v", when, open, err)
+		}
+		o := open[0]
+		if o.Fresh != want.Fresh || o.Due != want.Due || o.Loose != want.Loose || o.Outlived != want.Outlived || o.Live != want.Live || o.Numbers != want.Numbers {
+			t.Fatalf("%s: fresh %v due %v loose %d outlived %v live %d numbers %d", when, o.Fresh, o.Due, o.Loose, o.Outlived, o.Live, o.Numbers)
+		}
+		if w.checksum(t) != sum {
+			t.Fatal("a look wrote")
+		}
+	}
+	none := func(when string) {
+		t.Helper()
+		if open, err := w.c.OpenClosings(context.Background()); err != nil || len(open) != 0 {
+			t.Fatalf("%s: %+v %v", when, open, err)
+		}
+	}
+	none("with no closing")
+	w.put(t, p, docSpec{status: "closed"})
+	none("a closed document not applied")
+	w.closes(t, p)
+	is("seen, with the document alone", store.OpenClosing{ClosingRow: store.ClosingRow{Live: 1}})
+	w.answers(t, p)
+	is("answered", store.OpenClosing{ClosingRow: store.ClosingRow{Live: 1}, Fresh: true})
+	w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - interval '1 hour' WHERE sub = $1`, p.sub)
+	w.exec(t, `UPDATE contract_accounts SET answer_at = answer_at - interval '5 minutes' WHERE sub = $1`, p.sub)
+	is("an answer 5 minutes old", store.OpenClosing{ClosingRow: store.ClosingRow{Live: 1}})
+	w.answers(t, p)
+	w.exec(t, `UPDATE contract_accounts SET answer_agrees = false WHERE sub = $1`, p.sub)
+	is("an answer that says something else", store.OpenClosing{ClosingRow: store.ClosingRow{Live: 1}})
+	w.answers(t, p)
+	w.clears(t, p)
+	if _, err := w.c.ConfirmClosing(ctx, p.sub); err != nil {
+		t.Fatal(err)
+	}
+	is("confirmed", store.OpenClosing{ClosingRow: store.ClosingRow{Numbers: 1}, Fresh: true})
+	w.in(t, p.personal, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE devices SET purge_after = clock_timestamp() + interval '1 day' WHERE deleted_at IS NOT NULL`)
+		return err
+	})
+	is("a number on a date", store.OpenClosing{ClosingRow: store.ClosingRow{Numbers: 1}, Fresh: true, Loose: 1})
+	if _, err := w.c.ExcludeClosingNumber(ctx, p.sub); err != nil {
+		t.Fatal(err)
+	}
+	w.approved(t, p, false)
+	is("approved, before its date", store.OpenClosing{ClosingRow: store.ClosingRow{Numbers: 1}, Fresh: true, Loose: 1})
+	if _, _, err := w.c.ApproveClosing(ctx, p.sub, store.ClosingApproval{By: "ana", Numbers: 1, Now: true}); err != nil {
+		t.Fatal(err)
+	}
+	is("its date passed", store.OpenClosing{ClosingRow: store.ClosingRow{Numbers: 1}, Fresh: true, Loose: 1, Due: true})
+	w.cancels(t, p)
+	none("cancelled")
+
+	w, _, _ = scrubbed(t, nil)
+	p = w.p
+	is("held", store.OpenClosing{Fresh: true, Due: true})
+	if err := w.c.Unfollowed(ctx, p.sub); err != nil {
+		t.Fatal(err)
+	}
+	w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - interval '14 months'`)
+	is("over 13 months", store.OpenClosing{Due: true, Outlived: true})
+}

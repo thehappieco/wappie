@@ -108,6 +108,8 @@ type Leader struct {
 	Entitlements EntitlementsConfig
 	// Trial is the trial key's (trialkey.go).
 	Trial TrialTimings
+	// Closings is what the closings of accounts need (closings.go).
+	Closings ClosingsConfig
 
 	// ours, set by tests only, tells the dirty and due notices this
 	// installation's sessions sent from any other's: every test schema
@@ -262,6 +264,7 @@ func (l *Leader) lead(held *pg.Held, wake <-chan string) (lost bool) {
 	wg.Go(func() { f.run(ctx) })
 	wg.Go(func() { l.rounds(ctx, f.round) })
 	wg.Go(func() { l.applies(ctx) })
+	wg.Go(func() { l.closings(ctx) })
 	wg.Go(func() { snaps.run(ctx) })
 	wg.Go(func() { events.run(ctx) })
 	wg.Go(func() { trial.run(ctx) })

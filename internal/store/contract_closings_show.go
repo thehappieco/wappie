@@ -160,6 +160,63 @@ func (c *Contract) Closings(ctx context.Context, all bool) (ClosingList, error) 
 	return out, err
 }
 
+// OpenClosing is an open closing as the leader's loop takes it: what it
+// stands at, on the database's clock.
+type OpenClosing struct {
+	ClosingRow
+	// Loose are the numbers the closing deleted that are not at the hold
+	// date, which only its approval takes them from.
+	Loose int
+	// Fresh: the platform's last answer still lets a step go on.
+	Fresh bool
+	// Due: it is approved and its date passed.
+	Due bool
+	// Outlived: the platform keeps this closing no more, and the answer that
+	// confirmed it stands (outlivedTx).
+	Outlived bool
+}
+
+// OpenClosings lists them, the first seen first. It decides nothing: each
+// step reads everything again under its locks.
+func (c *Contract) OpenClosings(ctx context.Context) ([]OpenClosing, error) {
+	var out []OpenClosing
+	err := readOnly(ctx, c, func(tx pgx.Tx) error {
+		rows, err := closingRowsTx(ctx, tx, nil)
+		if err != nil {
+			return err
+		}
+		var now time.Time
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+			return err
+		}
+		for _, r := range rows {
+			if r.State == ClosingNotRecorded || !r.Open() {
+				continue
+			}
+			o := OpenClosing{ClosingRow: r,
+				Fresh: r.StoredClosed && r.Agrees && r.AnsweredAt != nil && r.AnsweredAt.After(r.SeenAt) && now.Sub(*r.AnsweredAt) < HoldAnswerFor,
+				Due:   r.ApprovedAt != nil && r.PurgeDueAt != nil && !r.PurgeDueAt.After(now)}
+			if r.Workspace != nil {
+				n, err := closingCountsTx(ctx, tx, *r.Workspace)
+				if err != nil {
+					return err
+				}
+				o.Loose = n.Loose
+			}
+			if r.State == ClosingHeld {
+				a, err := outlivedTx(ctx, tx, r.Sub)
+				if err != nil {
+					return err
+				}
+				o.Outlived = a != nil
+			}
+			out = append(out, o)
+		}
+		return nil
+	})
+	return out, err
+}
+
 func heldNumbersTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) (HeldNumbers, error) {
 	h := HeldNumbers{Workspace: workspace}
 	if err := scope(ctx, tx, workspace, uuid.Nil); err != nil {

@@ -74,6 +74,10 @@ const (
 	// record, that no apply at enforce could apply for ten minutes, or the
 	// pass itself that could not go on for as long.
 	ContractErrorApplyFailed = "apply_failed"
+	// ContractErrorClosingContradicted: the platform answered about a
+	// closing's account that it is not closed, or not as the stored document
+	// says it.
+	ContractErrorClosingContradicted = "closing_contradicted"
 	// ContractErrorSnapshotParked: a workspace's snapshot parked, after a
 	// day of not_found or on an invalid_request; ContractErrorSnapshotInvalid:
 	// one Wappie would not send (over README 8's limits, or not valid).
