@@ -456,9 +456,7 @@ func (c *SignedRelay) doWith(ctx context.Context, client *http.Client, method, p
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		// The error carries the URL, which is the reader's public host;
-		// the signature is a header and is not part of it.
-		return 0, nil, fmt.Errorf("%w: %w", ErrReaderUnavailable, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrReaderUnavailable, withoutURL(err))
 	}
 	defer func() {
 		//nolint:errcheck // the body is drained; a close error changes nothing

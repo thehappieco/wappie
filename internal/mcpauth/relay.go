@@ -226,15 +226,23 @@ func (c *Relay) do(ctx context.Context, method, path string, body any) (int, []b
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		// The error carries the URL, which is loopback and secret-free;
-		// the bearer header is not part of it.
-		return 0, nil, fmt.Errorf("%w: %w", ErrReaderUnavailable, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrReaderUnavailable, withoutURL(err))
 	}
 	defer func() {
 		//nolint:errcheck // the body is drained; a close error changes nothing
 		_ = resp.Body.Close()
 	}()
 	return readAnswer(resp)
+}
+
+// withoutURL is net/http's error without the URL it names: the path holds a
+// consent request's id, which alone opens that request's description.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }
 
 // readAnswer returns a reader's status and body, bounded. The caller closes

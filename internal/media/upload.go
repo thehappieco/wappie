@@ -15,6 +15,7 @@ import (
 
 	"whatserver2/internal/access"
 	"whatserver2/internal/domain"
+	"whatserver2/internal/obs"
 	"whatserver2/internal/store"
 )
 
@@ -162,7 +163,9 @@ func (h *UploadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, err := client.UploadReader(r.Context(), counted, temp, appInfo)
 	if err != nil {
 		log.Error("upload to WhatsApp failed", "device", dev.ID, "error", err)
-		http.Error(w, "upload failed: "+err.Error(), http.StatusBadGateway)
+		// Redacted as the log is: net/http's error names the upload's URL,
+		// with WhatsApp's token in it.
+		http.Error(w, "upload failed: "+obs.Redact(err.Error()), http.StatusBadGateway)
 		return
 	}
 	if counted.n > h.MaxBytes {

@@ -231,7 +231,7 @@ func contractCheck(args []string, stdout io.Writer, open membership.OpenWrapper)
 		return errors.New("contract check: no transport is configured (WS_CONTRACT_SOCKET)")
 	}
 	cfg.LoadedFile = ""
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	client := newContractClient(cfg, log)
 	secrets := &membership.Secrets{Config: cfg, Client: client, OpenWrapper: open}
 	ctx := context.Background()

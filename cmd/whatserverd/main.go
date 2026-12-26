@@ -11,6 +11,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -54,25 +56,35 @@ import (
 	"whatserver2/internal/wsapi"
 )
 
+// stderr is where this program writes what does not go through its logger. A
+// unit's stderr is its journal, so it is masked as the log is.
+var stderr = obs.Stderr(os.Stderr)
+
 func main() {
-	err := runCommand(os.Args[1:], serve)
+	log.SetOutput(stderr)
+	os.Exit(exitCode(runCommand(os.Args[1:], serve), stderr))
+}
+
+// exitCode prints what a command ended with and returns its exit code.
+func exitCode(err error, stderr io.Writer) int {
 	var usage usageError
 	if errors.As(err, &usage) {
-		fmt.Fprintf(os.Stderr, "%v\n\n%s", err, commandList)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "%v\n\n%s", err, commandList) //nolint:errcheck // nowhere is left to say so
+		return 2
 	}
 	var exit exitError
 	if errors.As(err, &exit) {
 		if exit.err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", exit.err)
+			fmt.Fprintf(stderr, "%v\n", exit.err) //nolint:errcheck // as above
 		}
-		os.Exit(exit.code)
+		return exit.code
 	}
 	if err != nil {
 		// The logger may not exist yet if configuration itself failed.
-		fmt.Fprintf(os.Stderr, "fatal: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "fatal: %v\n", err) //nolint:errcheck // as above
+		return 1
 	}
+	return 0
 }
 
 // commandList is what an unknown command line prints.
@@ -174,7 +186,7 @@ func runCommand(args []string, serve func(serveOptions) error) error {
 	case "backup-alert":
 		return backupAlert(rest, os.Stdout)
 	case "datacheck":
-		return datacheckCommand(rest, os.Stdout, os.Stderr)
+		return datacheckCommand(rest, os.Stdout, stderr)
 	}
 	return usageError{arg: strings.Join(args, " ")}
 }

@@ -240,7 +240,7 @@ func (w *Worker) fail(ctx context.Context, p store.Pending, cause error) {
 		permanent = true
 	}
 	if err := w.cfg.Media.MarkFailed(ctx, p.TenantID, p.MessageUID,
-		cause.Error(), permanent, backoff(p.Attempts)); err != nil {
+		obs.Redact(cause.Error()), permanent, backoff(p.Attempts)); err != nil {
 		w.log.Error("could not record a failed download", "error", err)
 	}
 	status := "failed"
