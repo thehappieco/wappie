@@ -491,8 +491,8 @@ purge then removes its archive and its attachment objects
 
 Logs mask identifiers at every level: a JID keeps its server and last four
 digits, an email its first letter and domain. `WS_LOG_WIRE` puts whatsmeow's own
-protocol trace — message bodies in the clear — into the log, and is refused in
-prod.
+protocol trace — message bodies in the clear — into the log, and is refused
+unless `WS_ENV=dev` is set.
 
 ## What this does not protect against
 

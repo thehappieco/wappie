@@ -1013,8 +1013,8 @@ Profile pictures go through the same door.
 **The wire log is a separate logger, not a level.** whatsmeow's debug output
 is every protocol node in both directions, which is every message in the
 clear. `WS_LOG_LEVEL=debug` used to put that in the log; now debug from
-whatsmeow is dropped unless `WS_LOG_WIRE` asks for it, and prod refuses the
-ask. A log level is a knob somebody turns during an incident.
+whatsmeow is dropped unless `WS_LOG_WIRE` asks for it, and only a server with
+`WS_ENV=dev` set takes the ask. A log level is a knob somebody turns during an incident.
 
 **Identifiers are masked in every log line.** Numbers and JIDs reached the log
 at INFO on boot and on every error path, and the account's email on every

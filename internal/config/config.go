@@ -166,7 +166,7 @@ type Log struct {
 	Format string // json | text
 	// Wire includes whatsmeow's own debug output, which is every protocol
 	// node in both directions — message bodies in the clear. Development
-	// only; Load refuses it in prod, because a log level is a knob somebody
+	// only; Load refuses it unless WS_ENV=dev is set: a log level is a knob somebody
 	// turns during an incident and this one would put everybody's messages
 	// into whatever collects the logs.
 	Wire bool
@@ -309,6 +309,13 @@ func Load() (Config, error) {
 		bad("WS_LOG_FORMAT: want json|text, got %q", cfg.Log.Format)
 	}
 
+	// WS_ENV itself, not env: unset it means dev, and a server that nobody
+	// configured is not one somebody develops on.
+	if cfg.Log.Wire && os.Getenv("WS_ENV") != string(EnvDev) {
+		bad("WS_LOG_WIRE: the WhatsApp wire log carries message plaintext " +
+			"and is allowed only with WS_ENV=dev set")
+	}
+
 	// Production-only guards. These are the settings that are harmless in dev
 	// and dangerous in prod, so they are checked rather than merely defaulted.
 	if env.IsProd() {
@@ -317,10 +324,6 @@ func Load() (Config, error) {
 		}
 		if strings.Contains(cfg.Postgres.DSN, "sslmode=disable") {
 			bad("WS_POSTGRES_DSN: sslmode=disable is not allowed in prod")
-		}
-		if cfg.Log.Wire {
-			bad("WS_LOG_WIRE: the WhatsApp wire log carries message plaintext " +
-				"and is not allowed in prod")
 		}
 		if len(cfg.LoginDecoyKey) == 0 {
 			bad("WS_LOGIN_DECOY_KEY_HEX is required in prod: without it the sign-in " +
