@@ -324,12 +324,17 @@ func TestMCPNoticeWordsFollowThePage(t *testing.T) {
 // that turned text off and on again waits the same way (D10, 7); English
 // uses the typographic apostrophe (D10, 9); and the steps name the console's
 // buttons for what waits. Renew all renews tested connections only, so an
-// untested client's or a token's is sent to its own Renew.
+// untested client's or a token's is sent to its own Renew. The place those
+// buttons are in is the console's Assistants, as its menu names it in each
+// language (the owner, 2026-12-26), and never MCP.
 func TestMCPRenewalWords(t *testing.T) {
 	since := time.Date(2026, 10, 5, 9, 30, 0, 0, time.UTC)
 	buttons := map[string][2]string{
 		"en": {"Renew all", "Renew beside"}, "pt": {"Renovar todas", "Renovar ao lado"}, "es": {"Renovar todas", "Renovar junto a"},
 		"fr": {"Tout renouveler", "Renouveler à côté"}, "de": {"Alle erneuern", "Erneuern"},
+	}
+	place := map[string]string{
+		"en": "the Assistants tab", "pt": "aba Assistentes", "es": "pestaña Asistentes", "fr": "l’onglet Assistants", "de": "Tab Assistenten",
 	}
 	restart := []string{"restart", "reinici", "redémarr", "neu gestartet", "reinicia"}
 	for _, words := range mcpLanguages {
@@ -344,6 +349,9 @@ func TestMCPRenewalWords(t *testing.T) {
 				if strings.Contains(strings.ToLower(text), word) {
 					t.Errorf("%s names a restart: %q", words.lang, text)
 				}
+			}
+			if strings.Contains(text, "MCP") {
+				t.Errorf("%s names MCP to the reader of an e-mail: %q", words.lang, text)
 			}
 			if words.lang == "en" && strings.Contains(text, "'") {
 				t.Errorf("an English text without the typographic apostrophe: %q", text)
@@ -367,6 +375,9 @@ func TestMCPRenewalWords(t *testing.T) {
 			}
 			if model.Steps != tc.want || model.Footer != words.footer {
 				t.Errorf("%s %s = steps %q, footer %q", words.lang, name, model.Steps, model.Footer)
+			}
+			if strings.Count(model.Steps, place[words.lang]) != 1 {
+				t.Errorf("%s %s: does not name the console's %q once: %q", words.lang, name, place[words.lang], model.Steps)
 			}
 			if strings.Contains(model.Steps, buttons[words.lang][0]) != tc.all {
 				t.Errorf("%s %s: Renew all said %v: %q", words.lang, name, !tc.all, model.Steps)
