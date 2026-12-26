@@ -751,8 +751,9 @@ var (
 
 // LiftSuspension makes sub's account active again, whoever disabled it, for
 // the operator by. Nothing that ended comes back. At enforce it is refused
-// while the stored document says disabled or closed (ErrStillSuspended).
-// ErrNotFound for a sub Wappie does not hold.
+// while the stored document says disabled or closed (ErrStillSuspended). An
+// open closing refuses it in every mode (ErrClosingOpen): CancelClosing ends
+// both. ErrNotFound for a sub Wappie does not hold.
 func (c *Contract) LiftSuspension(ctx context.Context, sub uuid.UUID, by string) error {
 	return c.setSuspension(ctx, sub, by, "account_lift", func(st applyState, doc *applyDoc, status, _ string) (string, error) {
 		switch {
@@ -786,6 +787,10 @@ func (c *Contract) setSuspension(ctx context.Context, sub uuid.UUID, by, act str
 		if err != nil {
 			return err
 		}
+		closing, err := closingTx(ctx, tx, sub, true)
+		if err != nil {
+			return err
+		}
 		var user, identity uuid.UUID
 		err = tx.QueryRow(ctx, `SELECT pi.user_id, l.tenant_id FROM platform_identities pi JOIN user_logins l ON l.user_id = pi.user_id
 			WHERE pi.sub = $1`, sub).Scan(&user, &identity)
@@ -804,6 +809,9 @@ func (c *Contract) setSuspension(ctx context.Context, sub uuid.UUID, by, act str
 		var status, disabledBy string
 		if err := tx.QueryRow(ctx, `SELECT status, coalesce(disabled_by, '') FROM users WHERE id = $1 FOR UPDATE`, user).Scan(&status, &disabledBy); err != nil {
 			return err
+		}
+		if act == "account_lift" && status != "active" && closing != nil && closing.Open() && closing.User != nil && *closing.User == user {
+			return ErrClosingOpen
 		}
 		if status, err = decide(st, doc, status, disabledBy); err != nil {
 			return err

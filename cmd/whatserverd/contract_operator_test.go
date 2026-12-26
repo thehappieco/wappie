@@ -662,7 +662,7 @@ func TestOperatorRefusedOverTheDocument(t *testing.T) {
 	w.apply(t, other)
 	w.refuses(t, words("holds lift %s -by ana", w.hold(t)), "the document still removes them")
 	w.refuses(t, words("account lift -sub %s -by ana", w.owner.sub), "still says disabled or closed")
-	w.refuses(t, words("account lift -sub %s -by ana", other.sub), "still says disabled or closed")
+	w.refuses(t, words("account lift -sub %s -by ana", other.sub), "contract closings cancel "+other.sub.String())
 	w.refuses(t, words("team lift -workspace %s -by ana", w.team), "the platform still says closed")
 }
 

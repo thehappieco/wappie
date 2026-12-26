@@ -432,6 +432,7 @@ func accountArgs(args []string) (contractRun, error) {
 		}
 		if err != nil {
 			return refusal("account lift", err, map[error]string{store.ErrNotFound: "no such person",
+				store.ErrClosingOpen:    "their account is closing; contract closings cancel " + sub.String() + " undoes that",
 				store.ErrStillSuspended: "the platform's document still says disabled or closed; go back to observe, or ask the platform"})
 		}
 		w.f("lifted: account sub=%s is active", sub)

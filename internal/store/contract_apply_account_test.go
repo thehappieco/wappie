@@ -1399,10 +1399,10 @@ func TestLiftSuspension(t *testing.T) {
 	if err := w.c.LiftSuspension(ctx, uuid.New(), "ana"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("nobody: %v", err)
 	}
-	for _, status := range []string{"disabled", "closed"} {
+	for status, want := range map[string]error{"disabled": store.ErrStillSuspended, "closed": store.ErrClosingOpen} {
 		w.put(t, p, docSpec{status: status, disabled: &at})
 		w.apply(t, p)
-		if err := w.c.LiftSuspension(ctx, p.sub, "ana"); !errors.Is(err, store.ErrStillSuspended) {
+		if err := w.c.LiftSuspension(ctx, p.sub, "ana"); !errors.Is(err, want) {
 			t.Fatalf("a %s document: %v", status, err)
 		}
 	}

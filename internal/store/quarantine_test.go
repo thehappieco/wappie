@@ -778,6 +778,7 @@ func TestQuarantineScopeHasOneDoor(t *testing.T) {
 	// type for a method).
 	allowed := map[string]bool{
 		"quarantineTx": true, "takeBackTx": true, "closingNumbersTx": true, "closingNumbers.giveBackTx": true, "applyRun.deletedIn": true, "Devices.RecoverCheck": true,
+		"closingCountsTx": true, "holdBackTx": true, "purgeOnTx": true, "cancelUnrecordedTx": true,
 		"Devices.GetExcluded": true, "Devices.ListDeleted": true, "Devices.RecordUnlink": true,
 		"Devices.StillExcluded": true, "Devices.LeftoverSessions": true, "Devices.DueDeletions": true,
 		"PurgeDevice": true, "strandCheckTx": true, "anyExcludedTx": true, "excludedDevicesTx": true,

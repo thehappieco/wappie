@@ -601,16 +601,11 @@ func TestClosingKeepsAStaleRecordWithNumbers(t *testing.T) {
 	}
 }
 
-// A copy of the database from before the closing, with the ledger replayed
-// over it: the numbers are deleted again, by nobody, and an active document
-// brings each back.
-func TestRestoreThenActive(t *testing.T) {
-	w := newApplyWorld(t)
+// restored replays p's deletions over a copy of the database from before
+// them, and before the closing.
+func (w *applyWorld) restored(t *testing.T, p applyPerson) {
+	t.Helper()
 	ctx := context.Background()
-	p := w.person(t)
-	device := w.number(t, p.personal)
-	w.closes(t, p)
-	w.excludes(t, p, device)
 	path := filepath.Join(t.TempDir(), "deletion-ledger.jsonl")
 	if _, err := store.ExportLedger(ctx, w.pool, p.personal, &ledger.File{Path: path}); err != nil {
 		t.Fatal(err)
@@ -627,11 +622,45 @@ func TestRestoreThenActive(t *testing.T) {
 	if _, err := store.ReplayLedger(ctx, w.pool, readLedger(t, path), store.ReplayOptions{SnapshotTime: w.at(t, "-1 day")}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Restored so, the numbers are deleted again, by nobody, and an active
+// document brings each back.
+func TestRestoreThenActive(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	device := w.number(t, p.personal)
+	w.closes(t, p)
+	w.excludes(t, p, device)
+	w.restored(t, p)
 	w.closes(t, p)
 	w.purgeRefused(t, "closed again", p, device, store.ErrClosingWaits)
 	at := w.at(t, "0 seconds")
 	w.put(t, p, docSpec{disabled: &at})
 	if r := w.apply(t, p); r.Held != "" || !w.live(t, p, device) {
 		t.Fatalf("then active: %v held %q, the number live %v", kinds(r), r.Held, w.live(t, p, device))
+	}
+}
+
+// Restored so, the closing's next step holds the numbers back again, and its
+// cancel brings each back.
+func TestRestoreThenCancel(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p := w.person(t)
+	replayed, live := w.number(t, p.personal), w.number(t, p.personal)
+	w.closes(t, p)
+	w.excludes(t, p, replayed)
+	w.restored(t, p)
+	w.closes(t, p)
+	w.answers(t, p)
+	if r, err := w.c.ExcludeClosingNumber(ctx, p.sub); err != nil || r.Held != 1 || r.Number == nil || r.Number.DeviceID != live {
+		t.Fatalf("the next number: %+v %v", r, err)
+	}
+	if at := w.purgeAfter(t, p, replayed); !at.Equal(store.ClosingHoldDate) {
+		t.Fatalf("the replayed number goes on %s", at)
+	}
+	if _, err := w.c.CancelClosing(ctx, p.sub, "ana", false); err != nil || !w.live(t, p, replayed) || !w.live(t, p, live) {
+		t.Fatalf("the cancel: %v", err)
 	}
 }

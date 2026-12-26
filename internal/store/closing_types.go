@@ -37,6 +37,14 @@ var (
 	// ErrClosingUnsettled: the generation is not confirmed, or its dry run
 	// was not read.
 	ErrClosingUnsettled = errors.New("store: the platform's generation is not confirmed, or its dry run was not read")
+	// ErrClosingMismatch is a closing whose record names another person or
+	// another personal workspace than the account has.
+	ErrClosingMismatch = errors.New("store: this closing's record is not of the account's person and workspace")
+	// ErrClosingActive is a closing whose person's account is not disabled.
+	ErrClosingActive = errors.New("store: this closing's account is active")
+	// ErrClosingNumbersLeft refuses a confirmation or an approval while a
+	// linked number is not deleted, or a deleted one is not held back.
+	ErrClosingNumbersLeft = errors.New("store: a number of this closing is not deleted, or not held back, yet")
 	// ErrClosingNotConfirmed is an approval of a closing not confirmed yet.
 	ErrClosingNotConfirmed = errors.New("store: this closing is not confirmed yet")
 	// ErrClosingCount is an approval that names another count of numbers.
