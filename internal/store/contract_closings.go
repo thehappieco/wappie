@@ -699,3 +699,19 @@ func billingLiveTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) ([]strin
 // ClosingRetention is how long the record of a closing that ended is kept,
 // and that of an operator's act: ids, times and names.
 const ClosingRetention = HoldRetention
+
+// RetainClosings deletes both past it. An open closing stays however old,
+// one whose subscription is not ended too, and a cancelled one whose stored
+// document still says closed: without its row the closing would begin again.
+func (c *Contract) RetainClosings(ctx context.Context) (closings, acts int64, err error) {
+	tag, err := c.pool.Exec(ctx, `DELETE FROM contract_closings cl
+		WHERE cl.unsubscribed_at < clock_timestamp() - $1::interval
+		   OR cl.canceled_at < clock_timestamp() - $1::interval
+			AND NOT EXISTS (SELECT 1 FROM contract_accounts a WHERE a.sub = cl.sub AND a.status = 'closed')`, ClosingRetention)
+	if err != nil {
+		return 0, 0, err
+	}
+	closings = tag.RowsAffected()
+	tag, err = c.pool.Exec(ctx, `DELETE FROM contract_operator_acts WHERE at < clock_timestamp() - $1::interval`, ClosingRetention)
+	return closings, tag.RowsAffected(), err
+}

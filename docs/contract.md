@@ -2412,7 +2412,8 @@ operator's command waits 5 seconds for a lock.
   their saved AI keys there, a [held removal's](#held-removals) too, and
   records the closing once (`contract_closings`). Nothing else happens to
   it in this release: their personal workspace, its numbers and saved AI
-  keys, and the person stay. While the record stands, no number of that
+  keys, and the person stay. The record of a closing that ended is kept for
+  13 months. While the record stands, no number of that
   workspace is purged, logged out or recovered, one deleted before the
   closing included, until an operator approves it, which nothing does yet.
   The record's time (`seen_at`) is when the document was stored, at
@@ -2527,7 +2528,7 @@ A hold ends as:
 Nothing deletes a held key by itself, but its number's purge: another
 person's row for the key proves nothing. An ended hold's row, ids and
 counts only, is deleted after 13 months. Each command that changed
-something records who ran it (`contract_operator_acts`).
+something records who ran it (`contract_operator_acts`), for 13 months.
 
 ### The dry run: contract apply
 

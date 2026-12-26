@@ -3,8 +3,10 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -12,8 +14,8 @@ import (
 	"whatserver2/internal/store"
 )
 
-// What an operator reads of the closings, and the return to the release
-// before them.
+// What an operator reads of the closings, the return to the release before
+// them, and how long their records stay.
 
 // row is p's closing in the whole list.
 func (w *applyWorld) row(t *testing.T, p applyPerson) store.ClosingRow {
@@ -328,4 +330,78 @@ func TestClosingsCheckRollback(t *testing.T) {
 			t.Fatalf("%+v %v", r, err)
 		}
 	})
+}
+
+// A closing's record goes 13 months after its end, and never an open one, a
+// cancelled one whose document still says closed (it would begin again), or
+// one not unsubscribed. An operator's acts go 13 months after each.
+func TestRetainClosings(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	left := map[uuid.UUID]string{}
+	add := func(name, age, set string, stays bool) {
+		t.Helper()
+		p := w.person(t)
+		w.closes(t, p)
+		w.exec(t, `UPDATE contract_closings SET seen_at = clock_timestamp() - interval '3 years', `+fmt.Sprintf(set, `clock_timestamp() - interval '`+age+`'`)+` WHERE sub = $1`, p.sub)
+		if stays {
+			left[p.sub] = name
+		}
+	}
+	const (
+		forgotten = `user_id = NULL, personal_workspace = NULL, confirmed_at = %[1]s, purge_due_at = %[1]s, approved_at = %[1]s, approved_by = 'ana', forgotten_at = %[1]s`
+		done      = forgotten + `, unsubscribed_at = %[1]s`
+		cancelled = `canceled_at = %s, canceled_by = 'ana'`
+	)
+	add("open", "3 years", `confirmed_at = %[1]s, purge_due_at = %[1]s`, true)
+	add("not unsubscribed", "3 years", forgotten, true)
+	add("done, recent", "12 months 28 days", done, true)
+	add("done, old", "13 months 1 day", done, false)
+	add("cancelled and still closed", "3 years", cancelled, true)
+	for _, c := range []struct {
+		age   string
+		stays bool
+	}{{"13 months 1 day", false}, {"12 months 28 days", true}} {
+		p := w.person(t)
+		w.waits(t, p, "0 days")
+		if _, err := w.c.CancelClosing(ctx, p.sub, "ana", false); err != nil {
+			t.Fatal(err)
+		}
+		w.exec(t, `UPDATE contract_closings SET canceled_at = clock_timestamp() - $2::interval WHERE sub = $1`, p.sub, c.age)
+		w.exec(t, `UPDATE contract_accounts SET status = 'active' WHERE sub = $1`, p.sub)
+		if c.stays {
+			left[p.sub] = "cancelled, recent"
+		}
+	}
+	w.exec(t, `DELETE FROM contract_operator_acts`)
+	for _, age := range []string{"13 months 1 day", "12 months 28 days"} {
+		w.exec(t, `INSERT INTO contract_operator_acts (at, operator, act, mode) VALUES (clock_timestamp() - $1::interval, 'ana', 'plan_read', 'observe')`, age)
+	}
+	if _, _, err := store.Housekeeping(ctx, w.pool, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := w.pool.Query(ctx, `SELECT sub FROM contract_closings`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subs, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range subs {
+		if left[sub] == "" {
+			t.Errorf("%s stayed", sub)
+		}
+		delete(left, sub)
+	}
+	for _, name := range left {
+		t.Errorf("%q went", name)
+	}
+	var acts int
+	if err := w.pool.QueryRow(ctx, `SELECT count(*) FROM contract_operator_acts WHERE at > clock_timestamp() - interval '13 months'`).Scan(&acts); err != nil || acts != 1 {
+		t.Fatalf("%d recent acts, %v", acts, err)
+	}
+	if err := w.pool.QueryRow(ctx, `SELECT count(*) FROM contract_operator_acts`).Scan(&acts); err != nil || acts != 1 {
+		t.Fatalf("%d acts, %v", acts, err)
+	}
 }
