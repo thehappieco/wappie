@@ -13,8 +13,9 @@ import (
 // alone, with the backup's time, its age and where to look: never a bucket or
 // a path on the host.
 
-// backupAlertLook is where the operator looks first.
-const backupAlertLook = "Where to look, on the host: journalctl -u wappie-backup -u wappie-backup-push"
+// backupAlertLook is where the operator looks first: Wappie's own journal and
+// the host's, so it is right on a host that has only the second.
+const backupAlertLook = "Where to look, on the host: journalctl --namespace=+wappie -u wappie-backup -u wappie-backup-push"
 
 const backupAlertFooter = "Times are UTC. This mail names no bucket, file or key."
 

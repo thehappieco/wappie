@@ -34,7 +34,7 @@ func TestBackupAlertEmail(t *testing.T) {
 			t.Errorf("%s: subject %q", tc.name, subject)
 		}
 		want := append(slices.Clone(tc.lines), "server: "+server, "time: 2027-01-05T00:10:00Z",
-			"Where to look, on the host: journalctl -u wappie-backup -u wappie-backup-push", backupAlertFooter)
+			"Where to look, on the host: journalctl --namespace=+wappie -u wappie-backup -u wappie-backup-push", backupAlertFooter)
 		lines := strings.Split(plain, "\n")
 		for _, w := range want {
 			if !slices.Contains(lines, w) || !strings.Contains(html, w) {
