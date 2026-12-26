@@ -149,7 +149,10 @@ func TestNoTypedNameIsLogged(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := c.account(t, "owner@acme.test", "owner")
-	for client, shown := range map[string]bool{"wsctl": true, "Maria, +55 11 99999-8888": false, "": false, strings.Repeat("a", 41): false} {
+	for client, shown := range map[string]bool{
+		"wsctl": true, "erp-2026.12-b": true, "Maria, +55 11 99999-8888": false, "": false, strings.Repeat("a", 41): false,
+		"55-11-99999-8888": false, "11.99999.8888": false, "tel5511999998888": false,
+	} {
 		created := payload[wsapi.APIKeyCreated](t, ask(t, c, wsapi.Hello{Session: token, ClientID: client}, wsapi.TypeKeyCreate,
 			wsapi.APIKeyRequest{Name: "Key of Ana", Scope: "read", ActsAs: service.ID.String()}))
 		var line string

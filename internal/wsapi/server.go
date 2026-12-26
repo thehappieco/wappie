@@ -571,9 +571,22 @@ func (s *session) run(ctx context.Context) {
 	s.readLoop(ctx)
 }
 
-// loggedClient is a client id that a program chose as its name, and not a
-// sentence, a number with its plus or an address.
-var loggedClient = regexp.MustCompile(`^[a-z0-9._-]{1,40}$`)
+// clientRE is a client id that a program chose as its name, and not a sentence
+// or an address.
+var clientRE = regexp.MustCompile(`^[a-z0-9._-]{1,40}$`)
+
+// loggedClient reports whether the log may name a client id. One with ten
+// digits may be a phone number, however it is written, and the log's own mask
+// only knows one written together.
+func loggedClient(id string) bool {
+	digits := 0
+	for _, r := range id {
+		if '0' <= r && r <= '9' {
+			digits++
+		}
+	}
+	return clientRE.MatchString(id) && digits < 10
+}
 
 // handshake reads and validates the hello frame. It returns the error code to
 // report alongside the error, so the client can tell a version mismatch from
@@ -630,7 +643,7 @@ func (s *session) handshake(ctx context.Context) (string, error) {
 	s.tenant, s.who, s.clientID = tenant, who, hello.ClientID
 	s.mu.Unlock()
 	s.log = s.log.With("tenant", tenant)
-	if loggedClient.MatchString(hello.ClientID) {
+	if loggedClient(hello.ClientID) {
 		s.log = s.log.With("client", hello.ClientID)
 	}
 	if who.person {
