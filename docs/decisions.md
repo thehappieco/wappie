@@ -2931,9 +2931,9 @@ What changes:
   name, and the check at the write missed it.
 
 **The import's cost at each start** (the platform asked). `ImportContacts`
-runs at every start of `wappie-api`, for every linked number, before the
-API listens (cmd/whatserverd: `importContacts`, then the groups, then
-`srv.Serve`). It reads every contact whatsmeow caches for the number
+runs at every start of `wappie-api`, for every linked number, then before
+the API listened and since DS65 beside it (cmd/whatserverd:
+`importContacts`, then the groups). It reads every contact whatsmeow caches for the number
 (`dev.Contacts`), and, as before this change, seals every name it has
 and upserts each contact with a name, one transaction each. Nothing
 skips an unchanged name, before or now: the server cannot compare a
@@ -2958,7 +2958,7 @@ from -1.9 s to +8.0 s. The earlier figure of +6 s came from three noisy
 runs. The per-write timing agrees: a contact write took 2.40 ms without
 the check and 2.87 ms with it, and 7671 writes at +0.47 ms is +3.6 s. So
 expect about +3 s on the test database, up to +8 s on a loaded machine.
-`syncGroups`, which also runs before the API listens, pays the same check
+`syncGroups`, which runs right after it, pays the same check
 once per group. The pilot's own interval from start to listening, before
 and after the release, is the number that counts. The grouping saves
 about 12 ms. An import used to leave about one contact a start with its
@@ -3817,3 +3817,35 @@ when the account is active again.
 Tests: `contract_person_notices_test.go` in `internal/store`,
 `recovery_notice_test.go` in `internal/membership` and `internal/migrate`,
 `contract_recovery_notice_test.go` in `cmd/whatserverd`.
+
+## The port opens before the names (2026-12-26)
+
+**DS65. A start listens as soon as the numbers are resumed.** Names, groups
+and group pictures' rows were brought up to date before the API opened its
+port: 76 to 79 s on the pilot, in which every page and every reader met a 502
+while the numbers were already receiving. They are now brought up to date
+beside the listener (`refreshNames`), in the order they always had, then the
+pictures.
+
+*Nothing needs them first.* Each step is idempotent, repeats what the last
+start wrote and logs its own failures, and the numbers were already connected
+while it ran, so new messages always met it half done. What a page may see for
+that minute is a name as it was before the restart.
+
+*A change made meanwhile wins.* All of a number's groups come in one answer
+that takes many seconds to write, and people are connected now: a timer just
+turned on would go off again, and a member just removed would come back with an
+"add" that never happened. So every writer of a group says so first
+(`Router.GroupChanging`), and the pass (`GroupSync`) asks WhatsApp again for a
+group that changed since it began, instead of writing the old answer. This also
+closes the same gap for changes made on a phone, which was there before.
+
+*One short step stays before the port:* the chat identities, whose failure
+stops a start.
+
+*The log says when it ends:* `names and groups are up to date`, with
+`took_ms`. A deploy that compares contacts or groups waits for that line, not
+for the port.
+
+Tests: `start_names_test.go` in `cmd/whatserverd`, `groupsync_test.go` in
+`internal/ingest`.

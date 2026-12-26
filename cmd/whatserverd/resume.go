@@ -138,14 +138,20 @@ func shouldResume(d store.Device) bool {
 // policy-protected tables would silently match nothing, and working around that
 // means disabling row-level security for a job the app pool already scopes
 // correctly. Idempotent, so every boot is free after the first.
-func (a *app) linkPhoneNumbers(ctx context.Context) error {
+func (a *app) linkPhoneNumbers(ctx context.Context) {
 	tenants, err := a.listTenantIDs(ctx)
 	if err != nil {
-		return err
+		if ctx.Err() == nil {
+			a.log.Error("could not list tenants to link phone numbers", "error", err)
+		}
+		return
 	}
 	var total store.LinkCounts
 	for _, tenant := range tenants {
 		n, err := store.LinkPhoneNumbers(ctx, a.pools.API, tenant)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			a.log.Error("could not link phone numbers", "tenant", tenant, "error", err)
 			continue
@@ -158,7 +164,6 @@ func (a *app) linkPhoneNumbers(ctx context.Context) error {
 		a.log.Info("linked LIDs to phone numbers",
 			"messages", total.Messages, "chats", total.Chats, "contacts", total.Contacts)
 	}
-	return nil
 }
 
 // recordReceipt funnels receipt decisions into the metrics counter.
@@ -232,6 +237,9 @@ func (a *app) importContacts(ctx context.Context) {
 			continue
 		}
 		n, err := a.router.ImportContacts(ctx, dev.ID(), contacts)
+		if ctx.Err() != nil {
+			return // stopping: the next start imports them all again
+		}
 		if err != nil {
 			a.log.Warn("could not import contacts", "device", dev.ID(), "error", err)
 			continue
@@ -255,11 +263,6 @@ func (a *app) syncGroups(ctx context.Context) {
 		if !dev.Client().IsLoggedIn() {
 			continue
 		}
-		groups, err := dev.Client().GetJoinedGroups(ctx)
-		if err != nil {
-			a.log.Warn("could not list groups", "device", dev.ID(), "error", err)
-			continue
-		}
 		tenant, err := uuid.Parse(dev.TenantID())
 		if err != nil {
 			continue
@@ -268,10 +271,24 @@ func (a *app) syncGroups(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		if n := a.router.SyncGroups(ctx, tenant, device, groups); n > 0 {
+		if n := a.syncDeviceGroups(ctx, dev, tenant, device); n > 0 {
 			a.log.Info("recorded groups", "device", dev.ID(), "groups", n)
 		}
 	}
+}
+
+// syncDeviceGroups records one device's groups. The pass begins before the
+// question, so a group that changes while the answer is written keeps the
+// change: people are connected by then (DS65).
+func (a *app) syncDeviceGroups(ctx context.Context, dev *wa.Device, tenant, device uuid.UUID) int {
+	pass := a.router.BeginGroupSync(tenant, device)
+	defer pass.End()
+	groups, err := dev.Client().GetJoinedGroups(ctx)
+	if err != nil {
+		a.log.Warn("could not list groups", "device", dev.ID(), "error", err)
+		return 0
+	}
+	return pass.Record(ctx, groups, dev.Client().GetGroupInfo)
 }
 
 // seedGroupIdentities gives every group chat a row in contacts.
