@@ -3,6 +3,7 @@ package mailer
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -62,12 +63,13 @@ type ClosingAlert struct {
 	// Hold: a hold elsewhere keeps the person's keys.
 	Hold bool
 	// EndedAs is how it ended, a key of ClosingAlertEnds, for an ended
-	// alert, and HalfPurged the numbers whose purge had begun, by id.
+	// alert, HalfPurged the numbers whose purge had begun, by id, and Held
+	// those that did not come back: still deleted, and held back.
 	// Scrubbed: only the account is left, or was at the end: its name and
 	// address, its numbers and its workspace are gone.
-	EndedAs    string
-	HalfPurged []string
-	Scrubbed   bool
+	EndedAs          string
+	HalfPurged, Held []string
+	Scrubbed         bool
 }
 
 // ClosingAlertNumber is a number with a purge date of its own.
@@ -101,6 +103,13 @@ var ClosingAlertEnds = map[string]string{
 	"forgotten": "the account and its personal workspace are deleted, and nothing can bring them back.",
 	"cancelled": "an operator cancelled it. The numbers not purged are back, paused, and the account is enabled, unless an operator had disabled it.",
 	"answered":  "the platform answered something else: its newer document no longer says closed, so any number it had deleted and that is not purged is back, paused.",
+}
+
+// closingAlertHeld are the ends that left numbers held back, in place of
+// ClosingAlertEnds.
+var closingAlertHeld = map[string]string{
+	"cancelled": "an operator cancelled it. The numbers below did not come back: they are still deleted, and held back, so nothing purges them.",
+	"answered":  "its record here is gone, and the platform's document does not say closed. The numbers below did not come back: they are still deleted, and held back, so nothing purges them.",
 }
 
 var closingAlertStates = map[string]bool{"not_recorded": true, "seen": true, "waiting": true, "approved": true, "held": true,
@@ -179,6 +188,9 @@ func closingAlertEmail(kind, server string, c ClosingAlert, at time.Time) (numbe
 	case ClosingAlertEnded:
 		subject = "ended"
 		m.Text = "A closing ended: " + ClosingAlertEnds[c.EndedAs]
+		if held := closingAlertHeld[c.EndedAs]; held != "" && len(c.Held) > 0 {
+			m.Text = "A closing ended: " + held
+		}
 	}
 	if c.Reopened && kind != ClosingAlertEnded && kind != ClosingAlertCancelled && kind != ClosingAlertForgotten {
 		if kind != ClosingAlertStopped {
@@ -210,7 +222,7 @@ func (c ClosingAlert) check(kind string) error {
 	default:
 		return errors.New("mailer: not a closing alert kind")
 	}
-	ids := append([]string{c.Sub}, c.HalfPurged...)
+	ids := slices.Concat([]string{c.Sub}, c.HalfPurged, c.Held)
 	for _, n := range c.Sooner {
 		ids = append(ids, n.ID)
 	}
@@ -266,6 +278,9 @@ func (c ClosingAlert) lines(kind string) []string {
 		for _, id := range c.HalfPurged {
 			lines = append(lines, "half purged: "+id)
 		}
+		for _, id := range c.Held {
+			lines = append(lines, "still deleted, held back: "+id)
+		}
 		return lines
 	}
 	if kind == ClosingAlertForgotten {
@@ -308,6 +323,9 @@ func (c ClosingAlert) advice(kind string) []string {
 	case ClosingAlertEnded:
 		if len(c.HalfPurged) > 0 {
 			out = append(out, closingAlertHalf)
+		}
+		if len(c.Held) > 0 {
+			out = append(out, "To bring back the numbers held back: whatserverd contract closings cancel "+c.Sub+" -by NAME.")
 		}
 		if c.EndedAs == "answered" && c.Scrubbed {
 			out = append(out, closingAlertScrubbed)

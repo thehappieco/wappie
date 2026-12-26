@@ -1,0 +1,229 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"whatserver2/internal/ledger"
+	"whatserver2/internal/store"
+)
+
+// A closing over a restored copy whose ledger has the purges of the one
+// before the restore.
+
+// lines exports p's events to path and reads it.
+func (w *applyWorld) lines(t *testing.T, p applyPerson, path string) []ledger.Line {
+	t.Helper()
+	if _, err := store.ExportLedger(context.Background(), w.pool, p.personal, &ledger.File{Path: path}); err != nil {
+		t.Fatal(err)
+	}
+	return readLedger(t, path)
+}
+
+// purgedLine is the purge of a deletion an hour ago.
+func (w *applyWorld) purgedLine(t *testing.T, p applyPerson, q store.Quarantined) ledger.Line {
+	t.Helper()
+	at := w.at(t, "-1 hour")
+	return ledger.Line{V: ledger.Version, EventID: uuid.New(), Type: ledger.TypePurged, WorkspaceID: p.personal, DeviceID: q.DeviceID,
+		DeletedAt: &q.DeletedAt, PurgeAfter: &at, OccurredAt: at}
+}
+
+// ends ends p's closing by a cancel, or by an active document.
+func (w *applyWorld) ends(t *testing.T, p applyPerson, cancel bool) {
+	t.Helper()
+	if cancel {
+		w.cancels(t, p)
+		return
+	}
+	at := w.at(t, "0 seconds")
+	w.put(t, p, docSpec{disabled: &at})
+	if r := w.apply(t, p); r.Held != "" {
+		t.Fatalf("the active document: %v held %q", kinds(r), r.Held)
+	}
+}
+
+// A number a restore brought back from its purge, and the end of its closing
+// gave back live, stays live through the next restore: no closing is open
+// then, and no approval is asked, so a purge would be of a live number.
+func TestSecondRestoreKeepsANumberGivenBack(t *testing.T) {
+	for _, cancel := range []bool{true, false} {
+		w := newApplyWorld(t)
+		ctx := context.Background()
+		p := w.person(t)
+		device := w.number(t, p.personal)
+		w.messages(t, p.personal, device, 3)
+		w.closes(t, p)
+		q := w.excludes(t, p, device)
+		path := filepath.Join(t.TempDir(), "deletion-ledger.jsonl")
+		purged := w.purgedLine(t, p, q)
+		if r := w.replayedOver(t, p, append(w.lines(t, p, path), purged)); len(r.Changes) != 1 || r.Changes[0].Action != store.ReplayPurgeDue {
+			t.Fatalf("the first restore:\n%s", r)
+		}
+		w.waits(t, p, "0 days")
+		w.ends(t, p, cancel)
+		if !w.live(t, p, device) {
+			t.Fatalf("cancel %v: the number did not come back", cancel)
+		}
+
+		lines := append(w.lines(t, p, path), purged)
+		if r := w.replayedOver(t, p, lines); len(r.Changes) != 0 || r.Unchanged != 1 {
+			t.Fatalf("cancel %v: the second restore:\n%s", cancel, r)
+		}
+		if due, total, waiting, err := store.NewDevices(w.pool).DueDeletions(ctx, p.personal, 5); err != nil || len(due)+total+waiting != 0 {
+			t.Fatalf("cancel %v: due %v, %d, %d waiting, %v", cancel, due, total, waiting, err)
+		}
+		if n := w.count(t, p.personal, `SELECT count(*) FROM messages WHERE device_id = $1`, device); !w.live(t, p, device) || n != 3 {
+			t.Fatalf("cancel %v: live %v, %d messages", cancel, w.live(t, p, device), n)
+		}
+	}
+}
+
+// A number the person had deleted themselves, purged before the restore, is
+// theirs still: the end of a closing does not bring it back.
+func TestRestoredPurgeStaysThePersonsOwn(t *testing.T) {
+	for _, cancel := range []bool{true, false} {
+		w := newApplyWorld(t)
+		p := w.person(t)
+		own, other := w.number(t, p.personal), w.number(t, p.personal)
+		q := w.deletes(t, p, own)
+		w.replayedOver(t, p, append(w.lines(t, p, filepath.Join(t.TempDir(), "deletion-ledger.jsonl")), w.purgedLine(t, p, q)))
+		w.waits(t, p, "0 days")
+		if d := w.detail(t, p); d.OwnDated != 1 {
+			t.Fatalf("the closing: %+v", d)
+		}
+		w.ends(t, p, cancel)
+		if w.live(t, p, own) || !w.live(t, p, other) {
+			t.Fatalf("cancel %v: the person's own live %v, the other %v", cancel, w.live(t, p, own), w.live(t, p, other))
+		}
+	}
+}
+
+// A number a closing deleted, over a copy from before it moved out of its
+// team, is held there, where no closing reaches it: an operator's -now ends
+// it, and an owner recovers it.
+func TestLeftExcludedInATeamHasAWayOut(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p, mate := w.person(t), w.person(t)
+	team := w.team(t, "Vendas", applyMember{user: mate.user, role: "owner"})
+	gone, back := w.number(t, team), w.number(t, team)
+	w.messages(t, team, gone, 3)
+	at, until := w.at(t, "-31 days"), w.at(t, "-31 days")
+	if err := w.pool.QueryRow(ctx, `SELECT $1::timestamptz + interval '30 days'`, at).Scan(&until); err != nil {
+		t.Fatal(err)
+	}
+	var lines []ledger.Line
+	for _, d := range []uuid.UUID{gone, back} {
+		lines = append(lines, ledger.Line{V: ledger.Version, EventID: uuid.New(), Type: ledger.TypeMovedOut, WorkspaceID: team, ToWorkspaceID: &p.personal, DeviceID: d,
+			OccurredAt: w.at(t, "-32 days")},
+			ledger.Line{V: ledger.Version, EventID: uuid.New(), Type: ledger.TypeDeleted, WorkspaceID: p.personal, DeviceID: d, DeletedAt: &at, PurgeAfter: &until, OccurredAt: at})
+	}
+	r, err := store.ReplayLedger(ctx, w.pool, lines, store.ReplayOptions{SnapshotTime: w.at(t, "-40 days"), LeaveExcluded: []uuid.UUID{gone, back}})
+	if err != nil || len(r.Changes) != 2 || !strings.Contains(r.String(), "purge-deleted -device "+gone.String()+" -now") || strings.Contains(r.String(), "approves the closing") {
+		t.Fatalf("the replay: %v\n%s", err, r)
+	}
+	// Its own 30 days are over, and nobody approved: nothing is due.
+	devices := store.NewDevices(w.pool)
+	if due, total, _, err := devices.DueDeletions(ctx, team, 5); err != nil || len(due)+total != 0 {
+		t.Fatalf("due: %v %d %v", due, total, err)
+	}
+	if h, err := w.c.HeldNumbers(ctx, team); err != nil || len(h.Whole) != 2 {
+		t.Fatalf("held: %+v %v", h, err)
+	}
+	if _, err := store.PurgeDevice(ctx, w.pool, team, gone, nil, store.PurgeOptions{}); !errors.Is(err, store.ErrNotDue) {
+		t.Fatalf("a purge without -now: %v", err)
+	}
+	if res, err := store.PurgeDevice(ctx, w.pool, team, gone, nil, store.PurgeOptions{Now: true}); err != nil || !res.Final || res.Rows["messages"] != 3 {
+		t.Fatalf("-now: %+v %v", res, err)
+	}
+	if _, err := devices.Recover(ctx, team, mate.user, back); err != nil {
+		t.Fatalf("the owner's recovery: %v", err)
+	}
+}
+
+// Purged again under the closing recorded after a restore, a number is gone
+// as any other: the cancel says so and asks for -partly, and the list and
+// show count it. One purged again before that closing was seen is no part of
+// it.
+func TestRestoredPurgeCountsAsGone(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	early, gone, whole := w.number(t, p.personal), w.number(t, p.personal), w.number(t, p.personal)
+	qEarly := w.deletes(t, p, early)
+	w.closes(t, p)
+	q := w.excludes(t, p, gone)
+	w.replayedOver(t, p, append(w.lines(t, p, filepath.Join(t.TempDir(), "deletion-ledger.jsonl")), w.purgedLine(t, p, qEarly), w.purgedLine(t, p, q)))
+	if res, err := w.purge(early, p, store.PurgeOptions{}); err != nil || !res.Final {
+		t.Fatalf("the janitor's purge before the closing: %+v %v", res, err)
+	}
+	w.waits(t, p, "0 days")
+	if r := w.row(t, p); r.Purged != 0 || r.Numbers != 2 {
+		t.Fatalf("before the approval: %+v", r)
+	}
+	w.approved(t, p, true)
+	if res, err := w.purge(gone, p, store.PurgeOptions{}); err != nil || !res.Final {
+		t.Fatalf("the purge: %+v %v", res, err)
+	}
+	if r := w.row(t, p); r.Purged != 1 || r.Numbers != 1 {
+		t.Fatalf("the list: %+v", r)
+	}
+	if d := w.detail(t, p); !slices.Equal(d.Gone, []uuid.UUID{gone}) {
+		t.Fatalf("show: %+v", d)
+	}
+	w.unchanged(t, "a cancel", store.ErrClosingPurging, func() error {
+		r, err := w.c.CancelClosing(context.Background(), p.sub, "ana", false)
+		if !slices.Equal(r.Gone, []uuid.UUID{gone}) || !slices.Equal(r.Back, []uuid.UUID{whole}) {
+			t.Fatalf("the cancel: %+v", r)
+		}
+		return err
+	})
+}
+
+// A copy holds a closing as cancelled that had begun again since: the replay
+// holds its numbers back, and a cancel, once more, gives them back, with the
+// record as it was. A restart takes the closing up again.
+func TestCancelledCopyGivesItsNumbersBack(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p := w.person(t)
+	device := w.number(t, p.personal)
+	w.waits(t, p, "0 days")
+	w.cancels(t, p)
+	again := func() error {
+		_, err := w.c.CancelClosing(ctx, p.sub, "bia", false)
+		return err
+	}
+	w.unchanged(t, "with nothing held", store.ErrClosingCancelled, again)
+	hold := func() {
+		t.Helper()
+		w.excludes(t, p, device)
+		if h, err := w.c.HeldNumbers(context.Background(), p.personal); err != nil || len(h.Whole) != 1 || w.live(t, p, device) {
+			t.Fatalf("held: %+v %v", h, err)
+		}
+	}
+	hold()
+	was, _ := w.closing(t, p)
+	r, err := w.c.CancelClosing(ctx, p.sub, "bia", false)
+	if err != nil || !r.Unrecorded || r.Workspace != p.personal || !slices.Equal(r.Back, []uuid.UUID{device}) || !w.live(t, p, device) {
+		t.Fatalf("the second cancel: %+v %v", r, err)
+	}
+	if c, found := w.closing(t, p); !found || !c.canceled || !c.seen.Equal(was.seen) {
+		t.Fatalf("the record then: %+v %v", c, found)
+	}
+	hold()
+	if err := w.c.RestartClosing(ctx, p.sub, "bia"); err != nil {
+		t.Fatal(err)
+	}
+	w.apply(t, p)
+	w.answers(t, p)
+	w.clears(t, p)
+	if _, err := w.c.ConfirmClosing(ctx, p.sub); err != nil {
+		t.Fatalf("taken up again: %v", err)
+	}
+}

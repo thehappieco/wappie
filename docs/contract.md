@@ -2783,8 +2783,10 @@ needs a new one like any other; `approve` says that only the account is left.
   step goes on; there, a line also says of an open one that `the platform's
   document no longer says closed`: it ends at `enforce`, or with `cancel`. It
   leaves out those `done` but with `-all`, and also lists the numbers held
-  back, or half purged, that no closing explains, with the `sub` to `cancel`,
-  which gives them back. `no closing` when there is nothing.
+  back, or half purged, that no open closing explains, with the `sub` to
+  `cancel`, which gives them back. For one in a team, where only a restore's
+  `-leave-excluded` leaves it, it names an owner's recovery and `whatserverd
+  devices purge-deleted -device ID -now`. `no closing` when there is nothing.
 - **`closings show`** adds each time, each number with its dates, who
   deleted it, its WhatsApp logout (`confirmed`, `no session` or `N of 3
   failed`) and whether its purge began; what each team loses with the person
@@ -2832,7 +2834,9 @@ needs a new one like any other; `approve` says that only the account is left.
   numbers that came back are in the [deletion
   ledger](deployment.md#deleted-numbers-and-the-deletion-ledger) when it
   returns, or a warning says that it could not be written: run `whatserverd deletions export-ledger` then,
-  before any restore. While the platform says closed and no closing is recorded
+  before any restore. Of a closing cancelled already it changes nothing, but
+  that numbers still held back, as a restored copy may leave them, come back;
+  `restart` takes that closing up again instead. While the platform says closed and no closing is recorded
   yet, `cancel` and `restart` say so and change nothing.
 - **`closings restart`** has a cancelled closing, or one approved by
   mistake, begin again: it is confirmed anew and needs a new approval, and the
@@ -2845,7 +2849,9 @@ needs a new one like any other; `approve` says that only the account is left.
   also names each open closing with numbers the person had deleted, and stops
   for none: this release holds them back while the closing is open, and `the
   older release purges` them on their own dates, at once if past, unless
-  `WS_DELETED_NUMBER_PURGE=hold`.
+  `WS_DELETED_NUMBER_PURGE=hold`. It names too each with numbers not logged out
+  of WhatsApp yet: `the older release logs` them out within the hour, whatever
+  that setting, so a cancel after it gives them back to be linked again.
 - **`contract snapshot`** makes the [access snapshot](#access-snapshots) of
   one workspace due at once, in place of its backoff, and prints that time:
   only one measured after it counts, also when one was on its way. The platform

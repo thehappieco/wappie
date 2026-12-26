@@ -40,9 +40,11 @@ import (
 //
 // What an account's closing deleted is excluded at the hold date and not on
 // the ledger's: the restored copy may know nothing of the closing, and then
-// no gate would stop its purge (closing_gate.go). And every open closing of
-// the copy needs a new confirmation and a new approval: an operator may have
-// cancelled it since.
+// no gate would stop its purge (closing_gate.go). One left excluded in the
+// team it had not moved out of yet is held so too, and there no closing
+// reaches it: an operator or an owner decides on it. And every open closing
+// of the copy needs a new confirmation and a new approval: an operator may
+// have cancelled it since.
 
 var (
 	// ErrReplayRefused is a replay that did not finish: its report says
@@ -69,7 +71,8 @@ type ReplayOptions struct {
 	// LeaveExcluded are numbers found in another workspace than their
 	// ledger says (a snapshot from before a move): each is excluded where
 	// it is, with the ledger's dates, or now and 30 days on for a number
-	// that only moved, and left due when the ledger says it was purged.
+	// that only moved, held back when an account's closing deleted it, and
+	// left due when the ledger says it was purged.
 	LeaveExcluded []uuid.UUID
 }
 
@@ -87,7 +90,8 @@ type ReplayChange struct {
 	Action                string
 	DeletedAt, PurgeAfter time.Time
 	// Held: an account's closing deleted it, and nothing purges it before
-	// an operator approves the closing. PurgeAfter is the ledger's then.
+	// an operator approves the closing, or, left excluded in a team, purges
+	// it by hand. PurgeAfter is the ledger's then.
 	Held bool
 }
 
@@ -271,7 +275,7 @@ func ReplayLedger(ctx context.Context, pool *pgxpool.Pool, lines []ledger.Line, 
 			// A started purge has deleted rows already: recovering it would
 			// bring the number back with part of its archive gone, which
 			// Recover never allows either. Only a damaged ledger pairs the
-			// two.
+			// two, or a copy from before an earlier restore.
 			if row.purgeStarted {
 				out.Refusals = append(out.Refusals, fmt.Sprintf("number %s: its purge had started in the restored database, "+
 					"and the ledger says its deletion was recovered; it cannot be recovered", d.DeviceID))
@@ -536,6 +540,9 @@ func (r ReplayReport) String() string {
 			fmt.Fprintf(&b, " deleted %s", stamp(c.DeletedAt))
 		}
 		switch {
+		case c.Held && c.Action == ReplayLeftExcluded:
+			fmt.Fprintf(&b, " held back: the closing of its account deleted it, and none reaches it there; "+
+				"an owner recovers it, or whatserverd devices purge-deleted -device %s -now purges it", c.DeviceID)
 		case c.Held:
 			b.WriteString(" held back until an operator approves the closing of its account")
 		case !c.PurgeAfter.IsZero():

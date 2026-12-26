@@ -437,7 +437,8 @@ goes before the closing's date, and when. One whose document no longer says
 closed says that in place of the days left, and one of which only the account
 is left says so. With an open hold it says what
 becomes of the history that hold keeps. An end names each number left half
-purged. It gives the commands that show the closing and cancel it, and never
+purged, and each still deleted and held back, as after a rollback to a release
+that knows no closing, with the command that gives them back. It gives the commands that show the closing and cancel it, and never
 one that approves. It carries no name, address, phone number or label: the
 mailer refuses any id that is not a UUID and any word that is not one of its
 own.
@@ -839,9 +840,11 @@ stopped:
      snapshot's time and the restored database's newest ledgered event, and
      refuses a ledger that adds nothing (most likely the snapshot's own
      copy) unless `-ledger-adds-nothing` says that is the one to use.
-   - It folds each number's lines by cause, never by time: a `purged` line
-     is final; a deletion is undone exactly when a `recovered` line names
-     its `deleted_at`. A torn last line (a crash) is skipped and reported; a
+   - It folds each number's lines by cause, never by time: a deletion,
+     and its purge, is undone exactly when a `recovered` line names its
+     `deleted_at`; a `purged` line not undone so is final. Only the end of a
+     closing over a restored copy lets a number the ledger says was purged
+     come back. A torn last line (a crash) is skipped and reported; a
      damaged line before valid ones, a `deleted` line whose `purge_after` is
      not its `deleted_at` plus 30 days, or two deletions left unreversed
      stop it before anything changes.
@@ -850,7 +853,11 @@ stopped:
      Personal) makes it refuse; `-leave-excluded ID` excludes that number
      where it is instead (with the ledger's dates, or now and 30 days on for
      a number that only moved), or the move can be redone by hand after the
-     replay.
+     replay. One that an account's closing deleted is held back there, with no
+     date: it is in a team, where no closing and no approval reaches it. An
+     owner of the team recovers it, or `whatserverd devices purge-deleted
+     -device ID -now` purges it; until then `contract closings` lists it and
+     `contract status --check` counts it.
    - Then, per workspace in one transaction, every exclusion and purge
      before any recovery. A number the ledger says is deleted is excluded
      again with the ledger's dates, off every restricted key, its assistant
@@ -859,8 +866,8 @@ stopped:
      of the closing, and it is purged only once the closing is recorded and
      approved again. Every open closing in the copy loses its confirmation and
      its approval, which the report counts: it may have been cancelled since.
-     One it says was purged is excluded and left due, so
-     the first janitor pass purges it. One it says was recovered is
+     One it says was purged is excluded and left due, by whoever had deleted
+     it, so the first janitor pass purges it. One it says was recovered is
      recovered with no window or capacity check, and a workspace left over
      its plan is reported. A recovery that cannot apply (the phone is
      linked again as another number, or its purge had started in the
@@ -1379,7 +1386,11 @@ between the replay and the first request:
    those of every open closing, and with no replay `whatserverd contract closings
    restart S -by NAME` does it for one.
    [Cancel](contract.md#closing-an-account) each closing that had been
-   cancelled, and approve again only what the owner says yes to again. Only
+   cancelled, and approve again only what the owner says yes to again. The
+   copy may also have as `cancelled` a closing that had begun again since:
+   `closings` then lists its numbers as held with no closing, and `whatserverd
+   contract closings restart S -by NAME` takes it up again, or `cancel` gives
+   them back. Only
    then take `WS_DELETED_NUMBER_PURGE=hold` off, and restart.
 
 A restore of the platform's database is the platform's: Wappie sees its new
@@ -1401,7 +1412,12 @@ schema, but its janitor knows no approval: it purges a number on its date, at
    `0` with a line for each open closing with numbers the person had deleted
    before: this release holds them back, and the older one purges them on their
    own dates, at once if past, with no approval. To keep them set
-   `WS_DELETED_NUMBER_PURGE=hold` for the older release too.
+   `WS_DELETED_NUMBER_PURGE=hold` for the older release too. And with a line
+   for each open closing with numbers not logged out of WhatsApp yet: the older
+   release logs them out in its first hourly pass, with no approval, and
+   `WS_DELETED_NUMBER_PURGE=hold` does not stop that. No message is lost, but a
+   later cancel gives those numbers back to be linked again. If the closing may
+   still be undone, cancel it before going back.
 2. In an emergency set `WS_DELETED_NUMBER_PURGE=hold` first, which stops the
    older janitor, and not its `devices purge-deleted`.
 

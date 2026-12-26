@@ -444,7 +444,7 @@ type ClosingCancel struct {
 	// StillClosed: the platform's stored document says closed, so the
 	// record stays, cancelled.
 	StillClosed bool
-	// Unrecorded: there was no record, only numbers held back.
+	// Unrecorded: there was no open closing, only numbers held back.
 	Unrecorded bool
 }
 
@@ -461,7 +461,9 @@ type ClosingCancel struct {
 // applied again. With no record, but numbers held back by one an older
 // release dropped, and a document that is not closed, it only gives them
 // back; ErrNotFound with none, and ErrClosingNotRecorded while the document
-// says closed.
+// says closed. Numbers still held back under a closing already cancelled,
+// which a restore leaves when the closing had begun again since, come back so
+// too, and the record stays; ErrClosingCancelled with none.
 func (c *Contract) CancelClosing(ctx context.Context, sub uuid.UUID, by string, partly bool) (ClosingCancel, error) {
 	if by == "" {
 		return ClosingCancel{}, errNoOperator
@@ -482,6 +484,13 @@ func (c *Contract) CancelClosing(ctx context.Context, sub uuid.UUID, by string, 
 			return cancelUnrecordedTx(ctx, tx, st, sub, doc, &out)
 		case c.ForgottenAt != nil:
 			return ErrClosingForgotten
+		case c.CanceledAt != nil && c.Workspace != nil:
+			out.Unrecorded, out.Workspace = true, *c.Workspace
+			err := cancelHeldTx(ctx, tx, st, sub, &out)
+			if errors.Is(err, ErrNotFound) {
+				return ErrClosingCancelled
+			}
+			return err
 		case c.CanceledAt != nil:
 			return ErrClosingCancelled
 		}
@@ -570,9 +579,12 @@ func cancelClosingTx(ctx context.Context, tx pgx.Tx, st applyState, c Closing, d
 
 // goneNumbersSQL are the numbers of workspace $1 purged whole since $2, in
 // its scope and with deleted numbers visible: one a restore brought back, to
-// be purged again, is there.
-const goneNumbersSQL = `SELECT e.item_id, e.deleted_at FROM item_events e WHERE e.tenant_id = $1 AND e.type = '` + eventPurged + `' AND e.occurred_at >= $2
-	AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.id = e.item_id)`
+// be purged again, is there. Once it is, its replayed event keeps the time of
+// the purge before the restore, and replayed_at has this one's (PurgeDevice).
+const goneNumbersSQL = `SELECT DISTINCT ON (e.item_id) e.item_id, e.deleted_at FROM item_events e
+	WHERE e.tenant_id = $1 AND e.type = '` + eventPurged + `' AND coalesce(e.replayed_at, e.occurred_at) >= $2
+	  AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.id = e.item_id)
+	ORDER BY e.item_id, e.deleted_at DESC`
 
 // goneNumbersTx lists the numbers of the workspace, which it scopes tx to,
 // purged whole since a closing was seen; nothing but an approval let a purge
@@ -651,6 +663,19 @@ func cancelUnrecordedTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.
 	if err != nil {
 		return err
 	}
+	if err := cancelHeldTx(ctx, tx, st, sub, out); err != nil {
+		return err
+	}
+	if doc == nil {
+		// It may say closed.
+		return ErrClosingUnconfirmed
+	}
+	return nil
+}
+
+// cancelHeldTx gives back the numbers of out.Workspace, sub's personal one,
+// that are held back with no open closing; ErrNotFound with none.
+func cancelHeldTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.UUID, out *ClosingCancel) error {
 	if err := closingWorkspaceTx(ctx, tx, st, out.Workspace); err != nil {
 		return err
 	}
@@ -668,12 +693,8 @@ func cancelUnrecordedTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.
 	}); err != nil {
 		return err
 	}
-	switch {
-	case len(out.Back) == 0:
+	if len(out.Back) == 0 {
 		return ErrNotFound
-	case doc == nil:
-		// It may say closed.
-		return ErrClosingUnconfirmed
 	}
 	if err := (closingNumbers{back: out.Back}).giveBackTx(ctx, tx, out.Workspace, sub); err != nil {
 		return err

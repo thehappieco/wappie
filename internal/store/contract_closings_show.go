@@ -41,6 +41,9 @@ type ClosingRow struct {
 	// takes on their own dates, OwnFirst the first of them.
 	OwnDated int
 	OwnFirst *time.Time
+	// Sessions are the deleted numbers whose WhatsApp logout is not done and
+	// has attempts left, which a release that knows no closing tries at once.
+	Sessions int
 }
 
 // HeldNumbers are the numbers of a workspace at ClosingHoldDate that no open
@@ -133,9 +136,10 @@ func closingRowNumbersTx(ctx context.Context, tx pgx.Tx, r *ClosingRow) error {
 				AND (deleted_by IS NULL OR purge_after < deleted_at + interval '30 days')),
 			count(*) FILTER (WHERE deleted_by IS NOT NULL AND purge_after <> `+closingHoldSQL+`),
 			min(purge_after) FILTER (WHERE deleted_by IS NOT NULL AND purge_after <> `+closingHoldSQL+`),
+			count(*) FILTER (WHERE deleted_at IS NOT NULL AND purge_started_at IS NULL AND `+leftoverSQL+`),
 			(SELECT count(*) FROM (`+goneNumbersSQL+`) gone WHERE $3)
 			FROM devices WHERE tenant_id = $1`, *r.Workspace, r.SeenAt, r.State != ClosingNotRecorded && r.Open()).
-			Scan(&r.Numbers, &r.Live, &r.Begun, &r.Dated, &r.OwnDated, &r.OwnFirst, &r.Purged)
+			Scan(&r.Numbers, &r.Live, &r.Begun, &r.Dated, &r.OwnDated, &r.OwnFirst, &r.Sessions, &r.Purged)
 	})
 }
 
@@ -286,10 +290,12 @@ type ClosingRollback struct {
 	// cancelled or, once the approval is gone, held back by the next step
 	// first.
 	Refuse []ClosingRow
-	// Own are the other open ones with numbers the person had deleted
-	// (ClosingRow.OwnDated), which this release holds back and that one
-	// purges on their own dates, as before the closing. They stop nothing.
-	Own []ClosingRow
+	// Change are the other open ones that release does something to with no
+	// approval, though it stops nothing: it purges on their own dates the
+	// numbers the person had deleted (ClosingRow.OwnDated), and logs out of
+	// WhatsApp those not logged out yet (Sessions), which a cancel then gives
+	// back to be linked again.
+	Change []ClosingRow
 	// Warn are the cancelled ones: that release suspends the person again
 	// with the next document, and deletes nothing.
 	Warn []ClosingRow
@@ -306,8 +312,8 @@ func (c *Contract) CheckRollback(ctx context.Context) (ClosingRollback, error) {
 			out.Warn = append(out.Warn, r)
 		case r.State == ClosingApproved, r.Emptied, r.Dated > 0:
 			out.Refuse = append(out.Refuse, r)
-		case r.OwnDated > 0:
-			out.Own = append(out.Own, r)
+		case r.OwnDated > 0, r.Sessions > 0:
+			out.Change = append(out.Change, r)
 		}
 	}
 	return out, err

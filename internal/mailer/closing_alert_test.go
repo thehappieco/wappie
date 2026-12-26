@@ -29,7 +29,7 @@ func closingParts(t *testing.T, kind string, c ClosingAlert) (string, string) {
 		t.Fatal(err)
 	}
 	subject, plain, html := readerAlertParts(t, model)
-	for _, id := range append([]string{c.Sub, c.Workspace}, c.HalfPurged...) {
+	for _, id := range slices.Concat([]string{c.Sub, c.Workspace}, c.HalfPurged, c.Held) {
 		if !strings.Contains(html, id) {
 			t.Errorf("%s: no %q in the HTML", kind, id)
 		}
@@ -128,7 +128,12 @@ func TestClosingAlertBody(t *testing.T) {
 		{ClosingAlertEnded, func(c *ClosingAlert) { c.EndedAs, c.HalfPurged = "answered", []string{alertNumber} },
 			[]string{"the platform answered something else", "half purged: " + alertNumber, closingAlertHalf}, []string{closingAlertScrubbed}},
 		{ClosingAlertEnded, func(c *ClosingAlert) { c.EndedAs, c.Scrubbed = "answered", true }, []string{closingAlertScrubbed}, []string{closingAlertHalf}},
-		{ClosingAlertEnded, func(c *ClosingAlert) { c.EndedAs = "cancelled" }, []string{"The platform still says closed.", "closings restart"}, nil},
+		{ClosingAlertEnded, func(c *ClosingAlert) { c.EndedAs = "cancelled" }, []string{"The platform still says closed.", "closings restart", "are back, paused"}, []string{"closings cancel"}},
+		// The row is gone, or cancelled, and its numbers never came back.
+		{ClosingAlertEnded, func(c *ClosingAlert) { c.EndedAs, c.Held = "answered", []string{alertNumber} },
+			[]string{"still deleted, held back: " + alertNumber, "did not come back", "closings cancel " + alertSub + " -by NAME."}, []string{"is back, paused", closingAlertHalf}},
+		{ClosingAlertEnded, func(c *ClosingAlert) { c.EndedAs, c.Held = "cancelled", []string{alertNumber} },
+			[]string{"still deleted, held back: " + alertNumber, "closings cancel " + alertSub, "closings restart " + alertSub}, []string{"are back, paused"}},
 		{ClosingAlertEnded, func(c *ClosingAlert) { c.EndedAs, c.StoredClosed = "cancelled", false }, nil, []string{"closings restart"}},
 	} {
 		c := openClosing()
@@ -162,6 +167,7 @@ func TestClosingAlertRefusesAnythingElse(t *testing.T) {
 		"a name as a workspace":    func(c *ClosingAlert) { c.Workspace = "Vendas" },
 		"a UUID in another form":   func(c *ClosingAlert) { c.Sub = "{" + alertSub + "}" },
 		"a phone number purged":    func(c *ClosingAlert) { c.HalfPurged = []string{"5511999999999"} },
+		"a phone number held":      func(c *ClosingAlert) { c.Held = []string{"5511999999999"} },
 		"free text as a state":     func(c *ClosingAlert) { c.State = "Maria" },
 		"free text as a mode":      func(c *ClosingAlert) { c.Mode = "Maria" },
 		"free text as a blocker":   func(c *ClosingAlert) { c.Blockers = []string{"hold_open", "Maria's phone"} },

@@ -344,13 +344,36 @@ func TestClosingsCheckRollback(t *testing.T) {
 		past := w.at(t, "-1 day")
 		w.dated(t, p, own, past)
 		w.number(t, p.personal)
-		if r, err := w.c.CheckRollback(context.Background()); err != nil || len(r.Own) != 0 {
+		if r, err := w.c.CheckRollback(context.Background()); err != nil || len(r.Change) != 0 {
 			t.Fatalf("with no closing: %+v %v", r, err)
 		}
 		w.waits(t, p, "0 days")
 		r, err := w.c.CheckRollback(context.Background())
-		if err != nil || len(r.Refuse)+len(r.Warn) != 0 || len(r.Own) != 1 || r.Own[0].Sub != p.sub || r.Own[0].OwnDated != 2 || !r.Own[0].OwnFirst.Equal(past) {
+		if err != nil || len(r.Refuse)+len(r.Warn) != 0 || len(r.Change) != 1 || r.Change[0].Sub != p.sub || r.Change[0].OwnDated != 2 ||
+			!r.Change[0].OwnFirst.Equal(past) || r.Change[0].Sessions != 0 {
 			t.Fatalf("%+v %v", r, err)
+		}
+	})
+	// Nor does it know that a waiting closing's number is not to be logged
+	// out: said until its logout is done.
+	t.Run("a session left", func(t *testing.T) {
+		w := newApplyWorld(t)
+		p := w.person(t)
+		sessionStore(t, w.pool)
+		device := w.number(t, p.personal)
+		w.linked(t, p.personal, device, 7)
+		w.number(t, p.personal)
+		w.waits(t, p, "0 days")
+		r, err := w.c.CheckRollback(context.Background())
+		if err != nil || len(r.Refuse)+len(r.Warn) != 0 || len(r.Change) != 1 || r.Change[0].Sub != p.sub || r.Change[0].Sessions != 1 || r.Change[0].OwnDated != 0 {
+			t.Fatalf("%+v %v", r, err)
+		}
+		w.in(t, p.personal, func(tx pgx.Tx) error {
+			_, err := tx.Exec(context.Background(), `UPDATE devices SET status = 'logged_out' WHERE id = $1`, device)
+			return err
+		})
+		if r, err := w.c.CheckRollback(context.Background()); err != nil || len(r.Change) != 0 {
+			t.Fatalf("logged out: %+v %v", r, err)
 		}
 	})
 }

@@ -835,6 +835,35 @@ func TestCheckRollbackNamesThePersonsOwn(t *testing.T) {
 		"no closing stops a rollback\n")
 }
 
+// TestCheckRollbackNamesTheSessions: the older release logs the numbers of a
+// waiting closing out, and no valve stops that: said, and stops nothing.
+func TestCheckRollbackNamesTheSessions(t *testing.T) {
+	w := newCloser(t)
+	w.waits(t, "0 days")
+	w.excluded(t, `UPDATE devices SET status = 'offline', wa_leftover = '{"jid": "1@s.whatsapp.net", "registration_id": 7}' WHERE id = $1`, w.own[0])
+	w.says(t, 0, "-check-rollback", "closing sub="+w.p.sub.String(),
+		"  the older release logs 1 number of it out of WhatsApp within the hour, with no approval asked, and WS_DELETED_NUMBER_PURGE=hold does not stop it; "+
+			"a cancel after that gives them back to be linked again: if the closing may still be undone, cancel it first\n",
+		"no closing stops a rollback\n")
+}
+
+// TestCancelGivesBackUnderACancelledClosing: numbers a restore held back
+// under a closing its copy has as cancelled come back with the command the
+// list names, or the closing begins again.
+func TestCancelGivesBackUnderACancelledClosing(t *testing.T) {
+	w := newCloser(t)
+	cancel := "cancel " + w.p.sub.String() + " -by NAME gives them back"
+	w.waits(t, "0 days")
+	w.says(t, 0, "cancel "+w.p.sub.String()+" -by ana")
+	w.excluded(t, `UPDATE devices SET deleted_at = clock_timestamp(), purge_after = $1 WHERE id = ANY ($2)`, store.ClosingHoldDate, w.own)
+	w.says(t, 0, "", "  its closing is cancelled: contract closings "+cancel+", and contract closings restart "+w.p.sub.String()+" -by NAME takes the closing up again\n")
+	w.says(t, 0, "cancel "+w.p.sub.String()+" -by bia", "the closing was cancelled already, by ana: 2 numbers of workspace "+w.p.user.String()+" are back, paused\n")
+	if n := w.numbers(t, `deleted_at IS NULL AND paused`); n != 2 {
+		t.Fatalf("%d numbers are back", n)
+	}
+	w.says(t, 0, "cancel "+w.p.sub.String()+" -by bia", "already cancelled by ana at ")
+}
+
 // TestCancelWritesTheLedger: when the command returns, the deletion ledger
 // says each number came back; one that cannot be written is said, with how
 // to write it.

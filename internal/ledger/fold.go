@@ -34,7 +34,8 @@ type Device struct {
 	Moved bool
 	State string
 	// DeletedAt, PurgeAfter, DeletedBy, EventID and OccurredAt are the
-	// unreversed deletion's (excluded) or the purge's (purged).
+	// unreversed deletion's (excluded) or the purge's (purged), whose
+	// DeletedBy is its deletion's, nil when that line is not there.
 	DeletedAt, PurgeAfter time.Time
 	DeletedBy             *uuid.UUID
 	EventID               uuid.UUID
@@ -56,9 +57,11 @@ func (p Problem) String() string { return p.DeviceID.String() + ": " + p.Reason 
 // and never by time: the database's clock steps back under load, and a
 // duplicated deleted line can follow the recovered line that undid it.
 //
-//   - A purged line is final.
-//   - Otherwise a deletion is reversed exactly when a recovered line names
-//     its deleted_at. With none left, the number is live; with one, it is
+//   - A deletion, and its purge, is reversed exactly when a recovered line
+//     names its deleted_at. A purged number is recovered only where a restore
+//     had brought it back and its account's closing then ended.
+//   - A purged line not reversed is final.
+//   - Otherwise, with no deletion left, the number is live; with one, it is
 //     excluded with that deletion's dates; with more, lines were lost.
 //
 // Its workspace is the destination of its last move, followed from move to
@@ -93,29 +96,39 @@ func fold(id uuid.UUID, lines []Line) (Device, error) {
 	}
 	d.Workspace, d.Moved = workspace, moved
 
-	var purged *Line
-	for i := range lines {
-		l := &lines[i]
-		if l.Type == TypePurged && (purged == nil || l.PurgeAfter.Before(*purged.PurgeAfter)) {
-			purged = l
-		}
-	}
-	if purged != nil {
-		d.State, d.DeletedAt, d.PurgeAfter = StatePurged, *purged.DeletedAt, *purged.PurgeAfter
-		d.EventID, d.OccurredAt = purged.EventID, purged.OccurredAt
-		return d, nil
-	}
-
 	recovered := map[time.Time]Line{}
 	for _, l := range lines {
 		if l.Type == TypeRecovered {
 			recovered[l.DeletedAt.UTC()] = l
 		}
 	}
+	var purged *Line
+	for i := range lines {
+		l := &lines[i]
+		if l.Type != TypePurged {
+			continue
+		}
+		if _, ok := recovered[l.DeletedAt.UTC()]; !ok && (purged == nil || l.PurgeAfter.Before(*purged.PurgeAfter)) {
+			purged = l
+		}
+	}
+	if purged != nil {
+		d.State, d.DeletedAt, d.PurgeAfter = StatePurged, *purged.DeletedAt, *purged.PurgeAfter
+		d.EventID, d.OccurredAt = purged.EventID, purged.OccurredAt
+		for _, l := range lines {
+			if l.Type == TypeDeleted && l.DeletedAt.Equal(d.DeletedAt) {
+				d.DeletedBy = l.DeletedBy
+			}
+		}
+		return d, nil
+	}
+
 	var open []Line
 	seen := map[time.Time]bool{}
 	for _, l := range lines {
-		if l.Type != TypeDeleted {
+		// A purge left here is reversed, and may be all that is left of its
+		// deletion.
+		if l.Type != TypeDeleted && l.Type != TypePurged {
 			continue
 		}
 		at := l.DeletedAt.UTC()

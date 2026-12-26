@@ -322,11 +322,11 @@ func listClosings(ctx context.Context, c *store.Contract, all bool, out io.Write
 	if err != nil {
 		return err
 	}
-	w, open, unrecorded := &lines{w: out}, false, map[uuid.UUID]bool{}
+	w, open, states := &lines{w: out}, false, map[uuid.UUID]store.ClosingRow{}
 	for _, r := range list.Closings {
 		w.f("%s", closingLine(now, r))
 		closingNotes(w, r)
-		unrecorded[r.Sub] = r.State == store.ClosingNotRecorded
+		states[r.Sub] = r
 		open = open || r.State == store.ClosingNotRecorded || r.Open()
 	}
 	if open && list.Mode != store.ContractEnforce {
@@ -335,13 +335,17 @@ func listClosings(ctx context.Context, c *store.Contract, all bool, out io.Write
 	for _, h := range list.Unrecorded {
 		if len(h.Whole) > 0 {
 			w.f("held with no closing: workspace=%s sub=%s numbers=%s", h.Workspace, closingID(h.Sub), joinIDs(h.Whole))
-			switch {
-			case h.Sub == nil:
-				w.f("  an owner of the workspace recovers them, or purges them now")
-			case unrecorded[*h.Sub]:
-				w.f("  the closing is still to be recorded")
-			default:
-				w.f("  contract closings cancel %s -by NAME gives them back", *h.Sub)
+			if h.Sub == nil {
+				w.f("  an owner of the workspace recovers them, or purges them now; with none, whatserverd devices purge-deleted -device ID -now purges one")
+			} else {
+				switch r := states[*h.Sub]; {
+				case r.State == store.ClosingNotRecorded:
+					w.f("  the closing is still to be recorded")
+				case r.State == store.ClosingCancelled && r.StoredClosed:
+					w.f("  its closing is cancelled: contract closings cancel %s -by NAME gives them back, and contract closings restart %s -by NAME takes the closing up again", r.Sub, r.Sub)
+				default:
+					w.f("  contract closings cancel %s -by NAME gives them back", *h.Sub)
+				}
 			}
 		}
 		if len(h.HalfPurged) > 0 {
@@ -376,10 +380,16 @@ func checkClosingsRollback(ctx context.Context, c *store.Contract, _ closingTool
 			w.f("  the older release purges %s of it on a date, with no approval asked", numbers(row.Dated))
 		}
 	}
-	for _, row := range r.Own {
+	for _, row := range r.Change {
 		w.f("%s", closingLine(now, row))
-		w.f("  the older release purges %s the person had deleted on their own dates, the first %s, with no approval asked; WS_DELETED_NUMBER_PURGE=hold keeps them",
-			numbers(row.OwnDated), dateOrOnce(now, *row.OwnFirst))
+		if row.OwnDated > 0 {
+			w.f("  the older release purges %s the person had deleted on their own dates, the first %s, with no approval asked; WS_DELETED_NUMBER_PURGE=hold keeps them",
+				numbers(row.OwnDated), dateOrOnce(now, *row.OwnFirst))
+		}
+		if row.Sessions > 0 {
+			w.f("  the older release logs %s of it out of WhatsApp within the hour, with no approval asked, and WS_DELETED_NUMBER_PURGE=hold does not stop it; "+
+				"a cancel after that gives them back to be linked again: if the closing may still be undone, cancel it first", numbers(row.Sessions))
+		}
 	}
 	if len(r.Refuse) == 0 {
 		w.f("no closing stops a rollback")
@@ -751,7 +761,11 @@ func cancelClosing(ctx context.Context, c *store.Contract, t closingTools, sub u
 		return w.err
 	}
 	if done.Unrecorded {
-		w.f("no closing was recorded: %s of workspace %s are back, paused", numbers(len(done.Back)), done.Workspace)
+		why := "no closing was recorded"
+		if was.CanceledAt != nil {
+			why = "the closing was cancelled already, by " + was.CanceledBy
+		}
+		w.f("%s: %s of workspace %s are back, paused", why, numbers(len(done.Back)), done.Workspace)
 		return ledgered()
 	}
 	account := "account " + closingID(was.User) + " stays as it was"

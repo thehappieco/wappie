@@ -77,6 +77,7 @@ type rig struct {
 	dir  string
 	mode string
 	half []uuid.UUID
+	held []uuid.UUID
 	look Look
 	sent []string
 	last mailer.ClosingAlert
@@ -99,7 +100,7 @@ func newRig(dir string) *rig {
 		Held: func(_ context.Context, ws uuid.UUID) (store.HeldNumbers, error) {
 			h := store.HeldNumbers{Workspace: ws}
 			if ws == home {
-				h.HalfPurged = r.half
+				h.HalfPurged, h.Whole = r.half, r.held
 			}
 			return h, r.unheld
 		},
@@ -478,6 +479,24 @@ func TestEmptiedClosingIsMailedByItsApproval(t *testing.T) {
 	s := seen(subA)
 	s.Emptied = true
 	newRig(t.TempDir()).at(t, t0.Add(day), "unconfirmed:0f8f", s)
+}
+
+// The row gone, by a release that knows no closing or a restore, and the
+// numbers never given back: the end names them, and not as numbers that are
+// back. So does a cancel that leaves some.
+func TestEndNamesWhatIsStillHeld(t *testing.T) {
+	r := newRig(t.TempDir())
+	r.at(t, t0, "", waiting(subA, t0))
+	r.held = []uuid.UUID{lost}
+	r.at(t, t0.Add(time.Minute), "ended:0f8f")
+	if c := r.last; c.EndedAs != "answered" || !slices.Equal(c.Held, []string{lost.String()}) || len(c.HalfPurged) != 0 {
+		t.Fatalf("the end: %+v", c)
+	}
+	r.at(t, t0.Add(2*time.Minute), "", waiting(subB, t0))
+	r.at(t, t0.Add(3*time.Minute), "ended:5b0e", cancelled(subB, t0))
+	if c := r.last; c.EndedAs != "cancelled" || !slices.Equal(c.Held, []string{lost.String()}) {
+		t.Fatalf("the cancel: %+v", c)
+	}
 }
 
 // What an ended closing left half purged that cannot be read is no reason

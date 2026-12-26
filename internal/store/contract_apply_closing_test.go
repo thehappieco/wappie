@@ -612,6 +612,14 @@ func (w *applyWorld) restored(t *testing.T, p applyPerson) {
 	if _, err := store.ExportLedger(ctx, w.pool, p.personal, &ledger.File{Path: path}); err != nil {
 		t.Fatal(err)
 	}
+	w.replayedOver(t, p, readLedger(t, path))
+}
+
+// replayedOver puts p's workspace back to a copy from before any deletion
+// and any closing, and replays lines over it.
+func (w *applyWorld) replayedOver(t *testing.T, p applyPerson, lines []ledger.Line) store.ReplayReport {
+	t.Helper()
+	ctx := context.Background()
 	w.in(t, p.personal, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE devices SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL, wa_leftover = NULL, paused = false, pause_cause = NULL`); err != nil {
 			return err
@@ -621,9 +629,11 @@ func (w *applyWorld) restored(t *testing.T, p applyPerson) {
 	})
 	w.exec(t, `DELETE FROM contract_closings`)
 	w.exec(t, `DELETE FROM contract_accounts`)
-	if _, err := store.ReplayLedger(ctx, w.pool, readLedger(t, path), store.ReplayOptions{SnapshotTime: w.at(t, "-1 day")}); err != nil {
-		t.Fatal(err)
+	r, err := store.ReplayLedger(ctx, w.pool, lines, store.ReplayOptions{SnapshotTime: w.at(t, "-1 day")})
+	if err != nil {
+		t.Fatalf("the replay: %v\n%s", err, r)
 	}
+	return r
 }
 
 // Restored so, the numbers are deleted again, by nobody, and an active

@@ -333,7 +333,7 @@ func (a *Alerts) send(ctx context.Context, f file, c claim, now time.Time) {
 			c.mail.Sooner, c.mail.BlockersUnknown = look.Sooner, err != nil
 		}
 		if c.kind == mailer.ClosingAlertEnded && c.mail.EndedAs != "forgotten" {
-			c.mail.HalfPurged, sendErr = a.halfPurged(ctx, c.mail.Workspace)
+			c.mail.HalfPurged, c.mail.Held, sendErr = a.left(ctx, c.mail.Workspace)
 		}
 		if sendErr == nil {
 			sendErr = ctx.Err()
@@ -358,23 +358,27 @@ func (a *Alerts) send(ctx context.Context, f file, c claim, now time.Time) {
 	}
 }
 
-// halfPurged are the numbers of the workspace, "" for none, that the end of
-// its closing left half purged.
-func (a *Alerts) halfPurged(ctx context.Context, workspace string) (out []string, err error) {
+// left are the numbers of the workspace, "" for none, that the end of its
+// closing left half purged, and those still deleted and held back: a release
+// that knows no closing took the row away, or a restore did.
+func (a *Alerts) left(ctx context.Context, workspace string) (half, whole []string, err error) {
 	if workspace == "" || a.Held == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	id, err := uuid.Parse(workspace)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, lookBudget)
 	defer cancel()
 	held, err := a.Held(ctx, id)
 	for _, n := range held.HalfPurged {
-		out = append(out, n.String())
+		half = append(half, n.String())
 	}
-	return out, err
+	for _, n := range held.Whole {
+		whole = append(whole, n.String())
+	}
+	return half, whole, err
 }
 
 // finish ends the claim in s, and says whether s changed. A failed one is

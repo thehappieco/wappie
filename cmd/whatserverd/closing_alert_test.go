@@ -145,6 +145,23 @@ func TestClosingAlertsOverTheirRows(t *testing.T) {
 	}
 }
 
+// TestEndedMailNamesWhatIsHeld: a release that knows no closing took the row
+// away with an active document, and left its numbers held back: the end's
+// mail names them, and the command that gives them back works.
+func TestEndedMailNamesWhatIsHeld(t *testing.T) {
+	w, dir := newCloser(t), t.TempDir()
+	w.waits(t, "0 days")
+	w.shift(t, "10 minutes")
+	w.mailed(t, dir, mailer.ClosingAlertWaits)
+	w.put(t, w.p, "active", nil)
+	execSQL(t, w.pool, `DELETE FROM contract_closings`)
+	c := w.mailed(t, dir, mailer.ClosingAlertEnded)
+	if c.EndedAs != "answered" || len(c.HalfPurged) != 0 || !slices.Equal(c.Held, []string{w.own[0].String(), w.own[1].String()}) {
+		t.Fatalf("the end: %+v", c)
+	}
+	w.says(t, 0, "cancel "+w.p.sub.String()+" -by ana", "no closing was recorded: 2 numbers of workspace "+w.p.user.String()+" are back, paused\n")
+}
+
 // Every blocker the store knows has its words in the mail.
 func TestClosingAlertsKnowEveryBlocker(t *testing.T) {
 	for _, b := range []store.ClosingBlocker{store.BlockerNotAllowed, store.BlockerNumbersLeft, store.BlockerLogoutWaits, store.BlockerObjectsLeft,
