@@ -3,6 +3,7 @@ package obs
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"regexp"
 	"strings"
@@ -54,12 +55,26 @@ var (
 	// secretRE is a secret written as key=value outside a URL: a DSN in its
 	// other form, or a signed header sent back to us.
 	secretRE = regexp.MustCompile(`(?i)\b(password|passwd|sslpassword|secret|token|auth|signature|credential)=("[^"]*"|'[^']*'|[^\s&,;"']+)`)
+	// jwtRE is a signed token, and secretShapeRE a run that could be one of
+	// ours: 32 random bytes in base64url, as every key, session, invitation
+	// and ticket here is.
+	jwtRE         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
+	secretShapeRE = regexp.MustCompile(`[A-Za-z0-9_-]{43,}`)
 )
+
+const digits = "0123456789"
 
 // Redact masks the identifiers and the secrets in s.
 func Redact(s string) string {
 	s = urlRE.ReplaceAllStringFunc(s, redactURL)
 	s = secretRE.ReplaceAllString(s, "$1=…")
+	s = jwtRE.ReplaceAllString(s, "…")
+	s = secretShapeRE.ReplaceAllStringFunc(s, func(run string) string {
+		if len(run) == 43 && strings.ContainsAny(run, digits) && strings.ToLower(run) != run && strings.ToUpper(run) != run {
+			return "…"
+		}
+		return run
+	})
 	s = tokenRE.ReplaceAllStringFunc(s, func(token string) string {
 		if m := jidRE.FindStringSubmatch(token); m != nil {
 			return "…" + m[2] + m[3] + "@" + m[4]
@@ -128,4 +143,19 @@ func anyText(v any) (text string, whole bool) {
 		return text, true
 	}
 	return string(b), false
+}
+
+// Stderr returns w behind the same mask, for what a program writes there
+// without its logger: the error it stops with, and Go's own log package,
+// which net/http's servers and slog's default logger write to. A write is
+// masked by itself, so a line must come in one.
+func Stderr(w io.Writer) io.Writer { return maskedWriter{w} }
+
+type maskedWriter struct{ w io.Writer }
+
+func (m maskedWriter) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(m.w, Redact(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }

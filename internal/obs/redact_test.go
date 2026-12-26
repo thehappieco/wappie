@@ -35,6 +35,11 @@ func TestIdentifiersAreMaskedOnTheWayOut(t *testing.T) {
 		"postgres://user:hunter2@db:5432/x?sslmode=disable":        "postgres://user:…@db:5432/x?…",
 		`parse "postgres://user:hun/t@er%2@db:5432/x": bad escape`: `parse "postgres://user:…@db:5432/x": bad escape`,
 		"http://127.0.0.1:18093/healthz":                           "http://127.0.0.1:18093/healthz",
+		// A key of ours keeps the prefix that names it; a digest is no secret.
+		"key 0a1b2c3d.Zm9vYmFyYmF6cXV4MDEyMzQ1Njc4OWFiY2RlZmdoaWo refused":               "key 0a1b2c3d.… refused",
+		"Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln-_bmF0dXJl":                     "Bearer …",
+		"sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855":        "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"/opt/wappie/releases/window-pilot-20261226T041756Z-0123456789ab-and-more-of-it": "/opt/wappie/releases/window-pilot-20261226T041756Z-0123456789ab-and-more-of-it",
 		// The same secrets outside a URL.
 		"host=db user=u password=hunter2 dbname=x": "host=db user=u password=… dbname=x",
 		`password='two words' dbname=x`:            "password=… dbname=x",

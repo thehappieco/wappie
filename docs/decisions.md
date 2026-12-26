@@ -1031,7 +1031,10 @@ secret written as `key=value` loses its value, and an error, a list or a
 struct is masked like a string. The same goes for what an upload that failed
 answers its caller, and for `media.download_error`. A node that whatsmeow
 prints at WARN or ERROR is cut to its tag, its kind and its children's tags,
-since no pattern can tell a person's name in it. A search of the pilot's whole
+since no pattern can tell a person's name in it. What a program writes to
+stderr without its logger (the error it stops with, and Go's own log package,
+which net/http's servers use) goes through the same mask, since a unit's
+stderr is its journal. Only a crash of the Go runtime itself does not. A search of the pilot's whole
 log found that no secret had ever been written this way.
 
 **The account wrap is bound to the address.** Every other seal carries its row
