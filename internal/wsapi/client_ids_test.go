@@ -3,6 +3,7 @@ package wsapi_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -50,7 +51,7 @@ func (w *wrongTypes) take() []string {
 // it cannot read as one.
 func TestAnIDThatIsNoneNeverReachesPostgres(t *testing.T) {
 	var wrong wrongTypes
-	c := newConsoleOn(t, pgtest.FreshWith(t, migrate.Run, func(cfg *pgxpool.Config) { cfg.ConnConfig.Tracer = &wrong }))
+	c := newConsoleOn(t, pgtest.FreshWith(t, migrate.Run, func(cfg *pgxpool.Config) { cfg.ConnConfig.Tracer = &wrong }), slog.New(slog.DiscardHandler))
 	owner := wsapi.Hello{Session: c.account(t, "owner@acme.test", "owner")}
 	pub, _, err := seal.GenerateKeyPair()
 	if err != nil {

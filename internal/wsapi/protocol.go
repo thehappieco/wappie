@@ -156,8 +156,8 @@ type Hello struct {
 	APIKey  string `json:"api_key,omitempty"`
 	Session string `json:"session,omitempty"`
 	Version int    `json:"version"`
-	// ClientID is free-form and appears in server logs. Useful when several
-	// consumers share one key.
+	// ClientID is free-form, and appears in server logs when it is a short
+	// name (loggedClient). Useful when several consumers share one key.
 	ClientID string `json:"client_id,omitempty"`
 }
 

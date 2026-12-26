@@ -324,8 +324,6 @@ func (s *session) handleAPIKeyCreate(ctx context.Context, f Frame) {
 		return
 	}
 	prefix, _, _ := strings.Cut(key, ".")
-	s.log.Info("api key issued", "prefix", prefix, "name", name, "scope", scope,
-		"acts_as", actsAsName, "by", who.email)
 
 	// Looked up rather than assembled, so the timestamps a client shows are the
 	// ones the database recorded.
@@ -334,6 +332,8 @@ func (s *session) handleAPIKeyCreate(ctx context.Context, f Frame) {
 	if actsAs != nil {
 		info.ActsAsID = actsAs.String()
 	}
+	// Neither name: a customer typed both, and the prefix and the id say which.
+	s.log.Info("api key issued", "prefix", prefix, "scope", scope, "acts_as", info.ActsAsID, "by", who.email)
 	for _, id := range deviceIDs {
 		info.DeviceIDs = append(info.DeviceIDs, id.String())
 	}

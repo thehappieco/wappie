@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -570,6 +571,10 @@ func (s *session) run(ctx context.Context) {
 	s.readLoop(ctx)
 }
 
+// loggedClient is a client id that a program chose as its name, and not a
+// sentence, a number with its plus or an address.
+var loggedClient = regexp.MustCompile(`^[a-z0-9._-]{1,40}$`)
+
 // handshake reads and validates the hello frame. It returns the error code to
 // report alongside the error, so the client can tell a version mismatch from
 // bad credentials without parsing prose.
@@ -624,7 +629,10 @@ func (s *session) handshake(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	s.tenant, s.who, s.clientID = tenant, who, hello.ClientID
 	s.mu.Unlock()
-	s.log = s.log.With("tenant", tenant, "client", hello.ClientID)
+	s.log = s.log.With("tenant", tenant)
+	if loggedClient.MatchString(hello.ClientID) {
+		s.log = s.log.With("client", hello.ClientID)
+	}
 	if who.person {
 		s.log = s.log.With("account", who.email)
 	}

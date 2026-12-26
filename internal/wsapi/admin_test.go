@@ -47,10 +47,10 @@ type console struct {
 
 func newConsole(t *testing.T) *console {
 	t.Helper()
-	return newConsoleOn(t, pgtest.Fresh(t, migrate.Run))
+	return newConsoleOn(t, pgtest.Fresh(t, migrate.Run), slog.New(slog.DiscardHandler))
 }
 
-func newConsoleOn(t *testing.T, pool *pgxpool.Pool) *console {
+func newConsoleOn(t *testing.T, pool *pgxpool.Pool, lg *slog.Logger) *console {
 	t.Helper()
 	ctx := context.Background()
 
@@ -71,7 +71,7 @@ func newConsoleOn(t *testing.T, pool *pgxpool.Pool) *console {
 		Keys: keys, Sessions: users, Accounts: users,
 		Devices: devices, Messages: store.NewMessages(pool),
 		Keys2: store.NewKeys(pool),
-		Log:   slog.New(slog.DiscardHandler),
+		Log:   lg,
 	}))
 	t.Cleanup(srv.Close)
 
@@ -136,6 +136,40 @@ func wantError(t *testing.T, f wsapi.Frame, code string) wsapi.Error {
 		t.Fatalf("error code = %q, want %q (%s)", e.Code, code, e.Message)
 	}
 	return e
+}
+
+// What a customer typed as a name stays out of the log: a key goes by its
+// prefix, the account it acts as by its id, and a program by its client id
+// only when that is a short name.
+func TestNoTypedNameIsLogged(t *testing.T) {
+	logged := &lockedBuffer{}
+	c := newConsoleOn(t, pgtest.Fresh(t, migrate.Run), slog.New(slog.NewTextHandler(logged, nil)))
+	service, err := c.users.CreateService(t.Context(), c.tenant, "reception-of-ana", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := c.account(t, "owner@acme.test", "owner")
+	for client, shown := range map[string]bool{"wsctl": true, "Maria, +55 11 99999-8888": false, "": false, strings.Repeat("a", 41): false} {
+		created := payload[wsapi.APIKeyCreated](t, ask(t, c, wsapi.Hello{Session: token, ClientID: client}, wsapi.TypeKeyCreate,
+			wsapi.APIKeyRequest{Name: "Key of Ana", Scope: "read", ActsAs: service.ID.String()}))
+		var line string
+		for _, l := range strings.Split(logged.String(), "\n") {
+			if strings.Contains(l, "api key issued") && strings.Contains(l, "prefix="+created.Info.Prefix+" ") {
+				line = l
+			}
+		}
+		if !strings.Contains(line, "acts_as="+service.ID.String()) {
+			t.Errorf("the line does not say which account: %q", line)
+		}
+		if strings.Contains(line, "client=") != shown {
+			t.Errorf("client id %q: %q", client, line)
+		}
+	}
+	for _, typed := range []string{"Ana", "reception", "Maria"} {
+		if strings.Contains(logged.String(), typed) {
+			t.Errorf("%q reached the log: %s", typed, logged)
+		}
+	}
 }
 
 func TestAPIKeyCannotMintAPIKeys(t *testing.T) {
