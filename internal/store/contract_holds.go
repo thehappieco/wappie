@@ -503,12 +503,27 @@ func (h heldAccount) emptySavedTx(ctx context.Context, tx pgx.Tx, as HoldEnd) (i
 }
 
 // closedKeysTx are the saved AI keys that go though the hold stays: all of
-// them, once a settled document says the account is closed.
+// them, once a settled document says the account is closed and no operator
+// cancelled that.
 func (h heldAccount) closedKeysTx(ctx context.Context, tx pgx.Tx) ([]uuid.UUID, error) {
 	if h.doc == nil || h.doc.Status != "closed" || !h.st.settled() {
 		return nil, nil
 	}
+	if canceled, err := h.canceledTx(ctx, tx); err != nil || canceled {
+		return nil, err
+	}
 	return h.savedKeysEndTx(ctx, tx, HoldGone)
+}
+
+// canceledTx reports a closing an operator cancelled, with the document
+// still closed: the hold stays, with everything it keeps.
+func (h heldAccount) canceledTx(ctx context.Context, tx pgx.Tx) (bool, error) {
+	if h.doc == nil || h.doc.Status != "closed" {
+		return false, nil
+	}
+	var canceled bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM contract_closings WHERE sub = $1 AND canceled_at IS NOT NULL)`, h.Sub).Scan(&canceled)
+	return canceled, err
 }
 
 // emptyTx empties the saved AI keys ids, and says how many.
@@ -715,7 +730,8 @@ func (c *Contract) HoldTold(ctx context.Context, id uuid.UUID, by string) error 
 // key, was not the last owner's, and the generation is settled. It never
 // deletes a number's key: a row that says another person has it proves
 // nothing. The saved AI keys of a closed account go though its hold stays
-// (closedKeysTx). One hold's failure does not stop the next; the first is returned.
+// (closedKeysTx), but for one whose closing an operator cancelled, which ends
+// no hold either. One hold's failure does not stop the next; the first is returned.
 func (c *Contract) RecheckHolds(ctx context.Context, limit int) (HoldRecheck, error) {
 	var out HoldRecheck
 	if s, err := c.State(ctx); err != nil {
@@ -870,6 +886,9 @@ func (h heldAccount) end(ctx context.Context, tx pgx.Tx) (HoldEnd, error) {
 	}
 	if h.LastOwner {
 		return "", nil
+	}
+	if canceled, err := h.canceledTx(ctx, tx); err != nil || canceled {
+		return "", err
 	}
 	var keeps bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM contract_held_grants WHERE hold_id = $1)`, h.ID).Scan(&keeps); err != nil || keeps {
