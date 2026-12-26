@@ -194,3 +194,17 @@ func allTenantIDs(ctx context.Context, pool *pgxpool.Pool) ([]uuid.UUID, error) 
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }
+
+// teamIDs are the workspaces that are no person's own.
+func teamIDs(ctx context.Context, pool *pgxpool.Pool) (map[uuid.UUID]bool, error) {
+	rows, err := pool.Query(ctx, `SELECT id FROM tenants WHERE kind <> 'personal'`)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	out := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		out[id] = true
+	}
+	return out, err
+}

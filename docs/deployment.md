@@ -427,10 +427,15 @@ A closing that ended before these alerts first saw it mails no end.
 
 **The mail.** To `WS_SECURITY_ALERT_EMAIL` alone. It names the `sub`, the
 workspace's id, where the closing stands, its times, the days left, how many
-numbers are deleted and purged, and from the first mail what already stops it
+numbers are purged and how many are deleted and not purged yet, and from the
+first mail what already stops it
 and does not go away by itself: live billing, an open hold, files no row
 names. A closing past its date names every
-[blocker](contract.md#closing-an-account). With an open hold it says what
+[blocker](contract.md#closing-an-account), or says that none is seen from here
+and the server's log has why. It names each number the person had deleted that
+goes before the closing's date, and when. One whose document no longer says
+closed says that in place of the days left, and one of which only the account
+is left says so. With an open hold it says what
 becomes of the history that hold keeps. An end names each number left half
 purged. It gives the commands that show the closing and cancel it, and never
 one that approves. It carries no name, address, phone number or label: the
@@ -620,7 +625,8 @@ for its purge") and of a pass that ran out of its budget.
 purge for an incident, and each pass logs WARN "deleted-number purges are
 held" with the number due. It is never a way to keep a number past its 30
 days: a suspended or closed workspace's numbers are purged on their date
-too.
+too. It also stops the last step of a [closing](contract.md#closing-an-account):
+nobody is taken out of another workspace or forgotten while it is set.
 
 ### Operator commands
 
@@ -848,7 +854,12 @@ stopped:
    - Then, per workspace in one transaction, every exclusion and purge
      before any recovery. A number the ledger says is deleted is excluded
      again with the ledger's dates, off every restricted key, its assistant
-     connections ended. One it says was purged is excluded and left due, so
+     connections ended. One an account's [closing](contract.md#closing-an-account)
+     deleted is held back instead, whatever its date: the copy may know nothing
+     of the closing, and it is purged only once the closing is recorded and
+     approved again. Every open closing in the copy loses its confirmation and
+     its approval, which the report counts: it may have been cancelled since.
+     One it says was purged is excluded and left due, so
      the first janitor pass purges it. One it says was recovered is
      recovered with no window or capacity check, and a workspace left over
      its plan is reported. A recovery that cannot apply (the phone is
@@ -860,7 +871,10 @@ stopped:
    - Whatever stops it (a refusal, a missing or damaged ledger, one that
      adds nothing, a flag it cannot read), its error ends with `do not start
      wappie-api`, and it exits non-zero.
-5. **Start the server.**
+5. **Start the server**, with `WS_DELETED_NUMBER_PURGE=hold` when an account
+   was ever closed at the platform or the copy's contract is on:
+   [Restoring with the contract](#restoring-with-the-contract) says when to take
+   it off.
 
 A snapshot taken while a number was deleted keeps its `purge_after`, so the
 janitor still purges it on time. If the host is lost, a deletion made after
@@ -1341,7 +1355,10 @@ before the switch comes back at `observe`, where nothing is applied. A start
 says so with an ERROR when `WS_CONTRACT_EXPECTED_MODE` is set. In this order,
 between the replay and the first request:
 
-1. nginx stays closed.
+1. nginx stays closed, and `WS_DELETED_NUMBER_PURGE=hold` is set before the
+   start, whatever the mode: the copy may hold a closing that was cancelled
+   since, or an approval that was. No number is purged and nobody is forgotten
+   while it is set.
 2. Start `whatserverd` normally, never `-maintenance`: only the leader asks
    and applies.
 3. `whatserverd contract ask`, until it exits `0`.
@@ -1356,6 +1373,14 @@ between the replay and the first request:
    `account_suspended`, `sessions_ended` or `credentials_stopped` line
    remains.
 5. `whatserverd contract status --check`, then open nginx.
+6. Before the purges are on again, compare `whatserverd contract closings` and
+   `whatserverd devices list-deleted` with what was so before the restore. An
+   approval in the copy may have been cancelled since: the replay takes back
+   those of every open closing, and with no replay `whatserverd contract closings
+   restart S -by NAME` does it for one.
+   [Cancel](contract.md#closing-an-account) each closing that had been
+   cancelled, and approve again only what the owner says yes to again. Only
+   then take `WS_DELETED_NUMBER_PURGE=hold` off, and restart.
 
 A restore of the platform's database is the platform's: Wappie sees its new
 generation, or `gone`, and subscribes everyone again by itself. If a
@@ -1372,7 +1397,11 @@ schema, but its janitor knows no approval: it purges a number on its date, at
 1. `whatserverd contract closings -check-rollback` must exit `0`. When it
    exits `3`, finish or [cancel](contract.md#closing-an-account) each closing
    it names. A cancelled one is only warned about: the older binary disables
-   the account again with its next document, and deletes nothing.
+   the account again with its next document, and deletes nothing. It also exits
+   `0` with a line for each open closing with numbers the person had deleted
+   before: this release holds them back, and the older one purges them on their
+   own dates, at once if past, with no approval. To keep them set
+   `WS_DELETED_NUMBER_PURGE=hold` for the older release too.
 2. In an emergency set `WS_DELETED_NUMBER_PURGE=hold` first, which stops the
    older janitor, and not its `devices purge-deleted`.
 

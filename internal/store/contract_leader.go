@@ -78,6 +78,11 @@ const (
 	// closing's account that it is not closed, or not as the stored document
 	// says it.
 	ContractErrorClosingContradicted = "closing_contradicted"
+	// ContractErrorClosingRefused: the database refused to delete a closing's
+	// person (BlockerRefused); ContractErrorClosingLook: the look before it
+	// took too long (BlockerLook).
+	ContractErrorClosingRefused = "closing_refused"
+	ContractErrorClosingLook    = "closing_look"
 	// ContractErrorSnapshotParked: a workspace's snapshot parked, after a
 	// day of not_found or on an invalid_request; ContractErrorSnapshotInvalid:
 	// one Wappie would not send (over README 8's limits, or not valid).

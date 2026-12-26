@@ -2102,7 +2102,7 @@ clean until its bounds pass:
   `ent_feed_silent`, `ent_reset_loop`, `ent_ack_failing`,
   `ent_enforce_in_e0`, `usage_mismatch`, `usage_invalid`, and slice 19's
   `trial_key`, `event_record`, the apply's `apply_failed`, and the closings'
-  `closing_contradicted`;
+  `closing_contradicted`, `closing_refused` and `closing_look`;
 - `the mode is <mode>, and WS_CONTRACT_EXPECTED_MODE says <mode>`, at once,
   when the database's mode is the lower: a restored copy from before a
   switch, or a way back that `WS_CONTRACT_EXPECTED_MODE` was not told of;
@@ -2296,11 +2296,13 @@ not recorded, comes at each pass until an operator looks: "contract apply: an
 open closing names another workspace, with deleted numbers: it is not
 replaced" (`personal_mismatch`). So does "contract closing: the database
 refuses to forget the person; nothing is written" (its `sqlstate`, `table` and
-`constraint`), once a closing's last step runs. The other ERRORs of the
-closings come once for as long as they stay: "contract closing: the platform
+`constraint`; `closing_refused`, recorded), once a closing's last step runs.
+The other ERRORs of the closings come once for as long as they stay: "contract closing: the platform
 does not say again that the account is closed; nothing goes on"
 (`closing_contradicted`, recorded) and "contract closing: the look for the
-person in every workspace took too long; they are not forgotten". Every other
+person in every workspace took too long; they are not forgotten"
+(`closing_look`, recorded). The two recorded of a last step are recorded again
+every 12 hours while they stay. Every other
 step that does not go on is WARN "contract closing: a step does not go on; it
 is tried again", once too: its `class` is one of a failure's, or `files` (the
 bucket could not be read), `unsettled`, `mismatch`, `active` or
@@ -2745,7 +2747,8 @@ reads everything again, refuses with nothing written, and is tried again:
    workspace's prefix that no row names, or a bucket that could not be read,
    keeps them: nothing is ever deleted by its prefix, and an operator decides
    on such a file. What keeps the person is logged once, and it is tried again
-   after 5 minutes, then less often, up to every 30;
+   after 5 minutes, then less often, up to every 30. While
+   `WS_DELETED_NUMBER_PURGE=hold` this step does not run at all;
 5. the [sweep](#sign-in-the-round-and-the-sweep) unsubscribes them. A late sign-in of theirs is
    refused and subscribes us to them again, until the next sweep.
 
@@ -2761,19 +2764,27 @@ A closing stands at one of these:
 | `seen` | the account is disabled; its numbers are not all deleted, or the platform did not say again that it is closed |
 | `waiting` | confirmed, and waiting for an operator: nothing is purged |
 | `approved` | its numbers are purged from the closing's date on |
-| `held` | nothing is left but the account a [hold](#held-removals) elsewhere needs: its id and keys, disabled, with no name or address |
+| `held` | approved, and nothing is left but the account a [hold](#held-removals) elsewhere needs: its id and keys, disabled, with no name or address |
 | `cancelled` | an operator undid it, and the platform still says closed |
 | `forgotten` | the account and its personal workspace are gone, and the platform still sends us the `sub` |
 | `done` | unsubscribed: only this record is left |
 
+An account emptied so (`only the account is left`) goes back to `seen` when its
+approval no longer counts, as after the platform's new generation, and then
+needs a new one like any other; `approve` says that only the account is left.
+
 - **`closings`** lists them, the first seen first: `closing sub=… user=…
-  workspace=… state=… seen=… numbers=… purge_due=… days_left=…
-  answered=…`. The numbers and the account must be gone 30 days after the
+  workspace=… state=… seen=… numbers=… purged=… purge_due=… days_left=…
+  answered=…`. `numbers` are those deleted and not purged yet, and `purged`
+  those gone whole since the closing was seen. The numbers and the account must
+  be gone 30 days after the
   closing was first seen, and `days_left` counts to there, `0` once they are
   over. `on hold: mode observe` follows an open one below `enforce`, where no
-  step goes on. It leaves out those `done` but with `-all`, and also lists the
-  numbers held back, or half purged, that no closing explains. `no closing`
-  when there is nothing.
+  step goes on; there, a line also says of an open one that `the platform's
+  document no longer says closed`: it ends at `enforce`, or with `cancel`. It
+  leaves out those `done` but with `-all`, and also lists the numbers held
+  back, or half purged, that no closing explains, with the `sub` to `cancel`,
+  which gives them back. `no closing` when there is nothing.
 - **`closings show`** adds each time, each number with its dates, who
   deleted it, its WhatsApp logout (`confirmed`, `no session` or `N of 3
   failed`) and whether its purge began; what each team loses with the person
@@ -2784,21 +2795,32 @@ A closing stands at one of these:
   `not_allowed` (the approval, its date, the mode or the platform's fresh
   answer is missing), `numbers_left`, `logout_waits`, `objects_left`,
   `files_left`, `events_left`, `assistants_left`, `billing_live`, `moving`,
-  `still_member`, `traces_left` and `hold_open`. A bucket that could not be
-  read is said, and never taken for an empty one.
+  `still_member`, `traces_left`, `hold_open` and `purges_held`
+  (`WS_DELETED_NUMBER_PURGE=hold`). `not_allowed` goes by an answer of the last
+  hour, as the purge does; the step itself asks anew. A bucket that could not
+  be read is said, and never taken for an empty one; with none configured the
+  account never goes, and `files_left` says so. Two are met by the leader's
+  last step alone, and shown for a day after it recorded them, while no other
+  ERROR was recorded since: `refused_by_database` and `look_too_long`. With
+  none of these on a closing past its date, `status --check` says `nothing seen
+  here blocks it`: the server's log has why, in its lines `contract closing: …`.
+  A number purged since the closing was seen is listed as `purged whole`.
 - **`closings approve`** without `-numbers` says what goes for good and from
   when, and stops there (exit `3`). With it, it has the running server ask the
   platform about the person, waits up to 30 seconds for the answer, and gives
   each number the closing's date: 28 days after the closing was first seen, or
   now if that is past or with `-now`. A number the person had deleted before
-  keeps its own date if that is sooner. It is refused with nothing approved
+  keeps its own date if that is sooner and still to come: each is named with
+  its date, before the approval and after it, and a cancel saves it only until
+  then. One whose own date passed while the closing waited goes on the
+  closing's, never at once. It is refused with nothing approved
   when the closing is `not confirmed yet`, when there is `no fresh answer from
   the platform` or it `now answers something else`, when the generation is not
   settled, below `enforce`, when it was cancelled, when the numbers are not `N`,
   and while a subscription, a checkout or a billing event is live in the
   workspace. The first approver stands: a second approval changes nothing,
   unless `-now` brings the date nearer. While `WS_DELETED_NUMBER_PURGE=hold` it
-  warns that nothing is purged.
+  warns that nothing is purged and nobody forgotten.
 - **`closings cancel`** undoes a closing in any mode, until the name and
   address are gone: its numbers come back paused, those the person had deleted
   stay deleted, and the account is enabled unless an operator had disabled it.
@@ -2806,7 +2828,12 @@ A closing stands at one of these:
   is refused, naming each such number, and `-partly` saves the rest: a number
   half purged [stays so](#suspension-recovery-and-closing). While the
   platform's document still says closed the person cannot sign in through it,
-  and the record stays, `cancelled`, so that it is not applied again.
+  and the record stays, `cancelled`, so that it is not applied again. The
+  numbers that came back are in the [deletion
+  ledger](deployment.md#deleted-numbers-and-the-deletion-ledger) when it
+  returns, or a warning says that it could not be written: run `whatserverd deletions export-ledger` then,
+  before any restore. While the platform says closed and no closing is recorded
+  yet, `cancel` and `restart` say so and change nothing.
 - **`closings restart`** has a cancelled closing, or one approved by
   mistake, begin again: it is confirmed anew and needs a new approval, and the
   30 days do not begin again. `contract account lift` is refused for the
@@ -2814,7 +2841,11 @@ A closing stands at one of these:
 - **`closings -check-rollback`** says whether a closing stops a return to the
   release before these commands, which asks a number's date alone and purges on
   it with no approval. It exits `0` with `no closing stops a rollback`, or `3`
-  with each one that does: approved, held, or with a number on a date.
+  with each one that does: approved, emptied, or with a number on a date. It
+  also names each open closing with numbers the person had deleted, and stops
+  for none: this release holds them back while the closing is open, and `the
+  older release purges` them on their own dates, at once if past, unless
+  `WS_DELETED_NUMBER_PURGE=hold`.
 - **`contract snapshot`** makes the [access snapshot](#access-snapshots) of
   one workspace due at once, in place of its backoff, and prints that time:
   only one measured after it counts, also when one was on its way. The platform

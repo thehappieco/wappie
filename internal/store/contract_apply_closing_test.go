@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -643,8 +644,8 @@ func TestRestoreThenActive(t *testing.T) {
 	}
 }
 
-// Restored so, the closing's next step holds the numbers back again, and its
-// cancel brings each back.
+// Restored so, the numbers are held back before any closing is recorded, and
+// its cancel brings each back.
 func TestRestoreThenCancel(t *testing.T) {
 	w := newApplyWorld(t)
 	ctx := context.Background()
@@ -655,7 +656,10 @@ func TestRestoreThenCancel(t *testing.T) {
 	w.restored(t, p)
 	w.closes(t, p)
 	w.answers(t, p)
-	if r, err := w.c.ExcludeClosingNumber(ctx, p.sub); err != nil || r.Held != 1 || r.Number == nil || r.Number.DeviceID != live {
+	if at := w.purgeAfter(t, p, replayed); !at.Equal(store.ClosingHoldDate) {
+		t.Fatalf("the replayed number goes on %s", at)
+	}
+	if r, err := w.c.ExcludeClosingNumber(ctx, p.sub); err != nil || r.Number == nil || r.Number.DeviceID != live {
 		t.Fatalf("the next number: %+v %v", r, err)
 	}
 	if at := w.purgeAfter(t, p, replayed); !at.Equal(store.ClosingHoldDate) {
@@ -663,5 +667,79 @@ func TestRestoreThenCancel(t *testing.T) {
 	}
 	if _, err := w.c.CancelClosing(ctx, p.sub, "ana", false); err != nil || !w.live(t, p, replayed) || !w.live(t, p, live) {
 		t.Fatalf("the cancel: %v", err)
+	}
+}
+
+// A replay takes back the confirmation and the approval of every open
+// closing the copy holds: one may have been cancelled since. A dry run does
+// not, and an emptied account the platform no longer knows keeps its own.
+func TestReplayTakesApprovalsBack(t *testing.T) {
+	ctx := context.Background()
+	w, _, _ := scrubbed(t, nil)
+	w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - interval '14 months'`)
+	p, team := w.person(t), w.person(t)
+	w.number(t, p.personal)
+	w.waits(t, p, "0 days")
+	w.approved(t, p, false)
+	device := w.number(t, team.personal)
+	w.deletes(t, team, device)
+	lines := readLedger(t, w.settles(t))
+	snapshot := w.at(t, "-1 day")
+	replay := func(dry bool) {
+		t.Helper()
+		r, err := store.ReplayLedger(ctx, w.pool, lines, store.ReplayOptions{SnapshotTime: snapshot, LedgerAddsNothing: true, DryRun: dry})
+		if err != nil || r.Doubted != 1 || !strings.Contains(r.String(), "1 open ones need a new confirmation and a new approval") {
+			t.Fatalf("dry %v: %v\n%s", dry, err, r)
+		}
+	}
+	replay(true)
+	if c, _ := w.closing(t, p); !c.approved {
+		t.Fatal("a dry run took the approval back")
+	}
+	replay(false)
+	if c, _ := w.closing(t, p); c.approved || c.confirmed {
+		t.Fatalf("the approval stands: %+v", c)
+	}
+	if c, _ := w.closing(t, w.p); !c.approved {
+		t.Fatalf("the emptied one, 14 months old: %+v", c)
+	}
+	w.exec(t, `UPDATE contract_closings SET seen_at = clock_timestamp() - interval '12 months' WHERE sub = $1`, w.p.sub)
+	replay(false)
+	if c, _ := w.closing(t, w.p); c.approved {
+		t.Fatalf("the emptied one, 12 months old: %+v", c)
+	}
+}
+
+// With no closing recorded, what a replay held back is neither due nor
+// logged out, however old its deletion.
+func TestReplayedNumberIsNeitherDueNorLoggedOut(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p := w.person(t)
+	sessionStore(t, w.pool)
+	device := w.number(t, p.personal)
+	w.linked(t, p.personal, device, 7)
+	w.closes(t, p)
+	q := w.excludes(t, p, device)
+	w.exec(t, `DELETE FROM contract_closings`)
+	devices := store.NewDevices(w.pool)
+	if due, total, waiting, err := devices.DueDeletions(ctx, p.personal, 5); err != nil || len(due)+total+waiting != 0 {
+		t.Fatalf("due: %v %d %d %v", due, total, waiting, err)
+	}
+	if left, err := devices.LeftoverSessions(ctx, p.personal); err != nil || len(left) != 0 {
+		t.Fatalf("to log out: %+v %v", left, err)
+	}
+	reg := int64(7)
+	still := func(want bool) {
+		t.Helper()
+		if ok, err := devices.StillExcluded(ctx, p.personal, device, q.DeletedAt, &reg); err != nil || ok != want {
+			t.Fatalf("a logout may go on: %v %v, want %v", ok, err, want)
+		}
+	}
+	still(false)
+	w.moveDates(t, p, "1 day")
+	still(true)
+	if left, err := devices.LeftoverSessions(ctx, p.personal); err != nil || len(left) != 1 {
+		t.Fatalf("on a date: %+v %v", left, err)
 	}
 }

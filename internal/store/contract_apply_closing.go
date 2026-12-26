@@ -274,6 +274,17 @@ func doubtClosingsTx(ctx context.Context, tx pgx.Tx, sub *uuid.UUID) error {
 	return err
 }
 
+// doubtRestoredTx does the same for a restored copy: whatever an operator
+// did after the copy was taken, a cancel included, is not in it. Only an
+// emptied account past the platform's record is left: nothing could confirm
+// it again, and a cancel never reaches it (ErrClosingScrubbed).
+func doubtRestoredTx(ctx context.Context, tx pgx.Tx) (int64, error) {
+	tag, err := tx.Exec(ctx, `UPDATE contract_closings cl SET confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL
+		WHERE `+openClosingSQL+` AND cl.confirmed_at IS NOT NULL
+		  AND NOT (cl.seen_at < clock_timestamp() - $1::interval AND `+scrubbedClosingSQL+`)`, ClosingRetention)
+	return tag.RowsAffected(), err
+}
+
 // restartClosingTx makes sub's closing one just seen, whatever an operator
 // had done with it: a newer document that is not closed ended it, or, with
 // again, a closed one came after such a document.

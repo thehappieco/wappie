@@ -51,9 +51,9 @@ type ClosingsConfig struct {
 	// Files is the bucket, looked at before a person is forgotten. Without
 	// one nobody who has a personal workspace is: what it holds is not known.
 	Files store.FileLister
-	// Ledger appends a workspace's new deletions to the deletion ledger; nil
-	// for none.
-	Ledger func(ctx context.Context, workspace uuid.UUID)
+	// Hold is WS_DELETED_NUMBER_PURGE=hold: nobody is taken out of another
+	// workspace or forgotten, as no number is purged.
+	Hold bool
 
 	Every, AskIdle, AskEvery, AskMax, EndMin, EndMax time.Duration
 }
@@ -75,6 +75,9 @@ type closingAt struct {
 	ended    time.Time
 	endWait  time.Duration
 	blockers []store.ClosingBlocker
+	// recorded is when an ERROR of it was last recorded for status --check,
+	// which finds one for a day.
+	recorded time.Time
 	// said is why it does not go on, as last logged.
 	said string
 }
@@ -248,9 +251,26 @@ func (w *closingWork) confirm(ctx context.Context, o store.OpenClosing) error {
 }
 
 func (w *closingWork) ledger(ctx context.Context, workspace *uuid.UUID) {
-	if w.cfg.Ledger != nil && workspace != nil {
-		w.cfg.Ledger(ctx, *workspace)
+	if w.m.Ledger != nil && workspace != nil {
+		w.m.Ledger(ctx, *workspace)
 	}
+}
+
+// recordEvery is how often an ERROR that stays is recorded again: well
+// within the day status --check finds it.
+const recordEvery = 12 * time.Hour
+
+// record has status --check, and the alerts, say why a person is not
+// forgotten that only this loop knows.
+func (w *closingWork) record(ctx context.Context, at *closingAt, class string) {
+	if !at.recorded.IsZero() && time.Since(at.recorded) < recordEvery {
+		return
+	}
+	if err := w.m.Contract.RecordError(ctx, class); err != nil {
+		w.m.log().Warn("contract: could not record an ERROR", "error", err)
+		return
+	}
+	at.recorded = time.Now()
 }
 
 // end takes the person out of every other workspace and forgets them. The
@@ -258,6 +278,13 @@ func (w *closingWork) ledger(ctx context.Context, workspace *uuid.UUID) {
 func (w *closingWork) end(ctx context.Context, o store.OpenClosing, at *closingAt) error {
 	least, most := or(w.cfg.EndMin, closingEndMin), or(w.cfg.EndMax, closingEndMax)
 	before, wait := at.blockers, at.endWait
+	if w.cfg.Hold {
+		at.blockers, at.endWait, at.ended = []store.ClosingBlocker{store.BlockerPurgesHeld}, least, time.Now()
+		if !slices.Equal(before, at.blockers) {
+			w.m.log().Warn("contract closing: WS_DELETED_NUMBER_PURGE is hold: the person is not forgotten", "sub", o.Sub)
+		}
+		return nil
+	}
 	at.blockers, at.endWait = nil, least
 	defer func() {
 		// At its end: a try may take minutes.
@@ -280,6 +307,7 @@ func (w *closingWork) end(ctx context.Context, o store.OpenClosing, at *closingA
 	switch {
 	case errors.Is(err, store.ErrClosingLook):
 		at.endWait = most
+		w.record(ctx, at, store.ContractErrorClosingLook)
 		return err
 	case err != nil || done.Forgotten:
 		return err
@@ -291,6 +319,9 @@ func (w *closingWork) end(ctx context.Context, o store.OpenClosing, at *closingA
 		if slices.Equal(before, done.Blockers) {
 			at.endWait = min(max(2*wait, least), most)
 		}
+	}
+	if slices.Contains(done.Blockers, store.BlockerRefused) {
+		w.record(ctx, at, store.ContractErrorClosingRefused)
 	}
 	if !slices.Equal(before, done.Blockers) {
 		w.m.log().Info("contract closing: the person is not forgotten yet", "sub", o.Sub, "blockers", done.Blockers)

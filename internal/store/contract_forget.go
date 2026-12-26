@@ -353,14 +353,24 @@ const scrubbedClosingSQL = `(EXISTS (SELECT 1 FROM user_logins l WHERE l.user_id
 
 // goesTx reports whether the closing may go on to its end: approved, its
 // date passed, its gate open and everything allowed asks. One that outlived
-// the platform's record needs no new answer.
+// the platform's record needs no new answer. A look asks the gate's hour of
+// the last answer, and not allowed's 5 minutes, which a step asks anew for.
 func (s closingStep) goesTx(ctx context.Context, tx pgx.Tx) (bool, error) {
 	if s.st.mode == ContractEnforce && s.st.settled() && s.status != "active" && s.ApprovedAt != nil {
 		if a, err := outlivedTx(ctx, tx, s.Sub); err != nil || a != nil {
 			return err == nil, err
 		}
 	}
-	switch err := s.allowed(ctx, tx); {
+	allowed := s.allowed
+	if !s.st.apply {
+		allowed = func(context.Context, pgx.Tx) error {
+			if s.status == "active" {
+				return ErrClosingActive
+			}
+			return nil
+		}
+	}
+	switch err := allowed(ctx, tx); {
 	case errors.Is(err, ErrApplyNeedsEnforce), errors.Is(err, ErrClosingUnsettled), errors.Is(err, ErrClosingUnconfirmed),
 		errors.Is(err, ErrClosingContradicted), errors.Is(err, ErrClosingActive):
 		return false, nil

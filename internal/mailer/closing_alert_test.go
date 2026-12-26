@@ -63,6 +63,13 @@ func TestClosingAlertSubjects(t *testing.T) {
 			t.Errorf("%q, want %q", got, tc.subject)
 		}
 	}
+	for kind, want := range map[string]string{ClosingAlertStopped: "stopped, the mode is observe", ClosingAlertLate: "not ended"} {
+		c := openClosing()
+		c.Mode, c.StoredClosed, c.Reopened = "observe", false, true
+		if got, _ := closingParts(t, kind, c); got != "Wappie closing: "+want+", and the platform no longer says closed" {
+			t.Errorf("no longer closed: %q", got)
+		}
+	}
 }
 
 // The body names the closing by ids, fixed words, counts and UTC times, says
@@ -73,7 +80,7 @@ func TestClosingAlertBody(t *testing.T) {
 	_, plain := closingParts(t, ClosingAlertWaits, c)
 	lines := strings.Split(plain, "\n")
 	for _, want := range []string{"sub: " + alertSub, "workspace: " + alertTenant, "state: waiting", "first seen: 2026-12-28T15:00:00Z",
-		"confirmed: 2026-12-28T15:01:00Z", "purges due: 2027-01-25T15:00:00Z", "30 days: 27 days left", "numbers deleted: 2", "numbers not deleted yet: 1",
+		"confirmed: 2026-12-28T15:01:00Z", "purges due: 2027-01-25T15:00:00Z", "30 days: 27 days left", "numbers purged: 0", "numbers deleted and not purged yet: 2", "numbers not deleted yet: 1",
 		"purges begun: 0", "blockers: billing_live, hold_open", "billing_live: " + ClosingAlertBlockers["billing_live"],
 		"hold_open: " + ClosingAlertBlockers["hold_open"], ClosingAlertHold, "Their holds: whatserverd contract holds -sub " + alertSub + ".",
 		"To see all of it: whatserverd contract closings show " + alertSub + ".",
@@ -99,11 +106,22 @@ func TestClosingAlertBody(t *testing.T) {
 		change     func(*ClosingAlert)
 		says, hush []string
 	}{
-		{ClosingAlertWaits, func(c *ClosingAlert) { c.Blockers, c.Hold = nil, false }, []string{"blockers: none known"}, []string{ClosingAlertHold, "holds -sub"}},
+		{ClosingAlertWaits, func(c *ClosingAlert) { c.Blockers, c.Hold = nil, false }, []string{"blockers: none seen from here"}, []string{ClosingAlertHold, "holds -sub"}},
 		{ClosingAlertWaits, func(c *ClosingAlert) { c.Blockers, c.BlockersUnknown, c.FilesUnknown = nil, true, true },
-			[]string{"blockers: could not be read", "files: the bucket could not be read"}, []string{"none known"}},
+			[]string{"blockers: could not be read", "files: the bucket could not be read"}, []string{"none seen"}},
 		{ClosingAlertStopped, func(c *ClosingAlert) { c.State, c.Mode = "not_recorded", "observe" }, []string{"closings show"}, []string{"closings cancel"}},
-		{ClosingAlertUnfinished, func(c *ClosingAlert) { c.State = "held" }, []string{"closings show", ClosingAlertHold}, []string{"closings cancel"}},
+		{ClosingAlertUnfinished, func(c *ClosingAlert) { c.State, c.Scrubbed = "held", true }, []string{"closings show", ClosingAlertHold, "the workspace is gone"}, []string{"closings cancel", "purges begun"}},
+		// An emptied account that lost its approval, whatever its state.
+		{ClosingAlertWaits, func(c *ClosingAlert) { c.Scrubbed = true }, []string{"only the account is left", "needs a new approval"}, []string{"closings cancel", "Nothing of it is deleted"}},
+		{ClosingAlertUnconfirmed, func(c *ClosingAlert) { c.State, c.Scrubbed = "seen", true }, []string{"only the account is left"}, []string{"closings cancel", "its numbers are not all deleted"}},
+		{ClosingAlertUnfinished, func(c *ClosingAlert) { c.Blockers, c.Hold = nil, false }, []string{"the server's log has why"}, nil},
+		{ClosingAlertUnfinished, func(c *ClosingAlert) { c.Blockers, c.FilesUnknown = nil, true }, []string{"the bucket could not be read"}, []string{"the server's log has why"}},
+		{ClosingAlertUnfinished, func(c *ClosingAlert) { c.Blockers, c.NoBucket = []string{"files_left"}, true }, []string{"no bucket is configured"}, []string{"could not be read"}},
+		{ClosingAlertStopped, func(c *ClosingAlert) { c.Mode, c.StoredClosed, c.Reopened = "observe", false, true },
+			[]string{"no longer says closed, and its closing is not ended", "closings cancel"}, []string{"30 days", "An account is closed at the platform"}},
+		{ClosingAlertWaits, func(c *ClosingAlert) {
+			c.Purged, c.Sooner = 1, []ClosingAlertNumber{{ID: alertNumber, Purge: c.Seen.Add(72 * time.Hour)}}
+		}, []string{"numbers purged: 1", "goes sooner, deleted by the person, " + alertNumber + ": 2026-12-31T15:00:00Z"}, nil},
 		{ClosingAlertCancelled, func(c *ClosingAlert) { c.State = "cancelled" }, []string{"closings restart " + alertSub + " -by NAME", "30 days: 27 days left"}, []string{"blockers"}},
 		{ClosingAlertForgotten, func(c *ClosingAlert) { c.State = "forgotten" }, []string{"closings show"}, []string{"closings cancel", "days left"}},
 		{ClosingAlertEnded, func(c *ClosingAlert) { c.EndedAs = "forgotten" }, []string{"ended as: forgotten", "nothing can bring them back"}, []string{"contract closings c", "every day"}},
@@ -150,6 +168,7 @@ func TestClosingAlertRefusesAnythingElse(t *testing.T) {
 		"an end that is none":      func(c *ClosingAlert) { c.EndedAs = "Maria" },
 		"no time":                  func(c *ClosingAlert) { c.Seen = time.Time{} },
 		"days under zero":          func(c *ClosingAlert) { c.DaysLeft = -1 },
+		"a phone number sooner":    func(c *ClosingAlert) { c.Sooner = []ClosingAlertNumber{{ID: "5511999999999"}} },
 		"a count of numbers below": func(c *ClosingAlert) { c.Numbers = -1 },
 	} {
 		bad := good

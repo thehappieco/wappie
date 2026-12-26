@@ -37,6 +37,12 @@ import (
 // ledger line's own event id, already ledgered and marked replayed, never
 // to be sent. It sends no notice and purges nothing itself: a number the
 // ledger says was purged is left due, and the first janitor pass purges it.
+//
+// What an account's closing deleted is excluded at the hold date and not on
+// the ledger's: the restored copy may know nothing of the closing, and then
+// no gate would stop its purge (closing_gate.go). And every open closing of
+// the copy needs a new confirmation and a new approval: an operator may have
+// cancelled it since.
 
 var (
 	// ErrReplayRefused is a replay that did not finish: its report says
@@ -80,6 +86,9 @@ type ReplayChange struct {
 	DeviceID, Workspace   uuid.UUID
 	Action                string
 	DeletedAt, PurgeAfter time.Time
+	// Held: an account's closing deleted it, and nothing purges it before
+	// an operator approves the closing. PurgeAfter is the ledger's then.
+	Held bool
 }
 
 // ReplayReport is what a replay found and did.
@@ -101,6 +110,9 @@ type ReplayReport struct {
 	Refusals []string
 	// OverCapacity are workspaces a recovery left over their plan.
 	OverCapacity []uuid.UUID
+	// Doubted counts the open closings whose confirmation and approval no
+	// longer count.
+	Doubted int64
 }
 
 type replayRow struct {
@@ -117,6 +129,8 @@ type replayStep struct {
 	reversal ledger.Reversal
 	// onlyMoved is a number left excluded that the ledger never deleted.
 	onlyMoved bool
+	// held is one that an account's closing deleted.
+	held bool
 }
 
 // ReplayLedger replays lines (ledger.Read's, deduplicated) over the
@@ -204,6 +218,11 @@ func ReplayLedger(ctx context.Context, pool *pgxpool.Pool, lines []ledger.Line, 
 		}
 	}
 
+	teams, err := teamIDs(ctx, pool)
+	if err != nil {
+		return out, err
+	}
+
 	// What each number needs.
 	byTenant := map[uuid.UUID][]replayStep{}
 	for _, d := range devices {
@@ -212,7 +231,9 @@ func ReplayLedger(ctx context.Context, pool *pgxpool.Pool, lines []ledger.Line, 
 			out.Missing = append(out.Missing, d.DeviceID)
 			continue
 		}
-		step := replayStep{device: d, row: row}
+		// Nobody but a closing deletes a personal workspace's number with no
+		// deleter's name.
+		step := replayStep{device: d, row: row, held: d.State == ledger.StateExcluded && d.DeletedBy == nil && !teams[d.Workspace]}
 		switch {
 		case row.tenant != d.Workspace:
 			if !slices.Contains(opts.LeaveExcluded, d.DeviceID) {
@@ -262,6 +283,16 @@ func ReplayLedger(ctx context.Context, pool *pgxpool.Pool, lines []ledger.Line, 
 	}
 	if len(out.Refusals) > 0 {
 		return out, ErrReplayRefused
+	}
+
+	err = pg.InTx(ctx, pool, func(tx pgx.Tx) (err error) {
+		if out.Doubted, err = doubtRestoredTx(ctx, tx); err == nil && opts.DryRun {
+			return errReplayDryRun
+		}
+		return err
+	})
+	if err != nil && !errors.Is(err, errReplayDryRun) {
+		return out, fmt.Errorf("store: replay over the closings: %w", err)
 	}
 
 	order := make([]uuid.UUID, 0, len(byTenant))
@@ -372,6 +403,9 @@ func replayStepTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, s replayStep
 	}
 
 	deletedAt, purgeAfter := d.DeletedAt, d.PurgeAfter
+	if s.held {
+		change.Held, purgeAfter = true, ClosingHoldDate
+	}
 	if s.onlyMoved {
 		if err := tx.QueryRow(ctx, `SELECT t, t + interval '30 days' FROM (SELECT clock_timestamp() AS t) now`).Scan(&deletedAt, &purgeAfter); err != nil {
 			return change, err
@@ -453,6 +487,9 @@ func replayStepTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, s replayStep
 		if err != nil {
 			return change, err
 		}
+		if s.held {
+			change.PurgeAfter = d.PurgeAfter
+		}
 	}
 	if s.onlyMoved {
 		// No line to mirror: the exclusion is the restore's own.
@@ -498,7 +535,10 @@ func (r ReplayReport) String() string {
 		if !c.DeletedAt.IsZero() {
 			fmt.Fprintf(&b, " deleted %s", stamp(c.DeletedAt))
 		}
-		if !c.PurgeAfter.IsZero() {
+		switch {
+		case c.Held:
+			b.WriteString(" held back until an operator approves the closing of its account")
+		case !c.PurgeAfter.IsZero():
 			fmt.Fprintf(&b, " purge after %s", stamp(c.PurgeAfter))
 		}
 		b.WriteString("\n")
@@ -509,6 +549,9 @@ func (r ReplayReport) String() string {
 	}
 	for _, id := range r.Kept {
 		fmt.Fprintf(&b, "kept      %s: excluded by a deletion the ledger does not have; kept excluded\n", id)
+	}
+	if r.Doubted > 0 {
+		fmt.Fprintf(&b, "closings  %d open ones need a new confirmation and a new approval: one may have been cancelled since the snapshot\n", r.Doubted)
 	}
 	for _, id := range r.OverCapacity {
 		fmt.Fprintf(&b, "capacity  workspace %s is over its plan after the recoveries\n", id)

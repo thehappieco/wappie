@@ -22,20 +22,33 @@ type ClosingRow struct {
 	// StoredClosed.
 	AnsweredAt           *time.Time
 	Agrees, StoredClosed bool
+	// Reopened: the stored document says something else than closed. The
+	// next apply ends the closing, and below enforce none comes.
+	Reopened bool
+	// Emptied: only the account is left, for an open hold (scrubTx),
+	// approved or not.
+	Emptied bool
 	// Numbers are the deleted numbers of the personal workspace, as an
 	// approval counts them; Live its linked ones not deleted; Begun those
-	// whose purge began.
-	Numbers, Live, Begun int
+	// whose purge began; Purged those gone whole since the closing was seen,
+	// counted while it is open.
+	Numbers, Live, Begun, Purged int
 	// Dated are the numbers a purge that knows no closing would take before
 	// their person's 30 days: those the closing deleted and does not hold
 	// back, and the person's own on a sooner date.
 	Dated int
+	// OwnDated are the numbers the person had deleted, which that purge
+	// takes on their own dates, OwnFirst the first of them.
+	OwnDated int
+	OwnFirst *time.Time
 }
 
 // HeldNumbers are the numbers of a workspace at ClosingHoldDate that no open
 // closing explains.
 type HeldNumbers struct {
 	Workspace uuid.UUID
+	// Sub is the person's whose personal workspace it is, nil for none.
+	Sub *uuid.UUID
 	// Whole come back with a cancel; HalfPurged are what an ended closing
 	// left of a purge that had begun.
 	Whole, HalfPurged []uuid.UUID
@@ -55,7 +68,7 @@ const closingRowsSQL = `SELECT q.sub, cl.sub IS NOT NULL, coalesce(cl.user_id, p
 		coalesce(cl.seen_at, a.applied_at, a.subscribed_at), cl.confirmed_at, cl.purge_due_at, cl.approved_at, coalesce(cl.approved_by, ''),
 		cl.canceled_at, coalesce(cl.canceled_by, ''), cl.forgotten_at, cl.unsubscribed_at,
 		a.answer_at, coalesce(a.answer_agrees AND a.answer_version = a.version, false), coalesce(a.status = 'closed', false),
-		cl.user_id IS NOT NULL AND ` + scrubbedClosingSQL + `
+		coalesce(a.status <> 'closed', false), cl.user_id IS NOT NULL AND ` + scrubbedClosingSQL + `
 	FROM (SELECT sub FROM contract_closings
 		UNION SELECT a.sub FROM contract_accounts a JOIN platform_identities pi ON pi.sub = a.sub WHERE a.status = 'closed') q
 	LEFT JOIN contract_closings cl ON cl.sub = q.sub
@@ -73,9 +86,9 @@ func closingRowsTx(ctx context.Context, tx pgx.Tx, sub *uuid.UUID) ([]ClosingRow
 	}
 	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (ClosingRow, error) {
 		var r ClosingRow
-		var recorded, scrubbed bool
+		var recorded bool
 		err := row.Scan(&r.Sub, &recorded, &r.User, &r.Workspace, &r.SeenAt, &r.ConfirmedAt, &r.PurgeDueAt, &r.ApprovedAt, &r.ApprovedBy,
-			&r.CanceledAt, &r.CanceledBy, &r.ForgottenAt, &r.UnsubscribedAt, &r.AnsweredAt, &r.Agrees, &r.StoredClosed, &scrubbed)
+			&r.CanceledAt, &r.CanceledBy, &r.ForgottenAt, &r.UnsubscribedAt, &r.AnsweredAt, &r.Agrees, &r.StoredClosed, &r.Reopened, &r.Emptied)
 		switch {
 		case !recorded:
 			r.State = ClosingNotRecorded
@@ -85,7 +98,7 @@ func closingRowsTx(ctx context.Context, tx pgx.Tx, sub *uuid.UUID) ([]ClosingRow
 			r.State = ClosingDone
 		case r.ForgottenAt != nil:
 			r.State = ClosingForgotten
-		case scrubbed:
+		case r.Emptied && r.ApprovedAt != nil:
 			r.State = ClosingHeld
 		case r.ApprovedAt != nil:
 			r.State = ClosingApproved
@@ -117,9 +130,31 @@ func closingRowNumbersTx(ctx context.Context, tx pgx.Tx, r *ClosingRow) error {
 		return tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE deleted_at IS NOT NULL), count(*) FILTER (WHERE deleted_at IS NULL AND `+linkedSQL+`),
 			count(*) FILTER (WHERE purge_started_at IS NOT NULL),
 			count(*) FILTER (WHERE deleted_at IS NOT NULL AND purge_after <> `+closingHoldSQL+`
-				AND (deleted_by IS NULL OR purge_after < deleted_at + interval '30 days'))
-			FROM devices WHERE tenant_id = $1`, *r.Workspace).Scan(&r.Numbers, &r.Live, &r.Begun, &r.Dated)
+				AND (deleted_by IS NULL OR purge_after < deleted_at + interval '30 days')),
+			count(*) FILTER (WHERE deleted_by IS NOT NULL AND purge_after <> `+closingHoldSQL+`),
+			min(purge_after) FILTER (WHERE deleted_by IS NOT NULL AND purge_after <> `+closingHoldSQL+`),
+			(SELECT count(*) FROM (`+goneNumbersSQL+`) gone WHERE $3)
+			FROM devices WHERE tenant_id = $1`, *r.Workspace, r.SeenAt, r.State != ClosingNotRecorded && r.Open()).
+			Scan(&r.Numbers, &r.Live, &r.Begun, &r.Dated, &r.OwnDated, &r.OwnFirst, &r.Purged)
 	})
+}
+
+// ClosingRows lists every closing, the first seen first, and not what is held
+// with none, whose look goes through every workspace.
+func (c *Contract) ClosingRows(ctx context.Context) (ClosingList, error) {
+	var out ClosingList
+	err := readOnly(ctx, c, func(tx pgx.Tx) error { return closingListTx(ctx, tx, &out) })
+	return out, err
+}
+
+func closingListTx(ctx context.Context, tx pgx.Tx, out *ClosingList) error {
+	st, err := applyStateTx(ctx, tx, false, false)
+	if err != nil {
+		return err
+	}
+	out.Mode = st.mode
+	out.Closings, err = closingRowsTx(ctx, tx, nil)
+	return err
 }
 
 // Closings lists the closings, the first seen first: those that still ask
@@ -127,30 +162,30 @@ func closingRowNumbersTx(ctx context.Context, tx pgx.Tx, r *ClosingRow) error {
 func (c *Contract) Closings(ctx context.Context, all bool) (ClosingList, error) {
 	var out ClosingList
 	err := readOnly(ctx, c, func(tx pgx.Tx) error {
-		st, err := applyStateTx(ctx, tx, false, false)
-		if err != nil {
-			return err
-		}
-		out.Mode = st.mode
-		if out.Closings, err = closingRowsTx(ctx, tx, nil); err != nil {
+		if err := closingListTx(ctx, tx, &out); err != nil {
 			return err
 		}
 		if !all {
 			out.Closings = slices.DeleteFunc(out.Closings, func(r ClosingRow) bool { return r.State == ClosingDone })
 		}
-		rows, err := tx.Query(ctx, `SELECT id FROM tenants t WHERE NOT `+closingOpenSQL("t.id")+` ORDER BY id`)
+		rows, err := tx.Query(ctx, `SELECT t.id, pi.sub FROM tenants t LEFT JOIN platform_identities pi ON pi.user_id = t.personal_owner_id
+			WHERE NOT `+closingOpenSQL("t.id")+` ORDER BY t.id`)
 		if err != nil {
 			return err
 		}
-		ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		spaces, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (h HeldNumbers, err error) {
+			err = row.Scan(&h.Workspace, &h.Sub)
+			return h, err
+		})
 		if err != nil {
 			return err
 		}
-		for _, id := range ids {
-			h, err := heldNumbersTx(ctx, tx, id)
+		for _, s := range spaces {
+			h, err := heldNumbersTx(ctx, tx, s.Workspace)
 			if err != nil {
 				return err
 			}
+			h.Sub = s.Sub
 			if len(h.Whole)+len(h.HalfPurged) > 0 {
 				out.Unrecorded = append(out.Unrecorded, h)
 			}
@@ -203,7 +238,7 @@ func (c *Contract) OpenClosings(ctx context.Context) ([]OpenClosing, error) {
 				}
 				o.Loose = n.Loose
 			}
-			if r.State == ClosingHeld {
+			if r.Emptied {
 				a, err := outlivedTx(ctx, tx, r.Sub)
 				if err != nil {
 					return err
@@ -213,6 +248,19 @@ func (c *Contract) OpenClosings(ctx context.Context) ([]OpenClosing, error) {
 			out = append(out, o)
 		}
 		return nil
+	})
+	return out, err
+}
+
+// HeldNumbers are those of one workspace, none while a closing of it is open.
+func (c *Contract) HeldNumbers(ctx context.Context, workspace uuid.UUID) (out HeldNumbers, err error) {
+	err = readOnly(ctx, c, func(tx pgx.Tx) error {
+		var open bool
+		if err := tx.QueryRow(ctx, `SELECT `+closingOpenSQL("$1::uuid"), workspace).Scan(&open); err != nil || open {
+			return err
+		}
+		out, err = heldNumbersTx(ctx, tx, workspace)
+		return err
 	})
 	return out, err
 }
@@ -233,10 +281,15 @@ func heldNumbersTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) (HeldNum
 // ClosingRollback is what a closing does to a return to the release before
 // closings, whose janitor asks a number's date alone.
 type ClosingRollback struct {
-	// Refuse are the closings that stop it: approved, held, or with a number
-	// on a date that release would purge it on. They are finished, cancelled
-	// or, once the approval is gone, held back by the next step first.
+	// Refuse are the closings that stop it: approved, emptied, or with a
+	// number on a date that release would purge it on. They are finished,
+	// cancelled or, once the approval is gone, held back by the next step
+	// first.
 	Refuse []ClosingRow
+	// Own are the other open ones with numbers the person had deleted
+	// (ClosingRow.OwnDated), which this release holds back and that one
+	// purges on their own dates, as before the closing. They stop nothing.
+	Own []ClosingRow
 	// Warn are the cancelled ones: that release suspends the person again
 	// with the next document, and deletes nothing.
 	Warn []ClosingRow
@@ -245,14 +298,16 @@ type ClosingRollback struct {
 // CheckRollback says whether a closing stops that return.
 func (c *Contract) CheckRollback(ctx context.Context) (ClosingRollback, error) {
 	var out ClosingRollback
-	list, err := c.Closings(ctx, true)
+	list, err := c.ClosingRows(ctx)
 	for _, r := range list.Closings {
 		switch {
-		case r.State == ClosingForgotten, r.State == ClosingDone:
+		case r.State == ClosingForgotten, r.State == ClosingDone, r.State == ClosingNotRecorded:
 		case r.State == ClosingCancelled:
 			out.Warn = append(out.Warn, r)
-		case r.State == ClosingApproved, r.State == ClosingHeld, r.Dated > 0:
+		case r.State == ClosingApproved, r.Emptied, r.Dated > 0:
 			out.Refuse = append(out.Refuse, r)
+		case r.OwnDated > 0:
+			out.Own = append(out.Own, r)
 		}
 	}
 	return out, err
@@ -301,6 +356,10 @@ type ClosingDetail struct {
 	ClosingRow
 	Mode    string
 	Numbers []ClosingNumber
+	// Gone are the numbers the closing deleted that were purged whole since
+	// it was seen, and OwnGone the same of those the person had deleted,
+	// while it is open.
+	Gone, OwnGone []uuid.UUID
 	// Losses are the other workspaces that lose something with the person.
 	Losses     []ClosingLoss
 	Unreadable []ClosingUnreadable
@@ -316,9 +375,70 @@ type ClosingDetail struct {
 	Mismatch bool
 }
 
+// Sooner are the numbers the person had deleted whose own date comes before
+// due, at now: an approval leaves each on it (purgeOnTx).
+func (d ClosingDetail) Sooner(now, due time.Time) (out []ClosingNumber) {
+	for _, n := range d.Numbers {
+		if n.Own && !n.Held && n.PurgeAfter != nil && n.PurgeAfter.After(now) && n.PurgeAfter.Before(due) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// ClosingBrief is ClosingOf without what looks through every workspace:
+// Losses, Unreadable, Holds and Blockers are not read.
+func (c *Contract) ClosingBrief(ctx context.Context, sub uuid.UUID) (ClosingDetail, error) {
+	var out ClosingDetail
+	err := readOnly(ctx, c, func(tx pgx.Tx) error {
+		st, err := applyStateTx(ctx, tx, false, false)
+		if err != nil {
+			return err
+		}
+		_, err = out.briefTx(ctx, tx, st, sub)
+		return err
+	})
+	return out, err
+}
+
+// briefTx reads it, and the step of an open closing whose record fits its
+// account, nil for any other.
+func (d *ClosingDetail) briefTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.UUID) (*closingStep, error) {
+	rows, err := closingRowsTx(ctx, tx, &sub)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, ErrNotFound
+	}
+	d.ClosingRow, d.Mode = rows[0], st.mode
+	if d.Workspace != nil {
+		if d.Numbers, err = closingNumberListTx(ctx, tx, *d.Workspace); err != nil {
+			return nil, err
+		}
+		if d.Billing, err = billingLiveTx(ctx, tx, *d.Workspace); err != nil {
+			return nil, err
+		}
+	}
+	if d.State == ClosingNotRecorded || !d.Open() {
+		return nil, nil
+	}
+	if d.Workspace != nil {
+		if d.Gone, d.OwnGone, err = goneNumbersTx(ctx, tx, *d.Workspace, d.SeenAt); err != nil {
+			return nil, err
+		}
+	}
+	s, err := closingStepTx(ctx, tx, st, sub)
+	if errors.Is(err, ErrClosingMismatch) {
+		d.Mismatch = true
+		return nil, nil
+	}
+	return &s, err
+}
+
 // ClosingOf is sub's closing in detail, a closed document with none recorded
 // too; ErrNotFound for any other sub. files is a look at the bucket, nil for
-// none: files_left is then not said.
+// none: files_left is then not said. It looks through every workspace.
 func (c *Contract) ClosingOf(ctx context.Context, sub uuid.UUID, files *ClosingFiles) (ClosingDetail, error) {
 	var out ClosingDetail
 	err := readOnly(ctx, c, func(tx pgx.Tx) error {
@@ -326,37 +446,20 @@ func (c *Contract) ClosingOf(ctx context.Context, sub uuid.UUID, files *ClosingF
 		if err != nil {
 			return err
 		}
-		rows, err := closingRowsTx(ctx, tx, &sub)
+		s, err := out.briefTx(ctx, tx, st, sub)
 		if err != nil {
 			return err
-		}
-		if len(rows) == 0 {
-			return ErrNotFound
-		}
-		out.ClosingRow, out.Mode = rows[0], st.mode
-		if out.Workspace != nil {
-			if out.Numbers, err = closingNumberListTx(ctx, tx, *out.Workspace); err != nil {
-				return err
-			}
-			if out.Billing, err = billingLiveTx(ctx, tx, *out.Workspace); err != nil {
-				return err
-			}
 		}
 		if out.User != nil {
 			if err := out.elsewhereTx(ctx, tx); err != nil {
 				return err
 			}
 		}
-		if out.State == ClosingNotRecorded || !out.Open() {
+		if s == nil {
+			if out.Mismatch {
+				out.Blockers = []ClosingBlocker{BlockerNotAllowed}
+			}
 			return nil
-		}
-		s, err := closingStepTx(ctx, tx, st, sub)
-		if errors.Is(err, ErrClosingMismatch) {
-			out.Mismatch, out.Blockers = true, []ClosingBlocker{BlockerNotAllowed}
-			return nil
-		}
-		if err != nil {
-			return err
 		}
 		traces, err := closingTracesTx(ctx, tx, s.user, sub, s.personal)
 		if err != nil {

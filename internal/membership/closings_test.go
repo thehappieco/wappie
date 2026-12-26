@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -106,7 +107,7 @@ func (w *closingWorld) closingLeader(m *Members, logs *membershiptest.Logs, key 
 	cfg.Every, cfg.Files = 20*time.Millisecond, w.files
 	cfg.EndMin, cfg.EndMax = or(cfg.EndMin, 20*time.Millisecond), or(cfg.EndMax, 100*time.Millisecond)
 	cfg.AskEvery, cfg.AskMax = or(cfg.AskEvery, 20*time.Millisecond), or(cfg.AskMax, 100*time.Millisecond)
-	cfg.Ledger = func(ctx context.Context, ws uuid.UUID) {
+	m.Ledger = func(ctx context.Context, ws uuid.UUID) {
 		if _, err := store.ExportLedger(ctx, w.pool, ws, w.ledger); err != nil {
 			w.logs.Logger().Error("the ledger", "error", err)
 		}
@@ -723,5 +724,82 @@ func TestClosingSaysWhyOnce(t *testing.T) {
 	}
 	if err := w.failed(ctx, uuid.New(), &closingAt{}, store.ErrApplyNeedsEnforce); !errors.Is(err, store.ErrApplyNeedsEnforce) {
 		t.Errorf("below enforce: %v", err)
+	}
+}
+
+// TestPurgeHoldKeepsThePerson: with the purges on hold nobody is taken out
+// of a workspace or forgotten, approved or not, which is said once; with
+// them on again the closing ends.
+func TestPurgeHoldKeepsThePerson(t *testing.T) {
+	w := newClosingWorld(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	held := w.closingLeader(w.members, w.logs, lockKey(t), ClosingsConfig{Hold: true})
+	ended := make(chan struct{})
+	go func() { defer close(ended); held.Run(ctx) }()
+	w.closes(t)
+	w.comesTo(t, store.ClosingWaiting)
+	w.approves(t)
+	w.purges(t)
+	const line = "contract closing: WS_DELETED_NUMBER_PURGE is hold"
+	eventually(t, soon, "the hold to be said", func() bool { return len(w.logs.Lines(line)) > 0 })
+	time.Sleep(300 * time.Millisecond)
+	stop()
+	<-ended
+	if n := len(w.logs.Lines(line)); n != 1 || w.files.looked() != 0 || w.here(t) != "account=true home=true numbers=0" {
+		t.Fatalf("on hold: said %d times, %d looks, %s", n, w.files.looked(), w.here(t))
+	}
+	run(t, w.closingLeader(w.members, w.logs, lockKey(t), ClosingsConfig{}))
+	w.comesTo(t, store.ClosingForgotten)
+}
+
+// TestDocumentsEndIsInTheLedger: the numbers an active document brings back
+// are in the deletion ledger when the apply returns: a restore would else
+// delete them again.
+func TestDocumentsEndIsInTheLedger(t *testing.T) {
+	w := newClosingWorld(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	l := w.closingLeader(w.members, w.logs, lockKey(t), ClosingsConfig{})
+	ended := make(chan struct{})
+	go func() { defer close(ended); l.Run(ctx) }()
+	w.closes(t)
+	w.comesTo(t, store.ClosingWaiting)
+	stop()
+	<-ended
+
+	ctx = context.Background()
+	var gen uuid.UUID
+	var version int64
+	if err := w.pool.QueryRow(ctx, `SELECT generation, version FROM contract_accounts WHERE sub = $1`, w.who).Scan(&gen, &version); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := w.contract.StoreDocuments(ctx, store.ContractFeed, store.ContractDoc{Sub: w.who, Generation: gen, Version: version + 1, Status: kc.AccountActive,
+		Workspaces: []store.ContractDocWorkspace{{ID: w.own, Kind: "personal", Role: "owner", Status: "open", WVersion: version + 1}},
+		Raw: fmt.Appendf(nil, `{"sub":%q,"generation":%q,"version":%d,"status":"active","workspaces":[{"id":%q,"kind":"personal","role":"owner","status":"open","wversion":%d,"name":null}]}`,
+			w.who, gen, version+1, w.own, version+1)}); err != nil || out[0] != store.ContractDocStored {
+		t.Fatalf("%v %v", out, err)
+	}
+	w.members.ApplyPending(ctx)
+	if w.here(t) != allHere {
+		t.Fatalf("after it: %s", w.here(t))
+	}
+	f, err := os.Open(w.ledger.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close() //nolint:errcheck // Read-only.
+	read, err := ledger.Read(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back []uuid.UUID
+	for _, line := range read.Lines {
+		if line.Type == ledger.TypeRecovered {
+			back = append(back, line.DeviceID)
+		}
+	}
+	if len(back) != 2 || !slices.Contains(back, w.numbers[0]) || !slices.Contains(back, w.numbers[1]) {
+		t.Fatalf("the ledger brings back %v of %v", back, w.numbers)
 	}
 }

@@ -38,6 +38,9 @@ type closingTools struct {
 	purgeHeld bool
 	// alertsOff is why the closings' mails are off, "" when they can be on.
 	alertsOff string
+	// ledger appends a workspace's new events to the deletion ledger, nil
+	// for none.
+	ledger func(ctx context.Context, workspace uuid.UUID) error
 }
 
 func newClosingTools(cfg config.Config) closingTools {
@@ -57,24 +60,82 @@ type closingLooked struct {
 	filesErr error
 }
 
-// look reads sub's closing with every blocker. A look at the bucket that
-// fails is said, and never taken for one that found nothing.
+// noBucket: the closing's files cannot be looked at here, so its person is
+// never forgotten.
+func (d closingLooked) noBucket() bool {
+	return d.Workspace != nil && d.files == nil && d.filesErr == nil
+}
+
+// block adds b to the blockers of an open closing, once.
+func (d *closingLooked) block(b store.ClosingBlocker) {
+	if d.State != store.ClosingNotRecorded && d.Open() && !slices.Contains(d.Blockers, b) {
+		d.Blockers = append(d.Blockers, b)
+	}
+}
+
+// look reads sub's closing with every blocker, those that only a server's
+// settings make among them. A look at the bucket that fails is said, and
+// never taken for one that found nothing.
 func (t closingTools) look(ctx context.Context, c *store.Contract, sub uuid.UUID) (closingLooked, error) {
-	d, err := c.ClosingOf(ctx, sub, nil)
-	out := closingLooked{ClosingDetail: d, filesErr: t.filesErr}
-	if err != nil || t.files == nil || d.Workspace == nil {
+	out := closingLooked{filesErr: t.filesErr}
+	d, err := c.ClosingBrief(ctx, sub)
+	if err != nil {
 		return out, err
 	}
-	filesCtx, cancel := context.WithTimeout(ctx, closingFilesWait)
-	defer cancel()
-	files, err := c.ClosingFiles(filesCtx, *d.Workspace, t.files)
-	if err != nil {
-		out.filesErr = err
-		return out, ctx.Err()
+	if t.files != nil && d.Workspace != nil {
+		filesCtx, cancel := context.WithTimeout(ctx, closingFilesWait)
+		files, err := c.ClosingFiles(filesCtx, *d.Workspace, t.files)
+		cancel()
+		switch {
+		case ctx.Err() != nil:
+			return out, ctx.Err()
+		case err != nil:
+			out.filesErr = err
+		default:
+			out.files = &files
+		}
 	}
-	out.files = &files
-	out.ClosingDetail, err = c.ClosingOf(ctx, sub, &files)
-	return out, err
+	if out.ClosingDetail, err = c.ClosingOf(ctx, sub, out.files); err != nil {
+		return out, err
+	}
+	if out.noBucket() {
+		out.block(store.BlockerFilesLeft)
+	}
+	if t.purgeHeld {
+		out.block(store.BlockerPurgesHeld)
+	}
+	return out, out.leaderSaid(ctx, c)
+}
+
+// unexplained: the closing is approved, and nothing seen here blocks it.
+func (d closingLooked) unexplained() bool {
+	return len(d.Blockers) == 0 && d.filesErr == nil && d.Open() && d.ApprovedAt != nil
+}
+
+// leaderSaid adds, when nothing seen here blocks an approved closing past its
+// date, what the leader last recorded that only it meets.
+func (d *closingLooked) leaderSaid(ctx context.Context, c *store.Contract) error {
+	if !d.unexplained() {
+		return nil
+	}
+	now, err := clock(ctx, c)
+	if err != nil {
+		return err
+	}
+	st, err := c.State(ctx)
+	if err != nil {
+		return err
+	}
+	if since := closingalert.DueSince(d.ClosingRow); st.ErrorAt == nil || st.ErrorAt.Before(since) || now.Sub(*st.ErrorAt) > checkErrors {
+		return nil
+	}
+	switch st.ErrorClass {
+	case store.ContractErrorClosingRefused:
+		d.block(store.BlockerRefused)
+	case store.ContractErrorClosingLook:
+		d.block(store.BlockerLook)
+	}
+	return nil
 }
 
 // closingRun is a closings command whose arguments are read already.
@@ -93,7 +154,14 @@ func contractClosingsCommand(args []string, out io.Writer) error {
 		return err
 	}
 	defer closeAll()
-	return run(ctx, store.NewContract(a.pools.API), newClosingTools(a.cfg), out)
+	t := newClosingTools(a.cfg)
+	if a.ledger != nil {
+		t.ledger = func(ctx context.Context, workspace uuid.UUID) error {
+			_, err := store.ExportLedger(ctx, a.pools.API, workspace, a.ledger)
+			return err
+		}
+	}
+	return run(ctx, store.NewContract(a.pools.API), t, out)
 }
 
 // closingsArgs is contract closings [-all] [-check-rollback] | show S |
@@ -167,7 +235,7 @@ func closingsArgs(args []string) (closingRun, error) {
 		case "approve":
 			return approveClosing(ctx, c, t, sub, store.ClosingApproval{By: *by, Numbers: *numbers, Now: *now}, out)
 		case "cancel":
-			return cancelClosing(ctx, c, sub, *by, *partly, out)
+			return cancelClosing(ctx, c, t, sub, *by, *partly, out)
 		}
 		return restartClosing(ctx, c, sub, *by, out)
 	}, nil
@@ -176,6 +244,7 @@ func closingsArgs(args []string) (closingRun, error) {
 // closingRefusals are the words of a closing's refusals.
 var closingRefusals = map[error]string{
 	store.ErrNotFound:            "no such closing",
+	store.ErrClosingNotRecorded:  "the platform says closed, and no closing is recorded yet; nothing changed",
 	store.ErrClosingNotConfirmed: "not confirmed yet",
 	store.ErrClosingContradicted: "the platform now answers something else; nothing is purged",
 	store.ErrClosingUnconfirmed:  "no fresh answer from the platform; nothing is purged",
@@ -211,8 +280,21 @@ func closingLine(now time.Time, r store.ClosingRow) string {
 	if closingGoesOn(r) {
 		left = fmt.Sprintf(" days_left=%d", closingalert.DaysLeft(now, r.SeenAt))
 	}
-	return fmt.Sprintf("closing sub=%s user=%s workspace=%s state=%s seen=%s numbers=%d purge_due=%s%s answered=%s",
-		r.Sub, closingID(r.User), closingID(r.Workspace), r.State, age(now, &r.SeenAt), r.Numbers, due, left, age(now, r.AnsweredAt))
+	return fmt.Sprintf("closing sub=%s user=%s workspace=%s state=%s seen=%s numbers=%d purged=%d purge_due=%s%s answered=%s",
+		r.Sub, closingID(r.User), closingID(r.Workspace), r.State, age(now, &r.SeenAt), r.Numbers, r.Purged, due, left, age(now, r.AnsweredAt))
+}
+
+// closingNotes are what the line of a closing does not say by its state.
+func closingNotes(w *lines, r store.ClosingRow) {
+	if r.State == store.ClosingNotRecorded || !r.Open() {
+		return
+	}
+	if r.Emptied {
+		w.f("  only the account is left, with no name or address, for a hold elsewhere")
+	}
+	if r.Reopened {
+		w.f("  the platform's document no longer says closed: the closing ends at enforce, or with closings cancel")
+	}
 }
 
 func joinIDs(ids []uuid.UUID) string {
@@ -240,9 +322,11 @@ func listClosings(ctx context.Context, c *store.Contract, all bool, out io.Write
 	if err != nil {
 		return err
 	}
-	w, open := &lines{w: out}, false
+	w, open, unrecorded := &lines{w: out}, false, map[uuid.UUID]bool{}
 	for _, r := range list.Closings {
 		w.f("%s", closingLine(now, r))
+		closingNotes(w, r)
+		unrecorded[r.Sub] = r.State == store.ClosingNotRecorded
 		open = open || r.State == store.ClosingNotRecorded || r.Open()
 	}
 	if open && list.Mode != store.ContractEnforce {
@@ -250,10 +334,18 @@ func listClosings(ctx context.Context, c *store.Contract, all bool, out io.Write
 	}
 	for _, h := range list.Unrecorded {
 		if len(h.Whole) > 0 {
-			w.f("held with no closing: workspace=%s numbers=%s", h.Workspace, joinIDs(h.Whole))
+			w.f("held with no closing: workspace=%s sub=%s numbers=%s", h.Workspace, closingID(h.Sub), joinIDs(h.Whole))
+			switch {
+			case h.Sub == nil:
+				w.f("  an owner of the workspace recovers them, or purges them now")
+			case unrecorded[*h.Sub]:
+				w.f("  the closing is still to be recorded")
+			default:
+				w.f("  contract closings cancel %s -by NAME gives them back", *h.Sub)
+			}
 		}
 		if len(h.HalfPurged) > 0 {
-			w.f("half purged, with no closing: workspace=%s numbers=%s", h.Workspace, joinIDs(h.HalfPurged))
+			w.f("half purged, with no closing: workspace=%s sub=%s numbers=%s", h.Workspace, closingID(h.Sub), joinIDs(h.HalfPurged))
 		}
 	}
 	if len(list.Closings)+len(list.Unrecorded) == 0 {
@@ -284,6 +376,11 @@ func checkClosingsRollback(ctx context.Context, c *store.Contract, _ closingTool
 			w.f("  the older release purges %s of it on a date, with no approval asked", numbers(row.Dated))
 		}
 	}
+	for _, row := range r.Own {
+		w.f("%s", closingLine(now, row))
+		w.f("  the older release purges %s the person had deleted on their own dates, the first %s, with no approval asked; WS_DELETED_NUMBER_PURGE=hold keeps them",
+			numbers(row.OwnDated), dateOrOnce(now, *row.OwnFirst))
+	}
 	if len(r.Refuse) == 0 {
 		w.f("no closing stops a rollback")
 		return w.err
@@ -292,6 +389,14 @@ func checkClosingsRollback(ctx context.Context, c *store.Contract, _ closingTool
 		return w.err
 	}
 	return refuse("closings", "%d closings stop a rollback: finish each, or cancel it, first", len(r.Refuse))
+}
+
+// dateOrOnce is at, or that it passed.
+func dateOrOnce(now, at time.Time) string {
+	if at.After(now) {
+		return stamp(at)
+	}
+	return "at once"
 }
 
 // showClosing prints one closing with all that an operator weighs.
@@ -306,6 +411,7 @@ func showClosing(ctx context.Context, c *store.Contract, t closingTools, sub uui
 	}
 	w := &lines{w: out}
 	w.f("%s", closingLine(now, d.ClosingRow))
+	closingNotes(w, d.ClosingRow)
 	if (d.State == store.ClosingNotRecorded || d.Open()) && d.Mode != store.ContractEnforce {
 		w.f("on hold: mode %s", d.Mode)
 	}
@@ -326,6 +432,12 @@ func showClosing(ctx context.Context, c *store.Contract, t closingTools, sub uui
 	at("unsubscribed", d.UnsubscribedAt, "")
 	for _, n := range d.Numbers {
 		w.f("  %s", closingNumberLine(n))
+	}
+	for _, id := range d.Gone {
+		w.f("  number %s by=closing purged whole", id)
+	}
+	for _, id := range d.OwnGone {
+		w.f("  number %s by=person purged whole", id)
 	}
 	d.elsewhereLines(w, now)
 	if len(d.Billing) > 0 {
@@ -384,7 +496,7 @@ func (d closingLooked) filesLine(w *lines) {
 	case d.filesErr != nil:
 		w.f("  files: the bucket could not be read, so files_left is not known")
 	case d.files == nil:
-		w.f("  files: no bucket is configured here, so files_left is not known")
+		w.f("  files: no bucket is configured here, so the account is never deleted")
 	default:
 		w.f("  files: %d under the workspace's prefix, %d of them no row names", d.files.Files, d.files.Left)
 	}
@@ -455,8 +567,14 @@ func showApproval(ctx context.Context, c *store.Contract, t closingTools, sub uu
 	for _, l := range d.Losses {
 		assistants, sends, used = assistants+l.Assistants, sends+l.Sends, used+l.Used
 	}
-	w.f("approving closing %s deletes %s, their history and files, %s and the account %s for good, from %s on; nothing undoes it after that",
-		sub, numbers(d.ClosingRow.Numbers), workspace, closingID(d.User), stamp(from))
+	if d.Emptied {
+		w.f("approving closing %s deletes the account %s for good, once no hold keeps it; its numbers, its personal workspace, its name and its address are gone already",
+			sub, closingID(d.User))
+	} else {
+		w.f("approving closing %s deletes %s, their history and files, %s and the account %s for good, from %s on; nothing undoes it after that",
+			sub, numbers(d.ClosingRow.Numbers), workspace, closingID(d.User), stamp(from))
+		soonerLines(w, d.ClosingDetail, now, from)
+	}
 	w.f("in teams it deletes %d assistants the person made, with %d send records and %d usage rows", assistants, sends, used)
 	d.elsewhereLines(w, now)
 	d.filesLine(w)
@@ -473,12 +591,25 @@ func showApproval(ctx context.Context, c *store.Contract, t closingTools, sub uu
 	return refuse(name, "nothing changed; to go on: contract closings approve %s -numbers %d -by NAME", sub, d.ClosingRow.Numbers)
 }
 
+// soonerLines name the numbers of d that an approval leaves on a date of
+// their person's own, before due.
+func soonerLines(w *lines, d store.ClosingDetail, now, due time.Time) {
+	sooner := d.Sooner(now, due)
+	if len(sooner) == 0 {
+		return
+	}
+	w.f("the person had deleted %s of them, which go sooner, on their own dates; a cancel saves each only until then:", numbers(len(sooner)))
+	for _, n := range sooner {
+		w.f("  number %s from %s on", n.ID, stamp(*n.PurgeAfter))
+	}
+}
+
 // closingBlocksEarly are the blockers that do not go away by themselves once
 // the closing is approved and its date comes.
 func closingBlocksEarly(all []store.ClosingBlocker) (out []store.ClosingBlocker) {
 	for _, b := range all {
 		switch b {
-		case store.BlockerFilesLeft, store.BlockerBillingLive, store.BlockerStillMember, store.BlockerHoldOpen:
+		case store.BlockerFilesLeft, store.BlockerBillingLive, store.BlockerStillMember, store.BlockerHoldOpen, store.BlockerPurgesHeld:
 			out = append(out, b)
 		}
 	}
@@ -489,7 +620,7 @@ func closingBlocksEarly(all []store.ClosingBlocker) (out []store.ClosingBlocker)
 // that the account is closed.
 func approveClosing(ctx context.Context, c *store.Contract, t closingTools, sub uuid.UUID, a store.ClosingApproval, out io.Writer) error {
 	const name = "closings approve"
-	was, err := c.ClosingOf(ctx, sub, nil)
+	was, err := c.ClosingBrief(ctx, sub)
 	if err != nil {
 		return refusal(name, err, closingRefusals)
 	}
@@ -533,7 +664,7 @@ func approveClosing(ctx context.Context, c *store.Contract, t closingTools, sub 
 		// It was there: the platform's answer ended it.
 		return refusal(name, store.ErrClosingContradicted, closingRefusals)
 	case errors.Is(err, store.ErrClosingCount), errors.Is(err, store.ErrClosingBilling):
-		d, derr := c.ClosingOf(ctx, sub, nil)
+		d, derr := c.ClosingBrief(ctx, sub)
 		if derr != nil {
 			return derr
 		}
@@ -550,18 +681,28 @@ func approveClosing(ctx context.Context, c *store.Contract, t closingTools, sub 
 		w.f("%s", approvedAlready(done))
 		return w.err
 	}
-	w.f("approved closing %s: %s are purged from %s on; contract closings cancel %s undoes it until each purge begins",
-		sub, numbers(a.Numbers), stamp(*done.PurgeDueAt), sub)
+	if was.Emptied {
+		w.f("approved closing %s: the account is deleted once no hold keeps it", sub)
+	} else {
+		w.f("approved closing %s: %s are purged from %s on; contract closings cancel %s undoes it until each purge begins",
+			sub, numbers(a.Numbers), stamp(*done.PurgeDueAt), sub)
+	}
 	if t.purgeHeld {
-		w.f("warning: WS_DELETED_NUMBER_PURGE is hold: no number is purged until it is on again")
+		w.f("warning: WS_DELETED_NUMBER_PURGE is hold: nothing is purged, and nobody is forgotten, until it is on again")
+	}
+	if d, err := c.ClosingBrief(ctx, sub); err != nil {
+		w.f("its numbers' own dates could not be read: contract closings show %s", sub)
+	} else {
+		// From the approval on: one overdue then goes on the closing's date.
+		soonerLines(w, d, *done.ApprovedAt, *done.PurgeDueAt)
 	}
 	return w.err
 }
 
 // cancelClosing undoes sub's closing, as far as it can be undone.
-func cancelClosing(ctx context.Context, c *store.Contract, sub uuid.UUID, by string, partly bool, out io.Writer) error {
+func cancelClosing(ctx context.Context, c *store.Contract, t closingTools, sub uuid.UUID, by string, partly bool, out io.Writer) error {
 	const name = "closings cancel"
-	was, err := c.ClosingOf(ctx, sub, nil)
+	was, err := c.ClosingBrief(ctx, sub)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
@@ -593,13 +734,25 @@ func cancelClosing(ctx context.Context, c *store.Contract, sub uuid.UUID, by str
 		}
 		return refuse(name, "the purge of %s began and cannot be undone: %s; %s: add -partly", numbers(len(purged)), joinIDs(purged), save)
 	case errors.Is(err, store.ErrClosingUnconfirmed):
-		return refuse(name, "the platform says closed, and no closing is recorded yet; nothing changed")
+		return refuse(name, "there is no document of the platform's generation; nothing changed")
 	case err != nil:
 		return refusal(name, err, closingRefusals)
 	}
+	// Before anything else, and whatever becomes of the output: a restore
+	// deletes again what the ledger does not say came back.
+	var unwritten error
+	if t.ledger != nil && done.Workspace != uuid.Nil {
+		unwritten = t.ledger(context.WithoutCancel(ctx), done.Workspace)
+	}
+	ledgered := func() error {
+		if unwritten != nil {
+			w.f("warning: the deletion ledger could not be written, and a restore before it is would delete these numbers again: whatserverd deletions export-ledger (%v)", unwritten)
+		}
+		return w.err
+	}
 	if done.Unrecorded {
 		w.f("no closing was recorded: %s of workspace %s are back, paused", numbers(len(done.Back)), done.Workspace)
-		return w.err
+		return ledgered()
 	}
 	account := "account " + closingID(was.User) + " stays as it was"
 	if done.Enabled {
@@ -617,7 +770,7 @@ func cancelClosing(ctx context.Context, c *store.Contract, sub uuid.UUID, by str
 	if done.StillClosed {
 		w.f("the platform still says closed: the person cannot sign in through it until it says active")
 	}
-	return w.err
+	return ledgered()
 }
 
 // restartClosing has a cancelled closing, or a wrong approval, begin again.
@@ -632,7 +785,7 @@ func restartClosing(ctx context.Context, c *store.Contract, sub uuid.UUID, by st
 	case err != nil:
 		return refusal(name, err, closingRefusals)
 	}
-	d, err := c.ClosingOf(ctx, sub, nil)
+	d, err := c.ClosingBrief(ctx, sub)
 	if err != nil {
 		return err
 	}

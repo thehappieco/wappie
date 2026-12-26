@@ -288,7 +288,7 @@ func TestClosingsCheckRollback(t *testing.T) {
 			w.clears(t, p)
 			w.restored(t, p)
 			w.closes(t, p)
-		}, true, false},
+		}, false, false},
 		{"waiting", func(t *testing.T, w *applyWorld, p applyPerson) { w.waits(t, p, "0 days") }, false, false},
 		{"approved", func(t *testing.T, w *applyWorld, p applyPerson) { w.waits(t, p, "0 days"); w.approved(t, p, false) }, true, false},
 		{"approval cleared at observe", func(t *testing.T, w *applyWorld, p applyPerson) {
@@ -324,12 +324,196 @@ func TestClosingsCheckRollback(t *testing.T) {
 			}
 		})
 	}
-	t.Run("held", func(t *testing.T) {
+	t.Run("emptied", func(t *testing.T) {
 		w, _, _ := scrubbed(t, nil)
-		if r, err := w.c.CheckRollback(context.Background()); err != nil || len(r.Refuse) != 1 || r.Refuse[0].State != store.ClosingHeld {
+		for _, state := range []store.ClosingState{store.ClosingHeld, store.ClosingSeen} {
+			if r, err := w.c.CheckRollback(context.Background()); err != nil || len(r.Refuse) != 1 || r.Refuse[0].State != state || !r.Refuse[0].Emptied {
+				t.Fatalf("%s: %+v %v", state, r, err)
+			}
+			w.exec(t, `UPDATE contract_closings SET confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL`)
+		}
+	})
+	// This release holds the person's own number back past its date, and the
+	// older one purges it: said, and no reason to refuse.
+	t.Run("the person's own, overdue", func(t *testing.T) {
+		w := newApplyWorld(t)
+		p := w.person(t)
+		own, later := w.number(t, p.personal), w.number(t, p.personal)
+		w.deletes(t, p, own)
+		w.deletes(t, p, later)
+		past := w.at(t, "-1 day")
+		w.dated(t, p, own, past)
+		w.number(t, p.personal)
+		if r, err := w.c.CheckRollback(context.Background()); err != nil || len(r.Own) != 0 {
+			t.Fatalf("with no closing: %+v %v", r, err)
+		}
+		w.waits(t, p, "0 days")
+		r, err := w.c.CheckRollback(context.Background())
+		if err != nil || len(r.Refuse)+len(r.Warn) != 0 || len(r.Own) != 1 || r.Own[0].Sub != p.sub || r.Own[0].OwnDated != 2 || !r.Own[0].OwnFirst.Equal(past) {
 			t.Fatalf("%+v %v", r, err)
 		}
 	})
+}
+
+// dated has the person have deleted a number 30 days before at, its date.
+func (w *applyWorld) dated(t *testing.T, p applyPerson, device uuid.UUID, at time.Time) {
+	t.Helper()
+	w.in(t, p.personal, func(tx pgx.Tx) error {
+		_, err := tx.Exec(context.Background(), `UPDATE devices SET deleted_at = $2::timestamptz - interval '30 days', purge_after = $2 WHERE id = $1`, device, at)
+		return err
+	})
+}
+
+// An emptied account whose approval is gone, as the platform's new
+// generation leaves it, waits for a new one like any other, and is never
+// said to be approved.
+func TestEmptiedClosingWaitsAgain(t *testing.T) {
+	ctx := context.Background()
+	w, _, _ := scrubbed(t, nil)
+	p := w.p
+	if r := w.row(t, p); r.State != store.ClosingHeld || !r.Emptied {
+		t.Fatalf("approved: %+v", r)
+	}
+	gen := uuid.New()
+	w.restart(t, &gen)
+	w.gen = gen
+	w.settle(t, "")
+	if r := w.row(t, p); r.State != store.ClosingSeen || !r.Emptied {
+		t.Fatalf("a new generation: %+v", r)
+	}
+	w.closes(t, p)
+	w.answers(t, p)
+	if _, err := w.c.ConfirmClosing(ctx, p.sub); err != nil {
+		t.Fatal(err)
+	}
+	if r := w.row(t, p); r.State != store.ClosingWaiting || !r.Emptied {
+		t.Fatalf("confirmed again: %+v", r)
+	}
+	if _, _, err := w.c.ApproveClosing(ctx, p.sub, store.ClosingApproval{By: "ana"}); err != nil {
+		t.Fatal(err)
+	}
+	if r := w.row(t, p); r.State != store.ClosingHeld {
+		t.Fatalf("approved again: %+v", r)
+	}
+}
+
+// A look goes by the gate's hour of the last answer, where a step asks for
+// one of 5 minutes: only what would stop the next step too is said.
+func TestLookGoesByTheGatesHour(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	w.number(t, p.personal)
+	w.purged(t, p)
+	aged := func(by string) {
+		w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - interval '1 day', confirmed_at = confirmed_at - interval '1 day', purge_due_at = purge_due_at - interval '1 day',
+			approved_at = approved_at - interval '1 day'`)
+		w.answers(t, p)
+		w.exec(t, `UPDATE contract_accounts SET answer_at = answer_at - $1::interval`, by)
+	}
+	aged("10 minutes")
+	if d := w.detail(t, p); len(d.Blockers) != 0 {
+		t.Fatalf("an answer 10 minutes old: %v", d.Blockers)
+	}
+	if end := w.forgets(t, p); end.Forgotten || !slices.Contains(end.Blockers, store.BlockerNotAllowed) {
+		t.Fatalf("the step itself: %+v", end)
+	}
+	aged("61 minutes")
+	if d := w.detail(t, p); !slices.Contains(d.Blockers, store.BlockerNotAllowed) {
+		t.Fatalf("an answer 61 minutes old: %v", d.Blockers)
+	}
+	w.answers(t, p)
+	w.put(t, p, docSpec{})
+	if d := w.detail(t, p); !slices.Contains(d.Blockers, store.BlockerNotAllowed) || !d.Reopened {
+		t.Fatalf("an active document: %+v", d)
+	}
+}
+
+// Numbers purged since the closing was seen are counted while it is open.
+func TestClosingCountsThePurged(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	own, before := w.number(t, p.personal), w.number(t, p.personal)
+	w.deletes(t, p, before)
+	w.dated(t, p, before, w.at(t, "-1 minute"))
+	if r, err := w.purge(before, p, store.PurgeOptions{}); err != nil || !r.Final {
+		t.Fatalf("%+v %v", r, err)
+	}
+	w.deletes(t, p, own)
+	gone, left := w.number(t, p.personal), w.number(t, p.personal)
+	w.waits(t, p, "0 days")
+	if r := w.row(t, p); r.Purged != 0 || r.Numbers != 3 {
+		t.Fatalf("before a purge: %+v", r)
+	}
+	w.approved(t, p, true)
+	for _, d := range []uuid.UUID{own, gone} {
+		if r, err := w.purge(d, p, store.PurgeOptions{}); err != nil || !r.Final {
+			t.Fatalf("%+v %v", r, err)
+		}
+	}
+	if r := w.row(t, p); r.Purged != 2 || r.Numbers != 1 {
+		t.Fatalf("after two: %+v", r)
+	}
+	if d := w.detail(t, p); !slices.Equal(d.Gone, []uuid.UUID{gone}) || !slices.Equal(d.OwnGone, []uuid.UUID{own}) || len(d.Numbers) != 1 || d.Numbers[0].ID != left {
+		t.Fatalf("the detail: %+v", d)
+	}
+}
+
+// What an ended closing left is read of its workspace alone, and nothing
+// while one is open; the rows alone look through no workspace.
+func TestHeldNumbersOfOneWorkspace(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	p := w.person(t)
+	d := w.number(t, p.personal)
+	w.waits(t, p, "0 days")
+	if h, err := w.c.HeldNumbers(ctx, p.personal); err != nil || len(h.Whole)+len(h.HalfPurged) != 0 {
+		t.Fatalf("open: %+v %v", h, err)
+	}
+	w.exec(t, `DELETE FROM contract_closings`)
+	if h, err := w.c.HeldNumbers(ctx, p.personal); err != nil || !slices.Equal(h.Whole, []uuid.UUID{d}) {
+		t.Fatalf("with none: %+v %v", h, err)
+	}
+	list, err := w.c.Closings(ctx, true)
+	if err != nil || len(list.Unrecorded) != 1 || list.Unrecorded[0].Sub == nil || *list.Unrecorded[0].Sub != p.sub {
+		t.Fatalf("whose they are: %+v %v", list.Unrecorded, err)
+	}
+	if list, err := w.c.ClosingRows(ctx); err != nil || len(list.Unrecorded) != 0 || len(list.Closings) != 1 || list.Mode != store.ContractEnforce {
+		t.Fatalf("the rows: %+v %v", list, err)
+	}
+}
+
+// Only what an act needs is read before it, while another holds a table of
+// the look through every workspace.
+func TestActsReadNoOtherWorkspace(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	w.person(t)
+	w.number(t, p.personal)
+	w.waits(t, p, "0 days")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background()) //nolint:errcheck // The lock's end.
+	if _, err := tx.Exec(ctx, `LOCK TABLE mcp_connections IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := w.c.ClosingBrief(ctx, p.sub); err != nil || d.State != store.ClosingWaiting || len(d.Numbers) != 1 {
+		t.Fatalf("%+v %v", d, err)
+	}
+	if _, err := w.c.ClosingRows(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.c.CheckRollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	if _, err := w.c.ClosingOf(short, p.sub, nil); err == nil {
+		t.Fatal("the full look does not read the table this test locks")
+	}
 }
 
 // A closing's record goes 13 months after its end, and never an open one, a

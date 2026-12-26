@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,8 @@ import (
 
 	"whatserver2/internal/blob"
 	"whatserver2/internal/config"
+	"whatserver2/internal/ledger"
+	"whatserver2/internal/mailer"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 )
@@ -227,7 +230,7 @@ func TestClosingsList(t *testing.T) {
 	at := w.now(t)
 	w.put(t, w.p, "closed", &at)
 	line := fmt.Sprintf("closing sub=%s user=%s workspace=%s state=", w.p.sub, w.p.user, w.p.user)
-	w.says(t, 0, "", line+"not_recorded seen=", "numbers=0 purge_due=none days_left=30 answered=", "\non hold: mode observe\n")
+	w.says(t, 0, "", line+"not_recorded seen=", "numbers=0 purged=0 purge_due=none days_left=30 answered=", "\non hold: mode observe\n")
 	w.enforce(t)
 	w.apply(t, w.p)
 	if out := w.says(t, 0, "", line+"seen seen="); strings.Contains(out, "on hold") {
@@ -236,7 +239,7 @@ func TestClosingsList(t *testing.T) {
 	w.shift(t, "3 days 1 hour")
 	w.answersAgain(t)
 	w.steps(t)
-	w.says(t, 0, "", line+"waiting seen=3d ago numbers=2 purge_due="+stamp(w.now(t).Add(25 * 24 * time.Hour).Add(-time.Hour))[:10], " days_left=27 answered=0s ago")
+	w.says(t, 0, "", line+"waiting seen=3d ago numbers=2 purged=0 purge_due="+stamp(w.now(t).Add(25 * 24 * time.Hour).Add(-time.Hour))[:10], " days_left=27 answered=0s ago")
 	w.shift(t, "27 days")
 	w.says(t, 0, "", " days_left=0 ")
 
@@ -254,8 +257,16 @@ func TestClosingsList(t *testing.T) {
 	execSQL(t, w.pool, `DELETE FROM contract_closings`)
 	w.excluded(t, `UPDATE devices SET deleted_at = clock_timestamp(), purge_after = $1 WHERE id = ANY ($2)`, store.ClosingHoldDate, w.own)
 	w.excluded(t, `UPDATE devices SET purge_started_at = clock_timestamp() WHERE id = $1`, w.own[1])
-	w.says(t, 0, "", "held with no closing: workspace="+w.p.user.String()+" numbers="+w.own[0].String()+"\n",
-		"half purged, with no closing: workspace="+w.p.user.String()+" numbers="+w.own[1].String()+"\n")
+	whose := w.p.user.String() + " sub=" + w.p.sub.String()
+	w.says(t, 0, "", "held with no closing: workspace="+whose+" numbers="+w.own[0].String()+"\n",
+		"half purged, with no closing: workspace="+whose+" numbers="+w.own[1].String()+"\n", "  the closing is still to be recorded\n")
+	// The platform says closed, and the next apply records it: nothing to
+	// cancel or to take up again yet, and no "no such closing".
+	const notYet = "the platform says closed, and no closing is recorded yet; nothing changed"
+	w.no(t, "cancel "+w.p.sub.String()+" -by ana", notYet)
+	w.no(t, "restart "+w.p.sub.String()+" -by ana", notYet)
+	w.put(t, w.p, "active", nil)
+	w.says(t, 0, "", "  contract closings cancel "+w.p.sub.String()+" -by NAME gives them back\n")
 }
 
 // TestClosingsShow: every number with its dates, logout and purge, what each
@@ -288,7 +299,7 @@ func TestClosingsShow(t *testing.T) {
 		"workspace "+w.team.String()+": nobody else can read 1 number: "+w.device.String(),
 		"hold "+h.String()+" workspace="+w.team.String()+" for=strands numbers=1",
 		"files: 2 under the workspace's prefix, 2 of them no row names",
-		"blocker: not_allowed", "blocker: numbers_left", "blocker: files_left", "blocker: hold_open")
+		"blocker: not_allowed", "blocker: numbers_left", "blocker: files_left", "blocker: hold_open", " purged=0 ")
 	for _, secret := range []string{"Vendas", "@", "Chave", "Claude", "2999"} {
 		if strings.Contains(out, secret) {
 			t.Fatalf("show says %q:\n%s", secret, out)
@@ -299,7 +310,10 @@ func TestClosingsShow(t *testing.T) {
 		t.Fatalf("show says the bucket's error:\n%s", out)
 	}
 	w.tools.files = nil
-	w.says(t, 0, show, "files: no bucket is configured here, so files_left is not known")
+	w.says(t, 0, show, "files: no bucket is configured here, so the account is never deleted", "blocker: files_left")
+	w.tools.purgeHeld = true
+	w.says(t, 0, show, "blocker: purges_held")
+	w.tools.purgeHeld = false
 	w.observe(t)
 	w.says(t, 0, show, "\non hold: mode observe\n")
 }
@@ -437,9 +451,11 @@ func TestCancelAfterAPurge(t *testing.T) {
 	cancel := fmt.Sprintf("cancel %s -by ana", w.p.sub)
 	w.no(t, cancel, fmt.Sprintf("the purge of 2 numbers began and cannot be undone: %s %s; to save the other 1: add -partly", w.own[1], w.own[0]),
 		w.own[0].String()+" purged whole\n", w.own[1].String()+" half purged; it stays so\n")
+	w.says(t, 0, "", " numbers=2 purged=1 ")
+	w.says(t, 0, "show "+w.p.sub.String(), "  number "+w.own[0].String()+" by=closing purged whole\n")
 	w.says(t, 0, cancel+" -partly", ": 1 number are back, paused; account "+w.p.user.String()+" is enabled", w.own[0].String()+" purged whole\n",
 		w.own[1].String()+" half purged; it stays so\n")
-	w.says(t, 0, "", "half purged, with no closing: workspace="+w.p.user.String()+" numbers="+w.own[1].String())
+	w.says(t, 0, "", "half purged, with no closing: workspace="+w.p.user.String()+" sub="+w.p.sub.String()+" numbers="+w.own[1].String())
 }
 
 // TestCancelLeavesTheOperatorsDisable: an operator's own disable is not the
@@ -633,11 +649,11 @@ func TestStatusFindsClosings(t *testing.T) {
 	at := w.now(t)
 	w.put(t, w.p, "closed", &at)
 	unrecorded := "the stored document of " + sub + " says closed and no closing is recorded"
-	w.finds(t, "observing", none, unrecorded)
+	w.finds(t, "observing", none+", 1 not recorded", unrecorded)
 	w.enforce(t)
-	w.finds(t, "at enforce, before the next pass", none)
+	w.finds(t, "at enforce, before the next pass", none+", 1 not recorded")
 	execSQL(t, w.pool, `UPDATE contract_accounts SET applied_at = applied_at - interval '11 minutes'`)
-	w.finds(t, "at enforce, not recorded for long", none, unrecorded)
+	w.finds(t, "at enforce, not recorded for long", none+", 1 not recorded", unrecorded)
 
 	const seen, waiting = "1 open (1 not confirmed, 0 waiting for approval, 0 approved), 0 forgotten and not unsubscribed, 0 cancelled",
 		"1 open (0 not confirmed, 1 waiting for approval, 0 approved), 0 forgotten and not unsubscribed, 0 cancelled"
@@ -673,6 +689,8 @@ func TestStatusFindsClosings(t *testing.T) {
 	w.finds(t, "approved for long", approved, late+" (numbers_left, files_left, events_left, traces_left, hold_open)")
 	w.tools.files = bucketFiles{err: errors.New("the bucket's own words")}
 	w.finds(t, "with no look at the bucket", approved, late+" (numbers_left, events_left, traces_left, hold_open, the bucket could not be read)")
+	w.tools.files = nil
+	w.finds(t, "with no bucket", approved, late+" (numbers_left, events_left, traces_left, hold_open, files_left, no bucket is configured)")
 }
 
 // TestStatusFindsEndedClosings: a closing cancelled, or forgotten, that the
@@ -699,4 +717,181 @@ func TestStatusFindsEndedClosings(t *testing.T) {
 	w.excluded(t, `UPDATE devices SET deleted_at = clock_timestamp(), purge_after = $1 WHERE id = ANY ($2)`, store.ClosingHoldDate, w.own)
 	w.finds(t, "held with none", "0 open (0 not confirmed, 0 waiting for approval, 0 approved), 0 forgotten and not unsubscribed, 0 cancelled",
 		"2 numbers are held with no closing")
+}
+
+// emptied takes p's closing to where only the account is left, for the hold
+// of the team's number.
+func (w *closer) emptied(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	w.waits(t, "0 days")
+	w.asked(t)
+	w.says(t, 0, "approve "+w.p.sub.String()+" -numbers 2 -by ana -now")
+	for _, d := range w.own {
+		w.purge(t, d)
+	}
+	for _, ws := range []uuid.UUID{w.p.user, w.team} {
+		if _, err := store.ExportLedger(ctx, w.pool, ws, &ledger.File{Path: t.TempDir() + "/ledger.jsonl"}); err != nil {
+			t.Fatal(err)
+		}
+		w.exec(t, ws, `UPDATE item_events SET settled_at = clock_timestamp(), outcome = 'accepted' WHERE settled_at IS NULL AND parked_at IS NULL`)
+	}
+	traces, err := w.c.ClosingTraces(ctx, w.p.sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, one := range traces {
+		if _, err := w.c.CleanClosing(ctx, w.p.sub, one.Workspace); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := w.c.ClosingFiles(ctx, w.p.user, bucketFiles{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.answersAgain(t)
+	if end, err := w.c.ForgetClosing(ctx, w.p.sub, &files); err != nil || !end.Scrubbed {
+		t.Fatalf("the emptying: %+v %v", end, err)
+	}
+}
+
+// TestEmptiedAccountNeedsANewApproval: once its approval no longer counts,
+// an emptied account is said to wait like any other, by status, the mail and
+// approve, which names nothing that is gone already.
+func TestEmptiedAccountNeedsANewApproval(t *testing.T) {
+	w := newCloser(t)
+	sub := w.p.sub.String()
+	w.quiet(t)
+	w.emptied(t)
+	w.finds(t, "approved", "1 open (0 not confirmed, 0 waiting for approval, 1 approved), 0 forgotten and not unsubscribed, 0 cancelled")
+	w.says(t, 0, "", "state=held", "only the account is left")
+	w.no(t, "cancel "+sub+" -by ana", closingRefusals[store.ErrClosingScrubbed])
+
+	execSQL(t, w.pool, `UPDATE contract_closings SET confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL`)
+	w.shift(t, "11 minutes")
+	w.finds(t, "with no approval", "1 open (1 not confirmed, 0 waiting for approval, 0 approved), 0 forgotten and not unsubscribed, 0 cancelled",
+		"closing "+sub+" is not confirmed since "+w.at(t, "seen_at"))
+	w.says(t, exitRefused, "-check-rollback", "closing sub="+sub)
+	w.answersAgain(t)
+	if _, err := w.c.ConfirmClosing(context.Background(), w.p.sub); err != nil {
+		t.Fatal(err)
+	}
+	w.finds(t, "confirmed again", "1 open (0 not confirmed, 1 waiting for approval, 0 approved), 0 forgotten and not unsubscribed, 0 cancelled",
+		"1 closings wait for approval, the first of their 30 days ends "+w.at(t, "seen_at + interval '720 hours'"))
+	w.shift(t, "10 minutes")
+	if c := w.mailed(t, t.TempDir(), mailer.ClosingAlertWaits); !c.Scrubbed || c.State != "waiting" {
+		t.Fatalf("the mail: %+v", c)
+	}
+	out := w.says(t, exitRefused, "approve "+sub, "deletes the account "+w.p.user.String()+" for good, once no hold keeps it", " -numbers 0 -by NAME")
+	if strings.Contains(out, "their history and files") {
+		t.Fatalf("approve names what is gone:\n%s", out)
+	}
+	w.says(t, 0, "approve "+sub+" -numbers 0 -by ana", "approved closing "+sub+": the account is deleted once no hold keeps it\n")
+}
+
+// TestApproveNamesTheSoonerDates: the numbers the person had deleted that go
+// before the closing's date are named with their own, before the approval
+// and after it, and in the mail; an overdue one is not purged at once.
+func TestApproveNamesTheSoonerDates(t *testing.T) {
+	w := newCloser(t)
+	for _, d := range w.own {
+		if _, err := store.NewDevices(w.pool).Quarantine(context.Background(), w.p.user, w.p.user, d, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.linked(t)
+	soon := w.now(t).Add(72 * time.Hour)
+	w.excluded(t, `UPDATE devices SET purge_after = $2 WHERE id = $1`, w.own[0], soon)
+	w.excluded(t, `UPDATE devices SET purge_after = $2 WHERE id = $1`, w.own[1], w.now(t).Add(-time.Hour))
+	w.waits(t, "0 days")
+	named := []string{"the person had deleted 1 number of them, which go sooner, on their own dates; a cancel saves each only until then:\n",
+		"  number " + w.own[0].String() + " from " + stamp(soon) + " on\n"}
+	out := w.says(t, exitRefused, "approve "+w.p.sub.String(), named...)
+	if strings.Contains(out, "number "+w.own[1].String()+" from") {
+		t.Fatalf("the overdue one is said to go on its own date:\n%s", out)
+	}
+	w.shift(t, "10 minutes")
+	if c := w.mailed(t, t.TempDir(), mailer.ClosingAlertWaits); len(c.Sooner) != 1 || c.Sooner[0].ID != w.own[0].String() || !c.Sooner[0].Purge.Equal(soon.Truncate(time.Microsecond)) {
+		t.Fatalf("the mail: %+v", c.Sooner)
+	}
+	w.asked(t)
+	w.says(t, 0, "approve "+w.p.sub.String()+" -numbers 3 -by ana", named...)
+	if n := w.numbers(t, "deleted_at IS NOT NULL AND purge_after <= clock_timestamp()"); n != 0 {
+		t.Fatalf("%d numbers go at once", n)
+	}
+}
+
+// TestCheckRollbackNamesThePersonsOwn: the older release purges what the
+// person had deleted on its own date, which is said and stops nothing.
+func TestCheckRollbackNamesThePersonsOwn(t *testing.T) {
+	w := newCloser(t)
+	if _, err := store.NewDevices(w.pool).Quarantine(context.Background(), w.p.user, w.p.user, w.own[0], nil); err != nil {
+		t.Fatal(err)
+	}
+	w.excluded(t, `UPDATE devices SET deleted_at = deleted_at - interval '31 days', purge_after = purge_after - interval '31 days' WHERE id = $1`, w.own[0])
+	w.waits(t, "0 days")
+	w.says(t, 0, "-check-rollback", "closing sub="+w.p.sub.String(),
+		"the older release purges 1 number the person had deleted on their own dates, the first at once, with no approval asked; WS_DELETED_NUMBER_PURGE=hold keeps them\n",
+		"no closing stops a rollback\n")
+}
+
+// TestCancelWritesTheLedger: when the command returns, the deletion ledger
+// says each number came back; one that cannot be written is said, with how
+// to write it.
+func TestCancelWritesTheLedger(t *testing.T) {
+	w := newCloser(t)
+	w.waits(t, "0 days")
+	path := t.TempDir() + "/ledger.jsonl"
+	commandEnv(t, w.pool, path)
+	cancel := []string{"closings", "cancel", w.p.sub.String(), "-by", "ana"}
+	var out bytes.Buffer
+	if err := contractCommand(cancel, &out); err != nil || strings.Contains(out.String(), "warning") {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the test's own file.
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := ledger.Read(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back []uuid.UUID
+	for _, l := range read.Lines {
+		if l.Type == ledger.TypeRecovered {
+			back = append(back, l.DeviceID)
+		}
+	}
+	slices.SortFunc(back, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	if !slices.Equal(back, w.own) {
+		t.Fatalf("the ledger brings back %v, want %v", back, w.own)
+	}
+
+	w.says(t, 0, "restart "+w.p.sub.String()+" -by ana")
+	w.apply(t, w.p)
+	w.answersAgain(t)
+	w.steps(t)
+	w.tools.ledger = func(context.Context, uuid.UUID) error { return errors.New("a full disk") }
+	w.says(t, 0, strings.Join(cancel[1:], " "), "2 numbers are back", "warning: the deletion ledger could not be written", "whatserverd deletions export-ledger (a full disk)")
+}
+
+// TestReopenedClosingIsNotSaidClosed: below enforce the document that ends a
+// closing is stored and not applied, and the list, status and the mail say
+// so.
+func TestReopenedClosingIsNotSaidClosed(t *testing.T) {
+	w := newCloser(t)
+	sub := w.p.sub.String()
+	w.quiet(t)
+	w.waits(t, "0 days")
+	w.observe(t)
+	w.put(t, w.p, "active", nil)
+	const says = "  the platform's document no longer says closed: the closing ends at enforce, or with closings cancel\n"
+	w.says(t, 0, "", "state=seen", says)
+	w.says(t, 0, "show "+sub, says)
+	w.finds(t, "at observe", "1 open (1 not confirmed, 0 waiting for approval, 0 approved), 0 forgotten and not unsubscribed, 0 cancelled",
+		"1 closings are open and the mode is observe: nothing goes on",
+		"closing "+sub+" is open and the platform's document no longer says closed: it ends at enforce, or with closings cancel")
+	if c := w.mailed(t, t.TempDir(), mailer.ClosingAlertStopped); !c.Reopened || c.StoredClosed {
+		t.Fatalf("the mail: %+v", c)
+	}
 }

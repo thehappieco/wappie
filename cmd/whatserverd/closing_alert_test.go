@@ -38,7 +38,7 @@ func TestClosingAlertsOnOff(t *testing.T) {
 		var buf bytes.Buffer
 		alerts := closingAlerts(cfg, nil, slog.New(slog.NewTextHandler(&buf, nil)))
 		on := tc.name == "on"
-		if on != (alerts != nil) || on && (alerts.Dir != dir || alerts.Mail == nil || alerts.Look == nil) || !strings.Contains(buf.String(), tc.says) ||
+		if on != (alerts != nil) || on && (alerts.Dir != dir || alerts.Mail == nil || alerts.Look == nil || alerts.Held == nil) || !strings.Contains(buf.String(), tc.says) ||
 			on == strings.Contains(buf.String(), `msg="contract closing alerts off"`) || strings.Count(buf.String(), "\n") != 1 {
 			t.Errorf("%s: %+v\n%s", tc.name, alerts, buf.String())
 		}
@@ -66,6 +66,7 @@ func (w *closer) mails(t *testing.T, dir string) (*closingMails, func()) {
 		Look: func(ctx context.Context, r store.ClosingRow, early bool) (closingalert.Look, error) {
 			return w.tools.alertLook(ctx, w.c, r, early)
 		},
+		Held: w.c.HeldNumbers,
 		Mail: func(_ context.Context, kind string, c mailer.ClosingAlert) error {
 			m.mu.Lock()
 			defer m.mu.Unlock()
@@ -148,7 +149,7 @@ func TestClosingAlertsOverTheirRows(t *testing.T) {
 func TestClosingAlertsKnowEveryBlocker(t *testing.T) {
 	for _, b := range []store.ClosingBlocker{store.BlockerNotAllowed, store.BlockerNumbersLeft, store.BlockerLogoutWaits, store.BlockerObjectsLeft,
 		store.BlockerFilesLeft, store.BlockerEventsLeft, store.BlockerAssistantsLeft, store.BlockerBillingLive, store.BlockerMoving,
-		store.BlockerStillMember, store.BlockerTracesLeft, store.BlockerHoldOpen, store.BlockerRefused} {
+		store.BlockerStillMember, store.BlockerTracesLeft, store.BlockerHoldOpen, store.BlockerRefused, store.BlockerPurgesHeld, store.BlockerLook} {
 		if mailer.ClosingAlertBlockers[string(b)] == "" {
 			t.Errorf("no words for %s", b)
 		}
@@ -213,6 +214,10 @@ func TestClosingAlertsReachTheMailServer(t *testing.T) {
 	off := &app{cfg: cfg, log: slog.New(slog.DiscardHandler), pools: a.pools}
 	if off.startClosingAlerts(ctx); len(off.started) != 0 {
 		t.Fatalf("started with no address: %q", off.started)
+	}
+	// Every minute, so by the rows alone.
+	if !strings.Contains(funcBody(t, rawCode(t, "."), "watchClosings"), "c.ClosingRows(") {
+		t.Fatal("the alerts look through every workspace")
 	}
 	if !strings.Contains(funcBody(t, rawCode(t, "."), "(a *app) begin"), "a.startClosingAlerts(ctx)") {
 		t.Fatal("serve does not look at the closings")

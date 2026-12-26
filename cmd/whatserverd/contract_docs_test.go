@@ -720,7 +720,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			store.ContractErrorSectionParked, store.ContractErrorResultParked, store.ContractErrorEntFeedSilent,
 			store.ContractErrorEntResetLoop, store.ContractErrorEntAckFailing, store.ContractErrorEntEnforceInE0,
 			store.ContractErrorUsageMismatch, store.ContractErrorUsageInvalid, store.ContractErrorTrialKey,
-			store.ContractErrorEventRecord, store.ContractErrorApplyFailed, store.ContractErrorClosingContradicted} {
+			store.ContractErrorEventRecord, store.ContractErrorApplyFailed, store.ContractErrorClosingContradicted,
+			store.ContractErrorClosingRefused, store.ContractErrorClosingLook} {
 			says("contract.md", "`"+class+"`")
 		}
 		says("contract-events.md", "`"+store.ContractErrorEventActor+"`")
@@ -743,13 +744,13 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		section := docSection(t, "../../docs/contract.md", "### Closing an account")
 		for _, b := range []store.ClosingBlocker{store.BlockerNotAllowed, store.BlockerNumbersLeft, store.BlockerLogoutWaits, store.BlockerObjectsLeft,
 			store.BlockerFilesLeft, store.BlockerEventsLeft, store.BlockerAssistantsLeft, store.BlockerBillingLive, store.BlockerMoving,
-			store.BlockerStillMember, store.BlockerTracesLeft, store.BlockerHoldOpen} {
+			store.BlockerStillMember, store.BlockerTracesLeft, store.BlockerHoldOpen, store.BlockerPurgesHeld, store.BlockerRefused, store.BlockerLook} {
 			if !strings.Contains(section, "`"+string(b)+"`") {
 				t.Errorf("docs/contract.md does not say the blocker %q", b)
 			}
 		}
 		for _, line := range []string{"no closing stops a rollback", "on hold: mode ", "no closing", "not confirmed yet", "no fresh answer from the platform",
-			"now answers something else"} {
+			"now answers something else", "no longer says closed", "the older release purges", "only the account is left"} {
 			codeSays(line)
 			if !strings.Contains(section, strings.TrimSpace(line)) {
 				t.Errorf("docs/contract.md does not say %q of a closing", line)

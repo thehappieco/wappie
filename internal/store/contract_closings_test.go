@@ -630,7 +630,8 @@ func TestCancelPastTheDateAndAtObserve(t *testing.T) {
 	w.waits(t, q, "0 days")
 	w.exec(t, `DELETE FROM contract_closings WHERE sub = $1`, q.sub)
 	cancel := func() error { _, err := w.c.CancelClosing(ctx, q.sub, "ana", false); return err }
-	w.unchanged(t, "no record, still closed", store.ErrClosingUnconfirmed, cancel)
+	w.unchanged(t, "no record, still closed", store.ErrClosingNotRecorded, cancel)
+	w.unchanged(t, "a restart, still closed", store.ErrClosingNotRecorded, func() error { return w.c.RestartClosing(ctx, q.sub, "ana") })
 	w.put(t, q, docSpec{})
 	w.enabled(t, q, true)
 	r, err := w.c.CancelClosing(ctx, q.sub, "ana", false)
@@ -683,5 +684,35 @@ func TestAccountLiftRefusesAnOpenClosing(t *testing.T) {
 	w.exec(t, `UPDATE contract_closings SET canceled_at = clock_timestamp(), canceled_by = 'ana'`)
 	if err := lift(); err != nil {
 		t.Fatalf("cancelled: %v", err)
+	}
+}
+
+// An approval without -now deletes nothing at once: a number of the
+// person's own whose date passed while the closing waited goes on the
+// closing's, and one with a date to come before it keeps that one.
+func TestApprovalPurgesNothingAtOnce(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	overdue, soon := w.number(t, p.personal), w.number(t, p.personal)
+	w.reads(t, p.personal, overdue, p.user)
+	w.deletes(t, p, overdue)
+	w.deletes(t, p, soon)
+	next := w.at(t, "5 days")
+	w.dated(t, p, overdue, w.at(t, "-3 days"))
+	w.dated(t, p, soon, next)
+	w.waits(t, p, "0 days")
+	c := w.approved(t, p, false)
+	if at := w.purgeAfter(t, p, overdue); !at.Equal(*c.PurgeDueAt) {
+		t.Fatalf("the overdue number goes on %s, the closing on %s", at, c.PurgeDueAt)
+	}
+	if _, err := w.purge(overdue, p, store.PurgeOptions{}); !errors.Is(err, store.ErrNotDue) {
+		t.Fatalf("its purge: %v", err)
+	}
+	if at := w.purgeAfter(t, p, soon); !at.Equal(next) {
+		t.Fatalf("the sooner one goes on %s", at)
+	}
+	d := w.detail(t, p)
+	if s := d.Sooner(w.at(t, "0 seconds"), *c.PurgeDueAt); len(s) != 1 || s[0].ID != soon {
+		t.Fatalf("the sooner ones: %+v", s)
 	}
 }

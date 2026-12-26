@@ -387,7 +387,7 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 	// configuration: the socket's acts ask it from the first frame
 	// (startContract gives it its transport).
 	a.members = &membership.Members{Contract: store.NewContract(pools.API), Log: lg, Trial: trialKeyConfig(cfg.Contract),
-		NoApply: maint != nil}
+		NoApply: maint != nil, Ledger: a.exportLedger}
 	if cfg.Deletion.Ledger != "" {
 		a.ledger = &ledger.File{Path: cfg.Deletion.Ledger}
 	}

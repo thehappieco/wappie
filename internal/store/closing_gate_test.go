@@ -654,8 +654,11 @@ func TestExcludeByAppKeepsTheLedgerReplayable(t *testing.T) {
 		t.Fatalf("the replay: %v", err)
 	}
 	if n := w.count(t, p.personal, `SELECT count(*) FROM devices WHERE id = $1 AND deleted_by IS NULL AND deleted_at = $2 AND purge_after = $3`,
-		device, q.DeletedAt, q.PurgeAfter); n != 1 {
-		t.Fatal("the replayed number has not the ledger's dates")
+		device, q.DeletedAt, store.ClosingHoldDate); n != 1 {
+		t.Fatal("the replayed number is not held back at the ledger's deletion")
+	}
+	if n := w.count(t, p.personal, `SELECT count(*) FROM item_events WHERE item_id = $1 AND type = 'deleted' AND purge_after = $2`, device, q.PurgeAfter); n != 1 {
+		t.Fatal("the replayed event has not the ledger's date")
 	}
 	if n := w.count(t, p.personal, `SELECT count(*) FROM devices WHERE id = $1 AND deleted_at IS NULL`, back); n != 1 {
 		t.Fatal("the number taken back is deleted again")

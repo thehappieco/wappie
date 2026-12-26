@@ -17,8 +17,12 @@ import (
 // directory. They look at the closings in every mode, so one that stands
 // still at observe is mailed too.
 
-// closingAlertEvery is how often the closings are looked at.
-const closingAlertEvery = time.Minute
+// closingAlertEvery is how often the closings are looked at, and
+// closingAlertRead bounds one look.
+const (
+	closingAlertEvery = time.Minute
+	closingAlertRead  = 30 * time.Second
+)
 
 // closingAlerts builds the contract closing alerts over c, or nil, and logs
 // once which: "contract closing alerts on" or "contract closing alerts off"
@@ -35,6 +39,7 @@ func closingAlerts(cfg config.Config, c *store.Contract, lg *slog.Logger) *closi
 		Look: func(ctx context.Context, r store.ClosingRow, early bool) (closingalert.Look, error) {
 			return tools.alertLook(ctx, c, r, early)
 		},
+		Held: c.HeldNumbers,
 		Mail: func(ctx context.Context, kind string, a mailer.ClosingAlert) error {
 			return sender.ClosingAlert(ctx, to, kind, a)
 		},
@@ -59,7 +64,7 @@ func (t closingTools) alertLook(ctx context.Context, c *store.Contract, r store.
 			b  store.ClosingBlocker
 		}{
 			{len(d.Billing) > 0, store.BlockerBillingLive},
-			{d.files != nil && d.files.Left > 0, store.BlockerFilesLeft},
+			{d.files != nil && d.files.Left > 0 || d.noBucket(), store.BlockerFilesLeft},
 			{len(d.Holds) > 0, store.BlockerHoldOpen},
 		} {
 			if more.is && !slices.Contains(blockers, more.b) {
@@ -67,9 +72,18 @@ func (t closingTools) alertLook(ctx context.Context, c *store.Contract, r store.
 			}
 		}
 	}
-	out := closingalert.Look{FilesUnknown: d.filesErr != nil, Hold: len(d.Holds) > 0}
+	out := closingalert.Look{FilesUnknown: d.filesErr != nil, NoBucket: d.noBucket(), Hold: len(d.Holds) > 0}
 	for _, b := range blockers {
 		out.Blockers = append(out.Blockers, string(b))
+	}
+	if d.PurgeDueAt != nil {
+		now, err := clock(ctx, c)
+		if err != nil {
+			return closingalert.Look{}, err
+		}
+		for _, n := range d.Sooner(now, *d.PurgeDueAt) {
+			out.Sooner = append(out.Sooner, mailer.ClosingAlertNumber{ID: n.ID.String(), Purge: *n.PurgeAfter})
+		}
 	}
 	return out, nil
 }
@@ -93,7 +107,9 @@ func watchClosings(ctx context.Context, c *store.Contract, alerts *closingalert.
 	defer tick.Stop()
 	failing := false
 	for {
-		list, err := c.Closings(ctx, true)
+		look, cancel := context.WithTimeout(ctx, closingAlertRead)
+		list, err := c.ClosingRows(look)
+		cancel()
 		switch {
 		case ctx.Err() != nil:
 			return

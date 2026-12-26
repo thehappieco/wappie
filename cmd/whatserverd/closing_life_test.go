@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -164,16 +167,16 @@ func (w *closingLife) file(t *testing.T, ws, device uuid.UUID) {
 
 // run is a server from its start until stop, as a restart runs it: nothing
 // is kept of the one before. change may alter its closings.
-func (w *closingLife) run(t *testing.T, change func(cfg *membership.ClosingsConfig, end func())) (stop func(), ended <-chan struct{}) {
+func (w *closingLife) run(t *testing.T, change func(m *membership.Members, cfg *membership.ClosingsConfig, end func())) (stop func(), ended <-chan struct{}) {
 	t.Helper()
 	s := w.server
-	m := &membership.Members{Client: s.members.Client, Contract: w.c, Log: s.logs.Logger(), ModeCache: -1, Pace: time.Millisecond}
+	m := &membership.Members{Client: s.members.Client, Contract: w.c, Log: s.logs.Logger(), ModeCache: -1, Pace: time.Millisecond, Ledger: w.app.exportLedger}
 	cfg := w.app.closingsConfig()
 	cfg.Files = w.bucket
 	cfg.Every, cfg.EndMin, cfg.EndMax, cfg.AskEvery, cfg.AskMax = 20*time.Millisecond, 20*time.Millisecond, 100*time.Millisecond, 20*time.Millisecond, 100*time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	if change != nil {
-		change(&cfg, cancel)
+		change(m, &cfg, cancel)
 	}
 	l := &membership.Leader{Members: m, Pool: w.pool, Log: s.logs.Logger(), Key: s.key, Wait: 1, Retry: 50 * time.Millisecond, ModeCheck: 100 * time.Millisecond,
 		BackoffMin: 20 * time.Millisecond, BackoffMax: 200 * time.Millisecond, RoundEvery: 200 * time.Millisecond, SweepEvery: 50 * time.Millisecond,
@@ -335,7 +338,7 @@ func TestClosingsWholeLifeCancelled(t *testing.T) {
 // twice.
 func TestClosingsWholeLifeThroughRestarts(t *testing.T) {
 	w := newClosingLife(t)
-	ends := func(what string, change func(cfg *membership.ClosingsConfig, end func())) {
+	ends := func(what string, change func(m *membership.Members, cfg *membership.ClosingsConfig, end func())) {
 		t.Helper()
 		stop, ended := w.run(t, change)
 		select {
@@ -346,7 +349,7 @@ func TestClosingsWholeLifeThroughRestarts(t *testing.T) {
 		stop()
 		w.server.fake.Before(contracttest.CallAccount, nil)
 	}
-	atAsk := func(_ *membership.ClosingsConfig, end func()) {
+	atAsk := func(_ *membership.Members, _ *membership.ClosingsConfig, end func()) {
 		w.server.fake.Before(contracttest.CallAccount, func(sub string) {
 			if sub == w.p.sub.String() {
 				end()
@@ -354,8 +357,8 @@ func TestClosingsWholeLifeThroughRestarts(t *testing.T) {
 		})
 	}
 	// Its ledger's export comes right after a number's deletion.
-	atNumber := func(cfg *membership.ClosingsConfig, end func()) {
-		cfg.Ledger = func(context.Context, uuid.UUID) { end() }
+	atNumber := func(m *membership.Members, _ *membership.ClosingsConfig, end func()) {
+		m.Ledger = func(context.Context, uuid.UUID) { end() }
 	}
 
 	stop, _ := w.run(t, atAsk)
@@ -382,7 +385,7 @@ func TestClosingsWholeLifeThroughRestarts(t *testing.T) {
 		t.Fatalf("approved: %s", w.here(t))
 	}
 	w.janitor()
-	ends("the look at the bucket", func(_ *membership.ClosingsConfig, end func()) { w.bucket.looked = end })
+	ends("the look at the bucket", func(_ *membership.Members, _ *membership.ClosingsConfig, end func()) { w.bucket.looked = end })
 	w.bucket.looked = nil
 	ends("the last ask", atAsk)
 	if here := w.here(t); here != "account=true home=true numbers=0 messages=0 files=0" {
@@ -455,15 +458,104 @@ func TestClosingsConfigOfTheServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg := (&app{blob: bucket}).closingsConfig(); cfg.Files != store.FileLister(bucket) || cfg.Ledger == nil {
+	if cfg := (&app{blob: bucket}).closingsConfig(); cfg.Files != store.FileLister(bucket) || cfg.Hold {
 		t.Fatalf("with a bucket: %+v", cfg)
 	}
 	for _, none := range []*blob.Store{nil, {}} {
-		if cfg := (&app{blob: none}).closingsConfig(); cfg.Files != nil || cfg.Ledger == nil {
+		if cfg := (&app{blob: none}).closingsConfig(); cfg.Files != nil {
 			t.Fatalf("with none: %+v", cfg)
 		}
+	}
+	if cfg := (&app{cfg: config.Config{Deletion: config.Deletion{PurgeHold: true}}}).closingsConfig(); !cfg.Hold {
+		t.Fatal("WS_DELETED_NUMBER_PURGE=hold does not reach the closings")
 	}
 	if !strings.Contains(funcBody(t, rawCode(t, "."), "(a *app) startContract"), "Closings: a.closingsConfig()") {
 		t.Fatal("the leader has no closings")
 	}
+}
+
+// TestReplayedClosingIsNotPurged: over a copy from before the closing, whose
+// database knows nothing of it, the ledger's deletions are held back: no
+// pass of the janitor purges one or logs it out, however old, until the
+// closing is recorded, confirmed and approved again.
+func TestReplayedClosingIsNotPurged(t *testing.T) {
+	w := newClosingLife(t)
+	stop, _ := w.run(t, nil)
+	w.closes(t)
+	w.comesTo(t, store.ClosingWaiting)
+	stop()
+	b, err := os.ReadFile(w.app.ledger.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := ledger.Read(bytes.NewReader(b))
+	if err != nil || len(read.Lines) != 2 {
+		t.Fatalf("%+v %v", read, err)
+	}
+	// The copy, 40 days old, and the deletions of 31 days ago.
+	const ago = 31 * 24 * time.Hour
+	for i := range read.Lines {
+		l := &read.Lines[i]
+		deleted, purge := l.DeletedAt.Add(-ago), l.PurgeAfter.Add(-ago)
+		l.OccurredAt, l.DeletedAt, l.PurgeAfter = l.OccurredAt.Add(-ago), &deleted, &purge
+	}
+	execSQL(t, w.pool, `DELETE FROM contract_closings`)
+	execSQL(t, w.pool, `DELETE FROM contract_accounts WHERE sub = $1`, w.p.sub)
+	w.exec(t, w.p.user, `DELETE FROM item_events`)
+	w.excluded(t, `UPDATE devices SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL, wa_leftover = NULL, paused = false, pause_cause = NULL WHERE id = ANY ($1)`, w.own)
+	r, err := store.ReplayLedger(context.Background(), w.pool, read.Lines, store.ReplayOptions{SnapshotTime: w.now(t).Add(-40 * 24 * time.Hour)})
+	if err != nil || len(r.Changes) != 2 || !strings.Contains(r.String(), "held back until an operator approves the closing") || strings.Contains(r.String(), "2999") {
+		t.Fatalf("the replay: %v\n%s", err, r)
+	}
+	w.janitor()
+	w.janitor()
+	if w.here(t) != lifeAll || w.unlinker.logouts != 0 {
+		t.Fatalf("after the janitor: %s, %d logouts", w.here(t), w.unlinker.logouts)
+	}
+	w.run(t, nil)
+	w.comesTo(t, store.ClosingWaiting)
+	w.janitor()
+	if w.here(t) != lifeAll {
+		t.Fatalf("recorded again: %s", w.here(t))
+	}
+}
+
+// TestStatusSaysWhatOnlyTheLeaderMeets: a row the database does not let go
+// with the account shows in no look, so the leader records it, and status
+// and the mail name it.
+func TestStatusSaysWhatOnlyTheLeaderMeets(t *testing.T) {
+	w := newClosingLife(t)
+	execSQL(t, w.pool, `CREATE TABLE cloud_installations (id int, created_by uuid REFERENCES users (id))`)
+	execSQL(t, w.pool, `INSERT INTO cloud_installations VALUES (1, $1)`, w.p.user)
+	stop, _ := w.run(t, nil)
+	w.closes(t)
+	w.comesTo(t, store.ClosingWaiting)
+	w.says(t, 0, "approve "+w.p.sub.String()+" -numbers 2 -by ana -now")
+	w.janitor()
+	eventually(t, "the refusal", func() bool {
+		s, err := w.c.State(context.Background())
+		return err == nil && s.ErrorClass == store.ContractErrorClosingRefused
+	})
+	stop()
+	w.says(t, 0, "show "+w.p.sub.String(), "blocker: refused_by_database")
+	w.shift(t, "3 hours")
+	list, err := w.c.Closings(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := func(want string) {
+		t.Helper()
+		if s := w.tools.readClosings(context.Background(), w.c, w.now(t)); s.late[w.p.sub] != want {
+			t.Fatalf("status: %q, want %q", s.late[w.p.sub], want)
+		}
+	}
+	blocked("refused_by_database")
+	if look, err := w.tools.alertLook(context.Background(), w.c, list.Closings[0], false); err != nil || !slices.Equal(look.Blockers, []string{"refused_by_database"}) {
+		t.Fatalf("the mail: %+v %v", look, err)
+	}
+	// Another ERROR since: the log alone has why, and that is said.
+	if err := w.c.RecordError(context.Background(), store.ContractErrorClosingContradicted); err != nil {
+		t.Fatal(err)
+	}
+	blocked("nothing seen here blocks it: the server's log has why, contract closing: …")
 }

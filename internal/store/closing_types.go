@@ -45,6 +45,9 @@ var (
 	// ErrClosingNumbersLeft refuses a confirmation or an approval while a
 	// linked number is not deleted, or a deleted one is not held back.
 	ErrClosingNumbersLeft = errors.New("store: a number of this closing is not deleted, or not held back, yet")
+	// ErrClosingNotRecorded is an act on a closing whose document is stored
+	// and that no apply recorded yet.
+	ErrClosingNotRecorded = errors.New("store: the platform says closed, and no closing is recorded yet")
 	// ErrClosingNotConfirmed is an approval of a closing not confirmed yet.
 	ErrClosingNotConfirmed = errors.New("store: this closing is not confirmed yet")
 	// ErrClosingCount is an approval that names another count of numbers.
@@ -100,7 +103,8 @@ const (
 	// ClosingWaiting: confirmed, and waiting for an operator's approval.
 	ClosingWaiting  ClosingState = "waiting"
 	ClosingApproved ClosingState = "approved"
-	// ClosingHeld: all but done, with an open hold of the person elsewhere.
+	// ClosingHeld: approved, and all but done, with an open hold of the
+	// person elsewhere.
 	ClosingHeld      ClosingState = "held"
 	ClosingCancelled ClosingState = "cancelled"
 	ClosingForgotten ClosingState = "forgotten"
@@ -126,4 +130,10 @@ const (
 	// BlockerRefused: the database refused a statement; the log has its
 	// SQLSTATE and constraint.
 	BlockerRefused ClosingBlocker = "refused_by_database"
+	// BlockerPurgesHeld: WS_DELETED_NUMBER_PURGE=hold, which stops every
+	// step that deletes for good; what runs those steps says it.
+	BlockerPurgesHeld ClosingBlocker = "purges_held"
+	// BlockerLook: the look for the person in every workspace took too long
+	// (ErrClosingLook).
+	BlockerLook ClosingBlocker = "look_too_long"
 )

@@ -340,7 +340,9 @@ type ClosingApproval struct {
 
 // ApproveClosing lets sub's closing go on: the numbers it deleted get its
 // date as their purge's, and those the person had deleted before go on
-// theirs or, if sooner, on that one. Until each purge begins CancelClosing
+// theirs or, if sooner, on that one. One whose own date passed while the
+// closing waited goes on the closing's too, but with Now: nothing goes at
+// once that was not asked for. Until each purge begins CancelClosing
 // undoes it. The result already is an approval that found one: the first approver
 // stands, and nothing is written unless Now brings the date earlier. It
 // refuses as closingStepTx and allowed do, a closing not confirmed
@@ -396,7 +398,7 @@ func (c *Contract) ApproveClosing(ctx context.Context, sub uuid.UUID, a ClosingA
 		if s.personal == uuid.Nil {
 			return nil
 		}
-		if err := purgeOnTx(ctx, tx, s.personal, *out.PurgeDueAt); err != nil {
+		if err := purgeOnTx(ctx, tx, s.personal, *out.PurgeDueAt, !a.Now); err != nil {
 			return err
 		}
 		return s.changed(ctx, tx)
@@ -411,14 +413,16 @@ func (c *Contract) ApproveClosing(ctx context.Context, sub uuid.UUID, a ClosingA
 }
 
 // purgeOnTx gives every deleted number of the workspace, which tx is scoped
-// to, the date due, never later than its own, and its notices with it.
-func purgeOnTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, due time.Time) error {
+// to, the date due, and its notices with it: never later than its own, but
+// with overdue one whose own date passed.
+func purgeOnTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, due time.Time, overdue bool) error {
 	return withQuarantine(ctx, tx, func() error {
 		_, err := tx.Exec(ctx, `WITH moved AS (
-				UPDATE devices SET purge_after = $2 WHERE tenant_id = $1 AND deleted_at IS NOT NULL AND purge_after > $2 RETURNING id)
+				UPDATE devices SET purge_after = $2 WHERE tenant_id = $1 AND deleted_at IS NOT NULL
+					AND (purge_after > $2 OR $3 AND purge_after <= clock_timestamp()) RETURNING id)
 			UPDATE device_notices n SET until = $2 FROM moved
 			WHERE n.tenant_id = $1 AND n.device_id = moved.id AND n.kind IN ('`+NoticeNumberDeleted+`', '`+NoticeNumberStranded+`') AND n.until IS NOT NULL`,
-			workspace, due)
+			workspace, due, overdue)
 		return err
 	})
 }
@@ -456,7 +460,8 @@ type ClosingCancel struct {
 // The record stays while the stored document says closed, so that it is not
 // applied again. With no record, but numbers held back by one an older
 // release dropped, and a document that is not closed, it only gives them
-// back; ErrNotFound with none.
+// back; ErrNotFound with none, and ErrClosingNotRecorded while the document
+// says closed.
 func (c *Contract) CancelClosing(ctx context.Context, sub uuid.UUID, by string, partly bool) (ClosingCancel, error) {
 	if by == "" {
 		return ClosingCancel{}, errNoOperator
@@ -563,30 +568,41 @@ func cancelClosingTx(ctx context.Context, tx pgx.Tx, st applyState, c Closing, d
 	return oneRow(tag.RowsAffected(), err, "the cancelled closing")
 }
 
-// goneNumbersTx lists the numbers of the workspace, which tx is scoped to,
+// goneNumbersSQL are the numbers of workspace $1 purged whole since $2, in
+// its scope and with deleted numbers visible: one a restore brought back, to
+// be purged again, is there.
+const goneNumbersSQL = `SELECT e.item_id, e.deleted_at FROM item_events e WHERE e.tenant_id = $1 AND e.type = '` + eventPurged + `' AND e.occurred_at >= $2
+	AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.id = e.item_id)`
+
+// goneNumbersTx lists the numbers of the workspace, which it scopes tx to,
 // purged whole since a closing was seen; nothing but an approval let a purge
 // go from then on. Their events are all that is left of them. Those the
 // person had deleted are apart; one whose deletion's event is gone too
 // counts as the closing's.
 func goneNumbersTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, seen time.Time) (gone, own []uuid.UUID, err error) {
-	rows, err := tx.Query(ctx, `SELECT e.item_id, EXISTS (SELECT 1 FROM item_events d WHERE d.tenant_id = $1 AND d.item_id = e.item_id
-				AND d.type = '`+eventDeleted+`' AND d.deleted_at = e.deleted_at AND d.actor_user_id IS NOT NULL)
-		FROM item_events e WHERE e.tenant_id = $1 AND e.type = '`+eventPurged+`' AND e.occurred_at >= $2 ORDER BY e.item_id`, workspace, seen)
-	if err != nil {
+	if err := scope(ctx, tx, workspace, uuid.Nil); err != nil {
 		return nil, nil, err
 	}
-	err = forEachRow(rows, func(row pgx.Rows) error {
-		var id uuid.UUID
-		var theirs bool
-		if err := row.Scan(&id, &theirs); err != nil {
+	err = withQuarantine(ctx, tx, func() error {
+		rows, err := tx.Query(ctx, `SELECT g.item_id, EXISTS (SELECT 1 FROM item_events d WHERE d.tenant_id = $1 AND d.item_id = g.item_id
+				AND d.type = '`+eventDeleted+`' AND d.deleted_at = g.deleted_at AND d.actor_user_id IS NOT NULL)
+			FROM (`+goneNumbersSQL+`) g ORDER BY g.item_id`, workspace, seen)
+		if err != nil {
 			return err
 		}
-		if theirs {
-			own = append(own, id)
-		} else {
-			gone = append(gone, id)
-		}
-		return nil
+		return forEachRow(rows, func(row pgx.Rows) error {
+			var id uuid.UUID
+			var theirs bool
+			if err := row.Scan(&id, &theirs); err != nil {
+				return err
+			}
+			if theirs {
+				own = append(own, id)
+			} else {
+				gone = append(gone, id)
+			}
+			return nil
+		})
 	})
 	return gone, own, err
 }
@@ -609,8 +625,25 @@ func cancelEnablesTx(ctx context.Context, tx pgx.Tx, st applyState, c Closing, h
 	return recordOperatorActTx(ctx, tx, operatorAct{operator: by, act: "account_lift", mode: st.mode, sub: &c.Sub, user: c.User})
 }
 
+// unrecordedTx is ErrClosingNotRecorded for a person Wappie holds whose
+// stored document doc says closed, whose closing is still to be recorded,
+// and ErrNotFound for any other sub with no record.
+func unrecordedTx(ctx context.Context, tx pgx.Tx, sub uuid.UUID, doc *applyDoc) error {
+	var held bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM platform_identities WHERE sub = $1)`, sub).Scan(&held); err != nil {
+		return err
+	}
+	if held && doc != nil && doc.Status == "closed" {
+		return ErrClosingNotRecorded
+	}
+	return ErrNotFound
+}
+
 func cancelUnrecordedTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.UUID, doc *applyDoc, out *ClosingCancel) error {
 	out.Unrecorded = true
+	if err := unrecordedTx(ctx, tx, sub, doc); !errors.Is(err, ErrNotFound) {
+		return err
+	}
 	err := tx.QueryRow(ctx, `SELECT t.id FROM platform_identities pi JOIN tenants t ON t.personal_owner_id = pi.user_id WHERE pi.sub = $1`, sub).Scan(&out.Workspace)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
@@ -638,8 +671,8 @@ func cancelUnrecordedTx(ctx context.Context, tx pgx.Tx, st applyState, sub uuid.
 	switch {
 	case len(out.Back) == 0:
 		return ErrNotFound
-	case doc == nil || doc.Status == "closed":
-		// Its closing is still to be recorded.
+	case doc == nil:
+		// It may say closed.
 		return ErrClosingUnconfirmed
 	}
 	if err := (closingNumbers{back: out.Back}).giveBackTx(ctx, tx, out.Workspace, sub); err != nil {
@@ -667,7 +700,7 @@ func (c *Contract) RestartClosing(ctx context.Context, sub uuid.UUID, by string)
 		case err != nil:
 			return err
 		case c == nil:
-			return ErrNotFound
+			return unrecordedTx(ctx, tx, sub, doc)
 		case c.ForgottenAt != nil:
 			return ErrClosingForgotten
 		case doc == nil:

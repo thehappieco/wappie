@@ -45,23 +45,35 @@ type ClosingAlert struct {
 	// days from there. The other times are zero until each came.
 	Seen, Confirmed, PurgeDue, Approved, Cancelled, Forgotten time.Time
 	DaysLeft                                                  int
-	// Numbers are the workspace's deleted numbers, Live those not deleted
-	// yet, and Begun those whose purge began.
-	Numbers, Live, Begun int
-	// StoredClosed: the platform's stored document still says closed.
-	StoredClosed bool
+	// Numbers are the workspace's deleted numbers not purged, Live those not
+	// deleted yet, Begun those whose purge began, and Purged those gone.
+	Numbers, Live, Begun, Purged int
+	// Sooner are the numbers the person had deleted that go before PurgeDue,
+	// each on its own date.
+	Sooner []ClosingAlertNumber
+	// StoredClosed: the platform's stored document still says closed, and
+	// Reopened: it says something else.
+	StoredClosed, Reopened bool
 	// Blockers are keys of ClosingAlertBlockers; BlockersUnknown: they could
-	// not be read; FilesUnknown: the bucket could not.
-	Blockers                      []string
-	BlockersUnknown, FilesUnknown bool
+	// not be read; FilesUnknown: the bucket could not; NoBucket: there is
+	// none.
+	Blockers                                []string
+	BlockersUnknown, FilesUnknown, NoBucket bool
 	// Hold: a hold elsewhere keeps the person's keys.
 	Hold bool
 	// EndedAs is how it ended, a key of ClosingAlertEnds, for an ended
 	// alert, and HalfPurged the numbers whose purge had begun, by id.
-	// Scrubbed: the person's name and address were gone by then.
+	// Scrubbed: only the account is left, or was at the end: its name and
+	// address, its numbers and its workspace are gone.
 	EndedAs    string
 	HalfPurged []string
 	Scrubbed   bool
+}
+
+// ClosingAlertNumber is a number with a purge date of its own.
+type ClosingAlertNumber struct {
+	ID    string
+	Purge time.Time
 }
 
 // ClosingAlertBlockers are what keeps a closing from its end, each with what
@@ -79,7 +91,9 @@ var ClosingAlertBlockers = map[string]string{
 	"still_member":        "the person is still in another workspace.",
 	"traces_left":         "a row elsewhere still names the person.",
 	"hold_open":           "a removal of the person is held in another workspace.",
-	"refused_by_database": "the database refused a step: the log says which.",
+	"refused_by_database": "the database refused to delete the account: the server's log says which statement.",
+	"purges_held":         "WS_DELETED_NUMBER_PURGE=hold: nothing is purged, and nobody is forgotten, until it is on again.",
+	"look_too_long":       "the look for the person in every workspace took too long: the server's log says so at each try.",
 }
 
 // ClosingAlertEnds are how a closing ends, each with what it means.
@@ -131,23 +145,28 @@ func closingAlertEmail(kind, server string, c ClosingAlert, at time.Time) (numbe
 		return numberAlert{}, err
 	}
 	m := numberAlert{Server: server, Footer: closingAlertFooter, Time: utc(at)}
-	const nothing = "Nothing of it is deleted until an operator approves it. "
+	nothing := "Nothing of it is deleted until an operator approves it. "
+	gone := "The numbers, the workspace and the account must be gone 30 days after the closing was first seen."
+	unconfirmed := "its numbers are not all deleted, or the platform did not answer again that it is closed."
+	if c.Scrubbed {
+		nothing = "Everything else of it is deleted: only the account is left, which a hold elsewhere needed, and it needs a new approval to be deleted. "
+		gone = "The account must be gone 30 days after the closing was first seen, or once no hold keeps it."
+		unconfirmed = "the platform did not answer again that it is closed. Everything else of it is deleted: only the account is left."
+	}
 	var subject string
 	switch kind {
 	case ClosingAlertWaits:
 		subject = "waits for approval, " + closingAlertDays(c.DaysLeft)
-		m.Text = "A person closed their account at the platform, and the platform confirmed it. " + nothing +
-			"The numbers, the workspace and the account must be gone 30 days after the closing was first seen."
+		m.Text = "A person closed their account at the platform, and the platform confirmed it. " + nothing + gone
 	case ClosingAlertLate:
 		subject = "LATE, " + closingAlertDays(c.DaysLeft)
-		m.Text = "A closed account is not approved yet. " + nothing +
-			"The numbers, the workspace and the account must be gone 30 days after the closing was first seen."
+		m.Text = "A closed account is not approved yet. " + nothing + gone
 	case ClosingAlertUnfinished:
 		subject = "approved and not finished"
 		m.Text = "An approved closing is past its date, and the account is not gone. What stops it is below."
 	case ClosingAlertUnconfirmed:
 		subject = "not confirmed"
-		m.Text = "A closed account is not confirmed: its numbers are not all deleted, or the platform did not answer again that it is closed. It cannot be approved until it is."
+		m.Text = "A closed account is not confirmed: " + unconfirmed + " It cannot be approved until it is."
 	case ClosingAlertStopped:
 		subject = "stopped, the mode is " + c.Mode
 		m.Text = "An account is closed at the platform, and at " + c.Mode + " nothing of its closing goes on. Its 30 days do."
@@ -160,6 +179,13 @@ func closingAlertEmail(kind, server string, c ClosingAlert, at time.Time) (numbe
 	case ClosingAlertEnded:
 		subject = "ended"
 		m.Text = "A closing ended: " + ClosingAlertEnds[c.EndedAs]
+	}
+	if c.Reopened && kind != ClosingAlertEnded && kind != ClosingAlertCancelled && kind != ClosingAlertForgotten {
+		if kind != ClosingAlertStopped {
+			subject = "not ended"
+		}
+		subject += ", and the platform no longer says closed"
+		m.Text = "The platform's document of a closed account no longer says closed, and its closing is not ended yet. At enforce the next pass ends it, and the numbers come back, paused; at any other mode nothing does. Until then the account stays disabled."
 	}
 	m.Subject = "Wappie closing: " + subject
 	if kind != ClosingAlertEnded {
@@ -185,6 +211,9 @@ func (c ClosingAlert) check(kind string) error {
 		return errors.New("mailer: not a closing alert kind")
 	}
 	ids := append([]string{c.Sub}, c.HalfPurged...)
+	for _, n := range c.Sooner {
+		ids = append(ids, n.ID)
+	}
 	if c.Workspace != "" {
 		ids = append(ids, c.Workspace)
 	}
@@ -204,7 +233,7 @@ func (c ClosingAlert) check(kind string) error {
 			return errors.New("mailer: not a closing alert blocker")
 		}
 	}
-	if c.Seen.IsZero() || c.DaysLeft < 0 || c.Numbers < 0 || c.Live < 0 || c.Begun < 0 {
+	if c.Seen.IsZero() || c.DaysLeft < 0 || c.Numbers < 0 || c.Live < 0 || c.Begun < 0 || c.Purged < 0 {
 		return errors.New("mailer: a closing alert says no time, or a count under zero")
 	}
 	return nil
@@ -226,6 +255,9 @@ func (c ClosingAlert) lines(kind string) []string {
 	when("first seen", c.Seen)
 	when("confirmed", c.Confirmed)
 	when("purges due", c.PurgeDue)
+	for _, n := range c.Sooner {
+		when("goes sooner, deleted by the person, "+n.ID, n.Purge)
+	}
 	when("approved", c.Approved)
 	when("cancelled", c.Cancelled)
 	when("forgotten", c.Forgotten)
@@ -239,21 +271,31 @@ func (c ClosingAlert) lines(kind string) []string {
 	if kind == ClosingAlertForgotten {
 		return lines
 	}
-	lines = append(lines, "30 days: "+closingAlertDays(c.DaysLeft))
+	if !c.Reopened {
+		lines = append(lines, "30 days: "+closingAlertDays(c.DaysLeft))
+	}
 	if kind == ClosingAlertCancelled {
 		return lines
 	}
-	lines = append(lines, "numbers deleted: "+strconv.Itoa(c.Numbers), "numbers not deleted yet: "+strconv.Itoa(c.Live), "purges begun: "+strconv.Itoa(c.Begun))
+	if c.Scrubbed {
+		lines = append(lines, "numbers: none is left, and the workspace is gone")
+	} else {
+		lines = append(lines, "numbers purged: "+strconv.Itoa(c.Purged), "numbers deleted and not purged yet: "+strconv.Itoa(c.Numbers),
+			"numbers not deleted yet: "+strconv.Itoa(c.Live), "purges begun: "+strconv.Itoa(c.Begun))
+	}
 	switch {
 	case c.BlockersUnknown:
 		lines = append(lines, "blockers: could not be read")
 	case len(c.Blockers) > 0:
 		lines = append(lines, "blockers: "+strings.Join(c.Blockers, ", "))
 	default:
-		lines = append(lines, "blockers: none known")
+		lines = append(lines, "blockers: none seen from here")
 	}
-	if c.FilesUnknown {
+	switch {
+	case c.FilesUnknown:
 		lines = append(lines, "files: the bucket could not be read")
+	case c.NoBucket:
+		lines = append(lines, "files: no bucket is configured, and the account is never deleted without a look at it")
 	}
 	return lines
 }
@@ -282,13 +324,16 @@ func (c ClosingAlert) advice(kind string) []string {
 	for _, b := range c.Blockers {
 		out = append(out, b+": "+ClosingAlertBlockers[b])
 	}
+	if kind == ClosingAlertUnfinished && len(c.Blockers) == 0 && !c.BlockersUnknown && !c.FilesUnknown {
+		out = append(out, "Nothing seen from here stops it: the server's log has why, in its lines contract closing.")
+	}
 	if c.Hold {
 		out = append(out, ClosingAlertHold, "Their holds: whatserverd contract holds -sub "+c.Sub+".")
 	}
 	out = append(out, show)
 	// A cancel needs a record, and passes no more once the name and address
 	// are gone.
-	if c.State != "not_recorded" && c.State != "held" {
+	if c.State != "not_recorded" && !c.Scrubbed {
 		out = append(out, "To undo it: whatserverd contract closings cancel "+c.Sub+" -by NAME.")
 	}
 	return out

@@ -70,11 +70,14 @@ func (d closingLooked) blockedBy(err error) string {
 	for _, b := range d.Blockers {
 		words = append(words, string(b))
 	}
-	if d.filesErr != nil {
+	switch {
+	case d.filesErr != nil:
 		words = append(words, "the bucket could not be read")
+	case d.noBucket():
+		words = append(words, "no bucket is configured")
 	}
 	if len(words) == 0 {
-		return "nothing here blocks it"
+		return "nothing seen here blocks it: the server's log has why, contract closing: …"
 	}
 	return strings.Join(words, ", ")
 }
@@ -89,9 +92,13 @@ func (s closingsStatus) line(w *lines) {
 		n[r.State]++
 	}
 	approved := n[store.ClosingApproved] + n[store.ClosingHeld]
-	w.f("closings: %d open (%d not confirmed, %d waiting for approval, %d approved), %d forgotten and not unsubscribed, %d cancelled",
+	unrecorded := ""
+	if n[store.ClosingNotRecorded] > 0 {
+		unrecorded = fmt.Sprintf(", %d not recorded", n[store.ClosingNotRecorded])
+	}
+	w.f("closings: %d open (%d not confirmed, %d waiting for approval, %d approved), %d forgotten and not unsubscribed, %d cancelled%s",
 		n[store.ClosingSeen]+n[store.ClosingWaiting]+approved, n[store.ClosingSeen], n[store.ClosingWaiting], approved,
-		n[store.ClosingForgotten], n[store.ClosingCancelled])
+		n[store.ClosingForgotten], n[store.ClosingCancelled], unrecorded)
 }
 
 // findings are --check's of the closings, at now, with the last switch of
@@ -141,6 +148,9 @@ func (s closingsStatus) findings(now, switched time.Time) []string {
 			if now.Sub(*r.ForgottenAt) > checkForgotten {
 				add("closing %s is forgotten here and not unsubscribed since %s", r.Sub, stamp(*r.ForgottenAt))
 			}
+			continue
+		case r.Reopened && !enforcing:
+			add("closing %s is open and the platform's document no longer says closed: it ends at enforce, or with closings cancel", r.Sub)
 			continue
 		case r.State == store.ClosingSeen && enforcing && now.Sub(latest(r.SeenAt, switched)) > checkClosing:
 			add("closing %s is not confirmed since %s", r.Sub, stamp(r.SeenAt))

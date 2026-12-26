@@ -80,9 +80,10 @@ type rig struct {
 	look Look
 	sent []string
 	last mailer.ClosingAlert
-	// fail and blind, when set, are what the sends and the looks return.
-	fail, blind error
-	logs        strings.Builder
+	// fail, blind and unheld, when set, are what the sends, the looks and the
+	// reads of the numbers held return.
+	fail, blind, unheld error
+	logs                strings.Builder
 }
 
 func newRig(dir string) *rig {
@@ -95,6 +96,13 @@ func newRig(dir string) *rig {
 			}
 			return look, r.blind
 		},
+		Held: func(_ context.Context, ws uuid.UUID) (store.HeldNumbers, error) {
+			h := store.HeldNumbers{Workspace: ws}
+			if ws == home {
+				h.HalfPurged = r.half
+			}
+			return h, r.unheld
+		},
 		Mail: func(_ context.Context, kind string, c mailer.ClosingAlert) error {
 			if r.fail != nil {
 				return r.fail
@@ -106,11 +114,7 @@ func newRig(dir string) *rig {
 }
 
 func (r *rig) list(rows ...store.ClosingRow) store.ClosingList {
-	l := store.ClosingList{Mode: r.mode, Closings: rows}
-	if len(r.half) > 0 {
-		l.Unrecorded = []store.HeldNumbers{{Workspace: uuid.New(), HalfPurged: []uuid.UUID{subB}}, {Workspace: home, HalfPurged: r.half}}
-	}
-	return l
+	return store.ClosingList{Mode: r.mode, Closings: rows}
 }
 
 // at observes rows at now and says what was mailed.
@@ -193,7 +197,7 @@ func TestClosingAlertKinds(t *testing.T) {
 	r.at(t, due.Add(day+time.Hour), "", approved(subB, due.Add(day)), approved(subA, t0.Add(day)))
 	r.at(t, due.Add(day+2*time.Hour), "unfinished:0f8f;unfinished:5b0e", approved(subB, due.Add(day)), approved(subA, t0.Add(day)))
 	held := approved(subA, t0.Add(day))
-	held.State = store.ClosingHeld
+	held.State, held.Emptied = store.ClosingHeld, true
 	r.at(t, due.Add(2*day+2*time.Hour), "unfinished:0f8f;unfinished:5b0e", approved(subB, due.Add(day)), held)
 
 	for _, mode := range []string{store.ContractObserve, store.ContractOff} {
@@ -293,7 +297,7 @@ func TestClosingAlertWhenTheRowIsGone(t *testing.T) {
 	r.at(t, t0.Add(10*day), "waits:0f8f", waiting(subA, t0))
 
 	held := approved(subB, t0)
-	held.State = store.ClosingHeld
+	held.State, held.Emptied = store.ClosingHeld, true
 	r = newRig(t.TempDir())
 	r.at(t, t0, "", held)
 	r.at(t, t0.Add(time.Minute), "ended:5b0e")
@@ -458,5 +462,46 @@ func TestDaysLeft(t *testing.T) {
 		if got := DaysLeft(t0.Add(age), t0); got != want {
 			t.Errorf("after %s: %d days left, want %d", age, got, want)
 		}
+	}
+}
+
+// An emptied account whose approval no longer counts waits for a new one:
+// its mails go by what is confirmed and approved, and say it is emptied.
+func TestEmptiedClosingIsMailedByItsApproval(t *testing.T) {
+	w := waiting(subA, t0)
+	w.Emptied = true
+	r := newRig(t.TempDir())
+	r.at(t, t0.Add(5*time.Minute), "waits:0f8f", w)
+	if !r.last.Scrubbed {
+		t.Fatalf("the mail: %+v", r.last)
+	}
+	s := seen(subA)
+	s.Emptied = true
+	newRig(t.TempDir()).at(t, t0.Add(day), "unconfirmed:0f8f", s)
+}
+
+// What an ended closing left half purged that cannot be read is no reason
+// to say that nothing is: the mail goes at the next look.
+func TestEndWaitsForWhatItLeft(t *testing.T) {
+	r := newRig(t.TempDir())
+	r.at(t, t0, "", waiting(subA, t0))
+	r.half, r.unheld = []uuid.UUID{lost}, errors.New("timeout")
+	r.at(t, t0.Add(time.Minute), "")
+	r.unheld = nil
+	r.at(t, t0.Add(30*time.Minute), "ended:0f8f")
+	if !slices.Equal(r.last.HalfPurged, []string{lost.String()}) {
+		t.Fatalf("the end: %+v", r.last)
+	}
+}
+
+// A closing whose document no longer says closed is mailed as that.
+func TestReopenedClosingIsSaid(t *testing.T) {
+	r := newRig(t.TempDir())
+	r.mode = store.ContractObserve
+	s := seen(subA)
+	s.StoredClosed, s.Reopened, s.Purged = false, true, 1
+	r.at(t, t0, "stopped:0f8f", s)
+	if !r.last.Reopened || r.last.Purged != 1 {
+		t.Fatalf("the mail: %+v", r.last)
 	}
 }

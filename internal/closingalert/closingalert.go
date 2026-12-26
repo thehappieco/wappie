@@ -28,6 +28,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"whatserver2/internal/mailer"
 	"whatserver2/internal/store"
 )
@@ -100,8 +102,12 @@ func Unfinished(now time.Time, r store.ClosingRow) bool {
 type Look struct {
 	// Blockers are keys of mailer.ClosingAlertBlockers.
 	Blockers []string
-	// FilesUnknown: the bucket could not be read.
-	FilesUnknown bool
+	// FilesUnknown: the bucket could not be read, and NoBucket that none is
+	// configured.
+	FilesUnknown, NoBucket bool
+	// Sooner are the numbers the person had deleted whose own dates come
+	// before the closing's.
+	Sooner []mailer.ClosingAlertNumber
 	// Hold: a hold elsewhere keeps the person's keys.
 	Hold bool
 }
@@ -116,6 +122,9 @@ type Alerts struct {
 	// with early only what does not go away by itself. One that fails is
 	// said in the mail, never the mail's end.
 	Look func(ctx context.Context, r store.ClosingRow, early bool) (Look, error)
+	// Held reads what an ended closing left held in its workspace, for the
+	// end's mail, which fails with it and is tried again.
+	Held func(ctx context.Context, workspace uuid.UUID) (store.HeldNumbers, error)
 	// Mail sends one mail of kind, a mailer.ClosingAlert… kind.
 	Mail func(ctx context.Context, kind string, c mailer.ClosingAlert) error
 	Log  *slog.Logger
@@ -203,16 +212,6 @@ func claimsOf(s *state, list store.ClosingList, now time.Time) (claims []claim, 
 		e.Mailed[kind] = now
 		claims, changed = append(claims, c), true
 	}
-	half := func(workspace string) (out []string) {
-		for _, h := range list.Unrecorded {
-			if workspace == h.Workspace.String() {
-				for _, id := range h.HalfPurged {
-					out = append(out, id.String())
-				}
-			}
-		}
-		return out
-	}
 	known := map[string]bool{}
 	for i := range list.Closings {
 		r := &list.Closings[i]
@@ -228,8 +227,8 @@ func claimsOf(s *state, list store.ClosingList, now time.Time) (claims []claim, 
 			if r.Workspace != nil {
 				workspace = r.Workspace.String()
 			}
-			if scrubbed := r.State == store.ClosingHeld; e.Workspace != workspace || !e.Seen.Equal(r.SeenAt) || e.Scrubbed != scrubbed {
-				e.Workspace, e.Seen, e.Scrubbed, changed = workspace, r.SeenAt, scrubbed, true
+			if e.Workspace != workspace || !e.Seen.Equal(r.SeenAt) || e.Scrubbed != r.Emptied {
+				e.Workspace, e.Seen, e.Scrubbed, changed = workspace, r.SeenAt, r.Emptied, true
 			}
 			if kind := openKind(*r, list.Mode, now); kind != "" {
 				take(kind, sub, e, r, alert(*r))
@@ -249,7 +248,7 @@ func claimsOf(s *state, list store.ClosingList, now time.Time) (claims []claim, 
 			m := alert(*r)
 			m.EndedAs = "forgotten"
 			if r.State == store.ClosingCancelled {
-				m.EndedAs, m.HalfPurged = "cancelled", half(e.Workspace)
+				m.EndedAs = "cancelled"
 			}
 			take(mailer.ClosingAlertEnded, sub, e, r, m)
 			continue
@@ -277,7 +276,7 @@ func claimsOf(s *state, list store.ClosingList, now time.Time) (claims []claim, 
 			delete(s.Closings, sub)
 			changed = true
 		default:
-			take(mailer.ClosingAlertEnded, sub, e, nil, mailer.ClosingAlert{EndedAs: "answered", HalfPurged: half(e.Workspace), Scrubbed: e.Scrubbed})
+			take(mailer.ClosingAlertEnded, sub, e, nil, mailer.ClosingAlert{EndedAs: "answered", Scrubbed: e.Scrubbed})
 		}
 	}
 	return claims, changed
@@ -295,7 +294,7 @@ func openKind(r store.ClosingRow, mode string, now time.Time) string {
 		}
 	case old >= lateAfter:
 		return mailer.ClosingAlertLate
-	case r.State != store.ClosingWaiting:
+	case r.ConfirmedAt == nil:
 		if old >= unconfirmedAfter {
 			return mailer.ClosingAlertUnconfirmed
 		}
@@ -314,7 +313,8 @@ func alert(r store.ClosingRow) mailer.ClosingAlert {
 		return *t
 	}
 	return mailer.ClosingAlert{State: string(r.State), Confirmed: at(r.ConfirmedAt), PurgeDue: at(r.PurgeDueAt), Approved: at(r.ApprovedAt),
-		Cancelled: at(r.CanceledAt), Forgotten: at(r.ForgottenAt), Numbers: r.Numbers, Live: r.Live, Begun: r.Begun, StoredClosed: r.StoredClosed}
+		Cancelled: at(r.CanceledAt), Forgotten: at(r.ForgottenAt), Numbers: r.Numbers, Live: r.Live, Begun: r.Begun, Purged: r.Purged,
+		StoredClosed: r.StoredClosed, Reopened: r.Reopened, Scrubbed: r.Emptied}
 }
 
 // send reads the blockers of one claimed mail, sends it, and gives the claim
@@ -329,9 +329,16 @@ func (a *Alerts) send(ctx context.Context, f file, c claim, now time.Time) {
 			if err != nil {
 				a.log().Warn("contract closing alerts: could not read a closing's blockers", "event", "closing_alert", "sub", c.sub, "error", err)
 			}
-			c.mail.Blockers, c.mail.FilesUnknown, c.mail.Hold, c.mail.BlockersUnknown = look.Blockers, look.FilesUnknown, look.Hold, err != nil
+			c.mail.Blockers, c.mail.FilesUnknown, c.mail.NoBucket, c.mail.Hold = look.Blockers, look.FilesUnknown, look.NoBucket, look.Hold
+			c.mail.Sooner, c.mail.BlockersUnknown = look.Sooner, err != nil
 		}
-		if sendErr = ctx.Err(); sendErr == nil {
+		if c.kind == mailer.ClosingAlertEnded && c.mail.EndedAs != "forgotten" {
+			c.mail.HalfPurged, sendErr = a.halfPurged(ctx, c.mail.Workspace)
+		}
+		if sendErr == nil {
+			sendErr = ctx.Err()
+		}
+		if sendErr == nil {
 			// A shutdown does not abort a mail that begins: the mail server
 			// may have accepted it, and it would go again after the restart.
 			mailCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mailBudget)
@@ -349,6 +356,25 @@ func (a *Alerts) send(ctx context.Context, f file, c claim, now time.Time) {
 	if finishErr != nil {
 		a.warnState(finishErr, now)
 	}
+}
+
+// halfPurged are the numbers of the workspace, "" for none, that the end of
+// its closing left half purged.
+func (a *Alerts) halfPurged(ctx context.Context, workspace string) (out []string, err error) {
+	if workspace == "" || a.Held == nil {
+		return nil, nil
+	}
+	id, err := uuid.Parse(workspace)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, lookBudget)
+	defer cancel()
+	held, err := a.Held(ctx, id)
+	for _, n := range held.HalfPurged {
+		out = append(out, n.String())
+	}
+	return out, err
 }
 
 // finish ends the claim in s, and says whether s changed. A failed one is
