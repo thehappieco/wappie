@@ -51,6 +51,12 @@ func closingWaitsTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) (bool, err
 	return waits, err
 }
 
+// purgingSQL holds for a row d of devices whose purge began and goes on by
+// itself: not what the end of a closing left at the hold date.
+func purgingSQL(d string) string {
+	return `(` + d + `.purge_started_at IS NOT NULL AND ` + d + `.purge_after <> ` + closingHoldSQL + `)`
+}
+
 // purgeShownSQL is the purge_after of a deleted number, a row d of devices,
 // as anything outside the store is told it: 30 days after the deletion in
 // place of the hold date.

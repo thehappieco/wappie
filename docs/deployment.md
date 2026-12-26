@@ -610,7 +610,8 @@ mistyped command never starts a server whose first janitor pass would purge.
   whether this user can write the ledger. A number of a closing account
   `waits for the closing's approval`, and its date reads `held` when the
   closing deleted it; one whose purge had begun when its closing ended is
-  `half purged`, and stays so until a `purge-deleted -device ID -now`.
+  `half purged`, and stays so until a `purge-deleted -device ID -now` or its
+  owner's purge at once.
 - `devices purge-deleted` purges the due numbers of every workspace (or
   one), as the janitor does. With `-device` it purges that number if it is
   due; `-now` purges it before its date, only with its owner's agreement.

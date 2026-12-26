@@ -220,6 +220,21 @@ func TestClosingGateNeedsAll(t *testing.T) {
 		}},
 		{name: "no account's row", sql: `DELETE FROM contract_accounts WHERE sub = $1`},
 		{name: "an active document not applied", do: func(p applyPerson) { w.put(t, p, docSpec{}) }},
+		// The approval stands in these four, as after a write that forgot to
+		// take it back.
+		{name: "the stored document active", sql: `UPDATE contract_accounts SET status = 'active' WHERE sub = $1`},
+		{name: "an answer that disagrees", sql: `UPDATE contract_accounts SET answer_agrees = false WHERE sub = $1`},
+		{name: "an answer of a lower version", sql: `UPDATE contract_accounts SET answer_version = version - 1 WHERE sub = $1`},
+		{name: "a newer closed document with no answer yet", do: func(p applyPerson) {
+			d := w.last[p.sub]
+			d.Version++
+			if out := storeDocs(t, w.c, store.ContractFeed, d); out[0] != store.ContractDocStored {
+				t.Fatalf("the document was %s", out[0])
+			}
+			if c, found := w.closing(t, p); !found || !c.approved {
+				t.Fatalf("the closing: %+v %v", c, found)
+			}
+		}},
 		{name: "no answer", sql: `UPDATE contract_accounts SET answer_at = NULL, answer_version = NULL, answer_agrees = NULL WHERE sub = $1`},
 		{name: "an answer older than the closing", sql: `UPDATE contract_accounts SET answer_at = (SELECT seen_at FROM contract_closings WHERE sub = $1) WHERE sub = $1`},
 		{name: "a silent hour", sql: `UPDATE contract_accounts SET answer_at = clock_timestamp() - interval '61 minutes' WHERE sub = $1`},

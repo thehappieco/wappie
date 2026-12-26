@@ -39,7 +39,7 @@ import (
 //     purge, which cannot be undone, is not the one act refused at observe.
 //  5. The store: a number the workspace does not have is not_found, a live
 //     one not_deleted, one of an account that is closing account_closing,
-//     and one already due, whose purge has started, or
+//     and one already due, whose purge is under way, or
 //     already purged here (its purged event kept), answers as the first
 //     call did, with already true.
 func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {

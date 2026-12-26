@@ -949,7 +949,7 @@ type DeletedNumber struct {
 	RecoverableUntil time.Time
 	// Recoverable is inside the 30 days with no purge started, on the
 	// database's clock, and no closing of the account open; Purging is a
-	// purge under way.
+	// purge under way (purgingSQL).
 	Recoverable, Purging bool
 	Bytes                int64
 	// Unlinked and NoteCode are what the deletion's reply said about
@@ -993,7 +993,7 @@ func (d *Devices) ListDeleted(ctx context.Context, tenant, actor uuid.UUID) ([]D
 		return withQuarantine(ctx, tx, func() error {
 			rows, err := tx.Query(ctx, `SELECT d.id, d.label, d.push_name, coalesce(d.pn, ''), d.deleted_at,
 				coalesce(nullif(u.name, ''), u.email, h.email, ''), `+purgeShownSQL("d")+`,
-				d.purge_started_at IS NULL AND d.purge_after > clock_timestamp() AND NOT `+closingOpenSQL("d.tenant_id")+`, d.purge_started_at IS NOT NULL,
+				d.purge_started_at IS NULL AND d.purge_after > clock_timestamp() AND NOT `+closingOpenSQL("d.tenant_id")+`, `+purgingSQL("d")+`,
 				d.status, d.status_reason, d.wa_leftover IS NOT NULL, d.wa_leftover->>'jid', (d.wa_leftover->>'registration_id')::bigint
 				FROM devices d
 				LEFT JOIN users u ON u.id = d.deleted_by

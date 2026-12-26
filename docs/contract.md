@@ -2328,7 +2328,7 @@ A document applies whole but for what must wait, which
 | `return_unsettled` | the return of a held person in a generation that is not settled |
 | `no_tenant` | a listed team with no workspace here yet |
 | `enable_unproven` | an account the document makes active without the disable Wappie saw |
-| `personal_mismatch` | the personal workspace, when the document names another than the local one |
+| `personal_mismatch` | the personal workspace, when the document names another than the local one; or the record of a closing, when an open one of the same `sub` names another workspace that has deleted numbers (an ERROR too: an operator decides) |
 
 An apply holds the contract's state while it runs, and storing a document
 waits for it, so its waits are short: 500 milliseconds for a workspace's
@@ -2419,10 +2419,11 @@ operator's command waits 5 seconds for a lock.
   brings back, paused, the numbers the closing had deleted, gives those the
   person had deleted their 30 days again, at least 7 from then, and deletes
   the record. A number whose purge had begun cannot come back: what is left
-  of it is held, and only an operator's `purge-deleted -device ID -now` goes
-  on with it. When a client still holds a number, or the workspace is left
-  (`workspace_busy`, `workspace_moving`), the whole of it waits for the next
-  pass, and nothing is purged meanwhile.
+  of it is held, and only an operator's `purge-deleted -device ID -now`, or
+  its active owner's [purge at once](devices.md#purging-at-once), goes on
+  with it. When a client still holds a number, its phone is linked again as
+  another, or the workspace is left (`workspace_busy`, `workspace_moving`),
+  the whole of it waits for the next pass, and nothing is purged meanwhile.
 
 In a workspace the pass had to leave (`workspace_busy`,
 `workspace_moving`), sessions and API keys end all the same, a

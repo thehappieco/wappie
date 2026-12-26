@@ -32,9 +32,10 @@ func closingTx(ctx context.Context, tx pgx.Tx, sub uuid.UUID, lock bool) (*Closi
 }
 
 // canceled reports a closing an operator cancelled, with the document still
-// closed: the person keeps their account and their teams.
+// closed: the person keeps their account and their teams. A cancel of
+// another account the sub had says nothing of this one.
 func (r *applyRun) canceled() bool {
-	return r.closed && r.record != nil && r.record.CanceledAt != nil
+	return r.closed && r.record != nil && r.record.CanceledAt != nil && r.record.User != nil && *r.record.User == r.user
 }
 
 // endClosing ends the closing of a document that is not closed: the numbers
@@ -72,30 +73,27 @@ func (r *applyRun) endOpenClosing(ctx context.Context, workspace *uuid.UUID) (bo
 	if err := r.inWorkspace(ctx, *workspace); err != nil {
 		return false, err
 	}
-	numbers, err := closingNumbersTx(ctx, r.tx, r.writes())
+	sp, err := r.tx.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
-	ended.Workspace, ended.Count = *workspace, int64(len(numbers.back))
-	if r.writes() {
-		sp, err := r.tx.Begin(ctx)
-		if err != nil {
-			return false, err
-		}
+	numbers, err := closingNumbersTx(ctx, sp, r.writes())
+	if err == nil && r.writes() {
 		err = numbers.giveBackTx(ctx, sp, *workspace, r.sub)
-		if errors.Is(err, ErrDeviceBusy) || errors.Is(err, ErrIdentityInUse) {
-			obs.LoggerFrom(ctx).Warn("contract apply: a closing's number cannot come back yet: the closing stays",
-				"sub", r.sub, "workspace", *workspace, "error", err)
-			r.hold(HeldWorkspaceBusy, *workspace)
-			return false, sp.Rollback(ctx)
-		}
-		if err != nil {
-			return false, err
-		}
-		if err := sp.Commit(ctx); err != nil {
-			return false, err
-		}
 	}
+	if errors.Is(err, ErrDeviceBusy) || errors.Is(err, ErrIdentityInUse) || lockTimedOut(err) {
+		obs.LoggerFrom(ctx).Warn("contract apply: a closing's number cannot come back yet: the closing stays",
+			"sub", r.sub, "workspace", *workspace, "error", err)
+		r.hold(HeldWorkspaceBusy, *workspace)
+		return false, sp.Rollback(ctx)
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := sp.Commit(ctx); err != nil {
+		return false, err
+	}
+	ended.Workspace, ended.Count = *workspace, int64(len(numbers.back))
 	r.changed[*workspace] = true
 	r.out.add(ended)
 	return true, nil
@@ -147,7 +145,8 @@ func closingNumbersTx(ctx context.Context, tx pgx.Tx, lock bool) (closingNumbers
 // deleted come back, paused. Those the person had deleted stay deleted, with
 // their 30 days again, which an approval may have cut short, and at least 7
 // from now to recover them. One whose purge began cannot come back whole: it
-// goes to the hold date, where only an operator's -now goes on with it.
+// goes to the hold date, where only an operator's -now, or its owner's purge
+// now, goes on with it.
 func (n closingNumbers) giveBackTx(ctx context.Context, tx pgx.Tx, workspace, sub uuid.UUID) error {
 	for _, id := range n.back {
 		if _, err := takeBackTx(ctx, tx, workspace, id, numberActor{sub: &sub}); err != nil {
@@ -177,11 +176,27 @@ func (n closingNumbers) giveBackTx(ctx context.Context, tx pgx.Tx, workspace, su
 // closing records that the document says closed, once, with the time the
 // document was stored: at observe that may be days before. A record of a
 // person forgotten since, of another account of theirs, or of another
-// workspace gives way to this one; only the first is a new closing.
+// workspace gives way to this one; only the first is a new closing. One that
+// is open, with deleted numbers in that other workspace, stays for an
+// operator: without it nothing would hold them back.
 func (r *applyRun) closing(ctx context.Context) error {
 	if c := r.record; c != nil && c.ForgottenAt == nil && c.User != nil && *c.User == r.user &&
 		(r.personal == uuid.Nil || c.Workspace != nil && *c.Workspace == r.personal) {
 		return nil
+	}
+	if c := r.record; c != nil && c.Open() && c.Workspace != nil && *c.Workspace != r.personal {
+		keeps, err := r.deletedIn(ctx, *c.Workspace)
+		if err != nil {
+			return err
+		}
+		if keeps {
+			if r.writes() {
+				obs.LoggerFrom(ctx).Error("contract apply: an open closing names another workspace, with deleted numbers: it is not replaced",
+					"sub", r.sub, "user", r.user, "workspace", *c.Workspace)
+			}
+			r.hold(HeldPersonalMismatch, *c.Workspace)
+			return nil
+		}
 	}
 	r.out.add(ApplyAction{Kind: ApplyClosingSeen, User: r.user})
 	if !r.writes() {
@@ -198,6 +213,17 @@ func (r *applyRun) closing(ctx context.Context) error {
 			confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL, canceled_at = NULL, canceled_by = NULL,
 			forgotten_at = NULL, unsubscribed_at = NULL`, r.sub, r.user, personal)
 	return err
+}
+
+// deletedIn reports whether the workspace has a deleted number not purged.
+func (r *applyRun) deletedIn(ctx context.Context, workspace uuid.UUID) (found bool, err error) {
+	if err := r.inWorkspace(ctx, workspace); err != nil {
+		return false, err
+	}
+	err = withQuarantine(ctx, r.tx, func() error {
+		return r.tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM devices WHERE deleted_at IS NOT NULL)`).Scan(&found)
+	})
+	return found, err
 }
 
 // doubtClosingsTx takes back the confirmation and the approval of the open

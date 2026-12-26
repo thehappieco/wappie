@@ -457,7 +457,8 @@ type DeletedNumber struct {
 	DeletedByName    string    `json:"deleted_by_name,omitempty"`
 	RecoverableUntil time.Time `json:"recoverable_until"`
 	// Recoverable is inside the 30 days with no purge started; Purging is a
-	// purge under way. The database's clock decides both.
+	// purge under way. The database's clock decides both. Neither: the end
+	// of an account's closing left it half purged, until a purge at once.
 	Recoverable bool  `json:"recoverable"`
 	Purging     bool  `json:"purging"`
 	Bytes       int64 `json:"bytes"`

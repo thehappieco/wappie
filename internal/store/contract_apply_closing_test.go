@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -131,8 +132,8 @@ func TestDocumentEndsAConfirmedClosing(t *testing.T) {
 	}
 }
 
-// A number a client still holds, or a workspace somebody else does, leaves
-// the whole closing for the next pass, and its gate shut; the person is
+// A number a client still holds, one whose phone is linked again, or a row
+// or a workspace another transaction keeps, leaves the whole closing for the next pass, and its gate shut; the person is
 // enabled all the same.
 func TestDocumentEndBusyKeepsTheGate(t *testing.T) {
 	w := newApplyWorld(t)
@@ -180,8 +181,45 @@ func TestDocumentEndBusyKeepsTheGate(t *testing.T) {
 	}
 	busy("a number held")
 	release()
+
+	again := w.number(t, p.personal)
+	w.in(t, p.personal, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE devices SET pn = (SELECT pn FROM devices WHERE id = $2) WHERE id = $1`, again, later)
+		return err
+	})
+	was = numbers()
+	busy("a phone linked again")
+	w.in(t, p.personal, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM devices WHERE id = $1`, again)
+		return err
+	})
+	was = numbers()
+
 	tx, err := w.pool.Begin(ctx)
 	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // ends below
+	if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true), set_config('app.device_quarantine', 'on', true)`, p.personal.String()); err != nil {
+		t.Fatal(err)
+	}
+	if tag, err := tx.Exec(ctx, `SELECT 1 FROM devices WHERE id = $1 FOR UPDATE`, own); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("the row's lock: %v %v", tag, err)
+	}
+	if r := w.apply(t, p); r.Held != store.HeldWorkspaceBusy || has(r, store.ApplyClosingEnded) {
+		t.Fatalf("a row held: %v held %q", kinds(r), r.Held)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := w.closing(t, p); !found || numbers() != was {
+		t.Fatalf("a row held: the record there %v, the numbers changed %v", found, numbers() != was)
+	}
+	if status, _ := w.account(t, p); status != "active" {
+		t.Fatalf("a row held: the account is %s", status)
+	}
+
+	if tx, err = w.pool.Begin(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // ends below
@@ -203,8 +241,14 @@ func TestDocumentEndBusyKeepsTheGate(t *testing.T) {
 }
 
 // A purge that began cannot be undone: the end of the closing holds what is
-// left of the number, and only an operator goes on with it.
+// left of the number, and only an operator goes on with it, or its owner.
 func TestDocumentEndsAHalfPurge(t *testing.T) {
+	for _, status := range []string{"active", "disabled"} {
+		t.Run(status, func(t *testing.T) { documentEndsAHalfPurge(t, status) })
+	}
+}
+
+func documentEndsAHalfPurge(t *testing.T, status string) {
 	w := newApplyWorld(t)
 	ctx := context.Background()
 	devices := store.NewDevices(w.pool)
@@ -217,7 +261,7 @@ func TestDocumentEndsAHalfPurge(t *testing.T) {
 	w.approves(t, p)
 	at := w.at(t, "0 seconds")
 	res, err := w.purge(begun, p, store.PurgeOptions{Batch: 1, AfterBatch: func(string, int64) {
-		w.put(t, p, docSpec{disabled: &at})
+		w.put(t, p, docSpec{status: status, disabled: &at})
 		w.apply(t, p)
 	}})
 	if !errors.Is(err, store.ErrNotDue) || res.Batches != 1 {
@@ -235,15 +279,64 @@ func TestDocumentEndsAHalfPurge(t *testing.T) {
 	if n := w.count(t, p.personal, `SELECT count(*) FROM messages WHERE device_id = $1`, begun); n != 3 {
 		t.Fatalf("%d messages left, want 3", n)
 	}
-	if _, err := devices.Recover(ctx, p.personal, p.user, begun); !errors.Is(err, store.ErrRecoveryClosed) {
-		t.Fatalf("its recovery: %v", err)
-	}
 	listed, err := devices.ListAllDeleted(ctx, p.personal)
 	if err != nil || len(listed) != 1 || !listed[0].Held || !listed[0].PurgeStarted || listed[0].ClosingWaits {
 		t.Fatalf("the operator's list: %+v %v", listed, err)
 	}
-	if res, err := w.purge(begun, p, store.PurgeOptions{Now: true}); err != nil || !res.Final {
-		t.Fatalf("the operator's -now: %+v %v", res, err)
+	if status != "active" {
+		if res, err := w.purge(begun, p, store.PurgeOptions{Now: true}); err != nil || !res.Final {
+			t.Fatalf("the operator's -now: %+v %v", res, err)
+		}
+		return
+	}
+
+	// Its owner is told neither that it comes back nor that it is going, and
+	// may have it go.
+	if _, err := devices.Recover(ctx, p.personal, p.user, begun); !errors.Is(err, store.ErrRecoveryClosed) {
+		t.Fatalf("its recovery: %v", err)
+	}
+	if mine, err := devices.ListDeleted(ctx, p.personal, p.user); err != nil || len(mine) != 1 || mine[0].Purging || mine[0].Recoverable {
+		t.Fatalf("the owner's list: %+v %v", mine, err)
+	}
+	now, err := devices.PurgeNow(ctx, p.personal, p.user, begun)
+	if err != nil || now.Already || now.PurgeAfter.After(w.at(t, "0 seconds")) {
+		t.Fatalf("the owner's purge now: %+v %v", now, err)
+	}
+	if now, err = devices.PurgeNow(ctx, p.personal, p.user, begun); err != nil || !now.Already {
+		t.Fatalf("again: %+v %v", now, err)
+	}
+	if mine, err := devices.ListDeleted(ctx, p.personal, p.user); err != nil || len(mine) != 1 || !mine[0].Purging {
+		t.Fatalf("the owner's list then: %+v %v", mine, err)
+	}
+	if due, _, _, err := devices.DueDeletions(ctx, p.personal, 5); err != nil || len(due) != 1 || due[0].DeviceID != begun {
+		t.Fatalf("the janitor's numbers then: %v %v", due, err)
+	}
+	if res, err := w.purge(begun, p, store.PurgeOptions{}); err != nil || !res.Final {
+		t.Fatalf("the janitor's purge then: %+v %v", res, err)
+	}
+}
+
+// A document that ends the closing after the last batch still keeps the
+// number's row, with its keys and grants.
+func TestDocumentEndsAPurgeBeforeItsEnd(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	device := w.number(t, p.personal)
+	w.reads(t, p.personal, device, p.user)
+	w.closes(t, p)
+	w.excludes(t, p, device)
+	w.approves(t, p)
+	at := w.at(t, "0 seconds")
+	res, err := w.purge(device, p, store.PurgeOptions{BeforeEnd: func() {
+		w.put(t, p, docSpec{disabled: &at})
+		w.apply(t, p)
+	}})
+	if !errors.Is(err, store.ErrNotDue) || res.Final || res.Done {
+		t.Fatalf("the end: %+v %v", res, err)
+	}
+	if n := w.count(t, p.personal, `SELECT count(*) FROM devices d JOIN device_key_grants g ON g.device_id = d.id
+		WHERE d.id = $1 AND d.purge_after = $2`, device, store.ClosingHoldDate); n != 1 {
+		t.Fatal("the number is not at the hold date with its grant")
 	}
 }
 
@@ -315,6 +408,14 @@ func TestApprovalDiesWithItsClosing(t *testing.T) {
 		{name: "an active answer that cannot be stored", cancel: true, do: func(t *testing.T, w *applyWorld, p applyPerson, active store.ContractDoc) {
 			active.Version, active.Workspaces = w.last[p.sub].Version+1, nil
 			if out := storeDocs(t, w.c, store.ContractAnswer, active); out[0] != store.ContractDocInvalid {
+				t.Fatalf("the document was %s", out[0])
+			}
+		}},
+		{name: "an active answer whose workspace changed kind", cancel: true, do: func(t *testing.T, w *applyWorld, p applyPerson, active store.ContractDoc) {
+			active.Version = w.last[p.sub].Version + 1
+			active.Workspaces = append(slices.Clone(active.Workspaces),
+				store.ContractDocWorkspace{ID: w.person(t).personal, Kind: "team", Role: "member", Status: "open", WVersion: 1})
+			if out := storeDocs(t, w.c, store.ContractAnswer, active); out[0] != store.ContractDocKindChanged {
 				t.Fatalf("the document was %s", out[0])
 			}
 		}},
@@ -427,7 +528,7 @@ func TestCancelledClosingIsNotApplied(t *testing.T) {
 
 // The record of a person forgotten, or of another account of the sub, gives
 // way when the sub is held and closed again: a new closing after the first,
-// the same one after the second.
+// the same one after the second, a cancelled one too.
 func TestClosingReplacesAStaleRecord(t *testing.T) {
 	w := newApplyWorld(t)
 	for _, c := range []struct {
@@ -438,20 +539,65 @@ func TestClosingReplacesAStaleRecord(t *testing.T) {
 			SELECT $1, t, t, t, t, 'Operador', t, t FROM (SELECT clock_timestamp() - interval '20 days' AS t) x`, true},
 		{"another account's", `INSERT INTO contract_closings (sub, user_id, personal_workspace, seen_at, confirmed_at, purge_due_at)
 			SELECT $1, gen_random_uuid(), gen_random_uuid(), t, t, t FROM (SELECT clock_timestamp() - interval '20 days' AS t) x`, false},
+		{"another account's, cancelled", `INSERT INTO contract_closings (sub, user_id, personal_workspace, seen_at, canceled_at, canceled_by)
+			SELECT $1, gen_random_uuid(), gen_random_uuid(), t, t, 'Operador' FROM (SELECT clock_timestamp() - interval '20 days' AS t) x`, false},
 	} {
 		p := w.person(t)
 		w.exec(t, c.sql, p.sub)
 		was, _ := w.closing(t, p)
 		w.closes(t, p)
 		got, found := w.closing(t, p)
-		if !found || got.user == nil || *got.user != p.user || got.workspace == nil || *got.workspace != p.personal || got.confirmed || got.approved ||
+		if !found || got.user == nil || *got.user != p.user || got.workspace == nil || *got.workspace != p.personal || got.confirmed || got.approved || got.canceled ||
 			got.seen.After(was.seen) != c.anew {
 			t.Fatalf("%s: %+v %v, was %+v", c.name, got, found, was)
+		}
+		if status, _ := w.account(t, p); status != "disabled" {
+			t.Fatalf("%s: the account is %s", c.name, status)
 		}
 		w.exec(t, `UPDATE contract_accounts SET applied_version = NULL`)
 		if r := w.apply(t, p); len(r.Actions) != 0 {
 			t.Fatalf("%s: a second pass: %v", c.name, kinds(r))
 		}
+	}
+}
+
+// An open record is all that holds back the deleted numbers of the workspace
+// it names, so it is not replaced while there are any: an operator is told.
+func TestClosingKeepsAStaleRecordWithNumbers(t *testing.T) {
+	w := newApplyWorld(t)
+	p, other := w.person(t), w.person(t)
+	device := w.number(t, other.personal)
+	w.deletes(t, other, device)
+	w.moveDates(t, other, "-1 day")
+	w.exec(t, `INSERT INTO contract_closings (sub, user_id, personal_workspace) VALUES ($1, $2, $3)`, p.sub, other.user, other.personal)
+	was, _ := w.closing(t, p)
+	at := w.at(t, "0 seconds")
+	w.put(t, p, docSpec{status: "closed", disabled: &at})
+	plan, err := w.c.PlanForTest(context.Background(), p.sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []store.ApplyResult{plan, w.apply(t, p)} {
+		if r.Held != store.HeldPersonalMismatch || has(r, store.ApplyClosingSeen) {
+			t.Fatalf("the plan or the apply: %v held %q", kinds(r), r.Held)
+		}
+	}
+	if got, found := w.closing(t, p); !found || *got.user != other.user || *got.workspace != other.personal || !got.seen.Equal(was.seen) {
+		t.Fatalf("the record: %+v %v, was %+v", got, found, was)
+	}
+	if status, _ := w.account(t, p); status != "disabled" {
+		t.Fatalf("the account is %s", status)
+	}
+	w.purgeRefused(t, "the other workspace's number", other, device, store.ErrClosingWaits)
+	w.in(t, other.personal, func(tx pgx.Tx) error {
+		_, err := tx.Exec(context.Background(), `UPDATE devices SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL WHERE id = $1`, device)
+		return err
+	})
+	if r := w.apply(t, p); r.Held != "" || !has(r, store.ApplyClosingSeen) {
+		t.Fatalf("with no number left: %v held %q", kinds(r), r.Held)
+	}
+	if got, found := w.closing(t, p); !found || *got.user != p.user || *got.workspace != p.personal {
+		t.Fatalf("the record then: %+v %v", got, found)
 	}
 }
 

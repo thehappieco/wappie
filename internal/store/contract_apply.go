@@ -113,7 +113,8 @@ const (
 	// Wappie saw.
 	HeldEnableUnproven = "enable_unproven"
 	// HeldPersonalMismatch: the document's personal workspace is not the
-	// person's local one; neither is touched.
+	// person's local one, or an open closing's record names another, with
+	// deleted numbers; neither is touched.
 	HeldPersonalMismatch = "personal_mismatch"
 )
 

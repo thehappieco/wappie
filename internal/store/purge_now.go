@@ -34,7 +34,7 @@ var ErrNotDeleted = errors.New("store: this number is not deleted")
 // PurgedNow is what PurgeNow did, or found.
 type PurgedNow struct {
 	DeletedAt, PurgeAfter time.Time
-	// Already is a number whose purge was already due, has started, or
+	// Already is a number whose purge was already due, is under way, or
 	// has ended: nothing was written, and the answer is the same as for
 	// the first call (a retry, or a link drawn before the number fell due).
 	Already bool
@@ -49,7 +49,8 @@ type PurgedNow struct {
 // date. Anyone but an active owner of an active workspace gets
 // ErrOwnerOnly; a number this workspace does not have, another
 // workspace's included, ErrNotFound; a live one ErrNotDeleted; one of an
-// account whose closing is open ErrClosingWaits. A number
+// account whose closing is open ErrClosingWaits. One the end of a closing
+// left half purged is made due like any other, and so goes on. A number
 // already purged here, its row gone but its purged event kept (the label
 // scrubbed; the event housekeeping keeps it at least 30 days), is Already
 // with that event's dates: the last step of the same purge, done.
@@ -63,7 +64,7 @@ func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID)
 			var deletedAt, purgeAfter *time.Time
 			var due, closing bool
 			err := tx.QueryRow(ctx, `SELECT deleted_at, `+purgeShownSQL("devices")+`,
-				coalesce(purge_started_at IS NOT NULL OR purge_after <= clock_timestamp(), false), `+closingOpenSQL("devices.tenant_id")+`
+				coalesce(`+purgingSQL("devices")+` OR purge_after <= clock_timestamp(), false), `+closingOpenSQL("devices.tenant_id")+`
 				FROM devices WHERE id = $1 FOR UPDATE`, device).Scan(&deletedAt, &purgeAfter, &due, &closing)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return purgedAlreadyTx(ctx, tx, tenant, device, &out)
