@@ -395,6 +395,61 @@ the only way to hear: `contract status --check`, which the daily job runs,
 finds an open hold, and one the platform was not told of, with the mail off
 too.
 
+### Backup-age alert
+
+`whatserverd backup-alert` mails the operator when the newest backup off the
+host is too old, or when none is known (`internal/backupalert`). The server
+does not run it: the host's daily prune does, on each run, since only root
+can read the uploader's records there. It opens no database.
+
+```
+whatserverd backup-alert -newest 20261227T052000Z
+whatserverd backup-alert -none
+```
+
+`-newest` is the stamp of the newest snapshot known to be whole off the host,
+and `-none` says that none is. A copy is late once it is over 8 days old: the
+week between two, and a day for the push and the prune.
+
+| Exit | It prints | What happened |
+|---|---|---|
+| `0` | `backup-alert: the newest off-host copy is 6 days old` | it is not late |
+| `0` | `backup-alert: sent, the newest is 9 days old`, or `backup-alert: sent, no off-host copy is known` | the mail went |
+| `0` | `backup-alert: late, already mailed in the last 23 hours` | it is late, and no second mail went |
+| `1` | why, on stderr | the mail is off, its state cannot be read or written, the mail did not go, or the stamp is over an hour in the future, which is never read as a fresh copy |
+| `2` | why, on stderr | bad arguments; a release without this command also ends in `2`, but says `unknown command "backup-alert` |
+
+**On or off.** As the [number offline alerts](#number-offline-alerts): on when
+`WS_SECURITY_ALERT_EMAIL`, a mail server and `WS_DELETION_LEDGER` are set. With
+them off, or with a state it cannot read, it ends in `1` even while nothing is
+late, so the prune says so before a mail is needed.
+
+**The mail.** To `WS_SECURITY_ALERT_EMAIL` alone, at most once per 23 hours.
+The subject is `Wappie backup: the off-host copy is N days old` or `Wappie
+backup: no off-host copy is known`. It says when that copy was taken, its age,
+the server's address and where to look (`journalctl -u wappie-backup -u
+wappie-backup-push`), and never a bucket or a path on the host.
+
+**State.** `backup-alert.json` in the ledger's directory, mode 0600, under a
+`flock` on `backup-alert.lock` beside it, holds only when the last mail went.
+The mail is claimed there **before** it is sent, so a crash between the two
+loses that day's mail rather than sending it twice; a send that fails gives
+the claim back, and the next run tries again. A file that is not this state
+stops the mail and is never overwritten.
+
+By hand, run it as the service user with the service's environment, or the
+files it makes are root's and the prune's own run cannot use them:
+
+```sh
+sudo systemd-run --wait --pipe --collect -p User=wappie \
+  -p EnvironmentFile=/opt/wappie/runtime.env -p WorkingDirectory=/opt/wappie/release \
+  /opt/wappie/release/bin/whatserverd backup-alert -newest STAMP
+```
+
+**What it does not see.** A Sunday copy that fails is mailed on Tuesday: the
+one before it is 8 days old only during Monday, after that day's prune. If the
+host or the prune's timer is down, nobody mails.
+
 ## Private hosted product
 
 The private `wappie-cloud` checkout owns `web/`, UI tests, billing, deployment
