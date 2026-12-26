@@ -2269,7 +2269,10 @@ is in the way; it is tried again"; WARN "contract apply: a part waits" (its
 operator disable stands", "contract apply: failed; it is tried again" and
 "contract apply: orphan service accounts left"; and one ERROR, recorded,
 "contract apply: keeps failing", for a person, a workspace, the holds, the
-sweep or the pass itself (`what`) that failed for 10 minutes. A failure's `class` is `busy`, `timeout`,
+sweep or the pass itself (`what`) that failed for 10 minutes. Another ERROR,
+not recorded, comes at each pass until an operator looks: "contract apply: an
+open closing names another workspace, with deleted numbers: it is not
+replaced" (`personal_mismatch`). A failure's `class` is `busy`, `timeout`,
 `sqlstate_` and the code, or `other`, never its message. A refused sign-in is
 WARN "contract: sign-in refused" (`reason` `account_disabled`,
 `account_closed`, `stale`, `not_applied` or `unread`).
@@ -2328,7 +2331,7 @@ A document applies whole but for what must wait, which
 | `return_unsettled` | the return of a held person in a generation that is not settled |
 | `no_tenant` | a listed team with no workspace here yet |
 | `enable_unproven` | an account the document makes active without the disable Wappie saw |
-| `personal_mismatch` | the personal workspace, when the document names another than the local one; or the record of a closing, when an open one of the same `sub` names another workspace that has deleted numbers (an ERROR too: an operator decides) |
+| `personal_mismatch` | the personal workspace, when the document names another than the local one; or the record of a closing, when an open one of the same `sub` names another workspace that has deleted numbers (an ERROR at each pass too: an operator decides) |
 
 An apply holds the contract's state while it runs, and storing a document
 waits for it, so its waits are short: 500 milliseconds for a workspace's
