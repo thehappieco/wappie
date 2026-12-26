@@ -73,20 +73,29 @@ var (
 	// it. Neither "<nil>" nor a tag's bare name is one.
 	nodeRE = regexp.MustCompile(`(?s)<([a-z][a-z0-9_:-]*)(?:\s+[A-Za-z0-9_:-]+=".*>|>.*</[a-z][a-z0-9_:-]*>)`)
 	// What follows quotes a value as it was given, which may be anybody's
-	// words, and its own quotes are not escaped: so up to the last one.
+	// words.
 	//
-	// dataRE is Postgres's error about a value (its class 22), as pgx prints
-	// it, and syntaxRE the ones that say what they are without a code.
-	// encodeRE is pgx's own, and idleRE net/http's line about bytes no
-	// request asked for.
-	dataRE   = regexp.MustCompile(`(?s)(ERROR: [^"]*)".*"([^"]*\(SQLSTATE 22)`)
-	syntaxRE = regexp.MustCompile(`(?s)(invalid input syntax for type [^":]*: |(?:error|operand) in tsquery: )".*"`)
-	encodeRE = regexp.MustCompile(`(?s)(unable to encode ).*?( into (?:binary|text) format for [^"]*$|$)`)
-	idleRE   = regexp.MustCompile(`(?s)(on idle HTTP channel starting with )".*"`)
+	// codeRE is how pgx ends an error of Postgres's, with its class; class 22
+	// is about a value. severityRE is how pgx begins one. Postgres writes both
+	// the severity and the message in its own language, with its own quotes.
+	codeRE     = regexp.MustCompile(`\(SQLSTATE ([0-9A-Z]{2})[0-9A-Z]{3}\)`)
+	severityRE = regexp.MustCompile(`[\p{Lu}\p{Lo}]{2,}: `)
+	quoteRE    = regexp.MustCompile(quote)
+	quotedRE   = regexp.MustCompile(`(?s)(` + quote + `).*(` + quote + `)`)
+	// syntaxRE is the messages that say what they are without such a code.
+	syntaxRE = regexp.MustCompile(`(?s)(invalid input syntax for type [^":]*: |(?:error|operand|too long) in ts(?:query|vector): )".*"`)
+	// encodeRE is pgx's own error, with its reason: only the plain one names
+	// no value.
+	encodeRE = regexp.MustCompile(`(?s)(unable to encode ).*?(?:( into (?:binary|text) format for [^"]*? \(OID \d+\): )([^"]*)$|$)`)
+	// httpRE is net/http's errors about a reply it cannot read, and its line
+	// about one no request asked for. It escapes what it quotes, so that ends
+	// at the last quote of the line.
+	httpRE = regexp.MustCompile(`((?:malformed (?:HTTP|MIME)|Content-Length|[Tt]railer key|transfer encodings?:|Location header|idle HTTP channel)[^"\n]*)"[^\n]*"`)
 )
 
 const (
 	digits  = "0123456789"
+	quote   = `["«»„“”‹›「」『』]`
 	servers = `(s\.whatsapp\.net|lid|g\.us|c\.us|newsletter|hosted\.lid|hosted|bot|msgr|interop)\b`
 	// before and after are what a number standing alone has beside it: a
 	// colon only after a word, and a stop or a colon only at the end of one.
@@ -96,10 +105,14 @@ const (
 
 // Redact masks the identifiers and the secrets in s.
 func Redact(s string) string {
-	s = dataRE.ReplaceAllString(s, `$1"…"$2`)
-	s = syntaxRE.ReplaceAllString(s, `$1"…"`)
-	s = encodeRE.ReplaceAllString(s, "$1…$2")
-	s = idleRE.ReplaceAllString(s, `$1"…"`)
+	s = redactSQL(s)
+	s = replaceMatches(encodeRE, s, func(m []string) string {
+		if m[2] != "" && !strings.HasPrefix(m[3], "cannot find encode plan") {
+			m[3] = "…"
+		}
+		return m[1] + "…" + m[2] + m[3]
+	})
+	s = httpRE.ReplaceAllString(s, `$1"…"`)
 	s = nodeRE.ReplaceAllString(s, "<$1 …>")
 	s = urlRE.ReplaceAllStringFunc(s, redactURL)
 	s = replaceMatches(secretRE, s, func(m []string) string {
@@ -136,6 +149,39 @@ func Redact(s string) string {
 		})
 	}
 	return s
+}
+
+// redactSQL cuts the values that Postgres's errors in s quote. A text may hold
+// several errors, and each keeps its own words and code. A value may hold what
+// looks like an error's end, though: so one ends where its quotes are closed
+// and another begins, and in doubt more is cut.
+func redactSQL(s string) string {
+	var out strings.Builder
+	from, start, prev, quotes, data := 0, 0, 0, 0, false
+	codes := codeRE.FindAllStringSubmatchIndex(s, -1)
+	for i, m := range codes {
+		if prev == from {
+			start, quotes, data = from, 0, false
+			if at := severityRE.FindStringIndex(s[from:m[0]]); at != nil {
+				start += at[1]
+			}
+			prev = start
+		}
+		quotes += len(quoteRE.FindAllString(s[prev:m[0]], -1))
+		data = data || s[m[2]:m[3]] == "22"
+		prev = m[1]
+		if i+1 < len(codes) && (quotes%2 != 0 || !severityRE.MatchString(s[prev:codes[i+1][0]])) {
+			continue
+		}
+		message := s[start:m[0]]
+		if data {
+			message = quotedRE.ReplaceAllString(message, "$1…$2")
+		}
+		out.WriteString(s[from:start] + syntaxRE.ReplaceAllString(message, `$1"…"`) + s[m[0]:m[1]])
+		from = m[1]
+	}
+	out.WriteString(syntaxRE.ReplaceAllString(s[from:], `$1"…"`))
+	return out.String()
 }
 
 // dsnMask stands for a password in a URL, as config.RedactedDSN writes it. One

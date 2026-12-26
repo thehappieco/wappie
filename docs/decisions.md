@@ -1034,8 +1034,8 @@ configuration line before and after. The same goes for what an upload that faile
 answers its caller, and for `media.download_error`. A node that whatsmeow
 prints at WARN or ERROR is cut to its tag, its kind and its children's tags,
 since no pattern can tell a person's name in it. For the same reason a value
-that a database error quotes, or a reply that Go's HTTP client never asked for,
-is cut whole. What a program writes to
+that a database error quotes, or a reply that Go's HTTP client cannot read or
+never asked for, is cut whole. What a program writes to
 stderr without its logger (the error it stops with, and Go's own log package,
 which net/http's servers use) goes through the same mask, since a unit's
 stderr is its journal, and the Signal library, which printed to stdout, has the
