@@ -505,7 +505,11 @@ func planHoldsTx(ctx context.Context, tx pgx.Tx, st applyState) ([]ApplyAction, 
 		if err != nil {
 			return nil, err
 		}
-		a := ApplyAction{Kind: PlanHoldOpen, Hold: h.ID, Sub: h.Sub, User: *h.User, Workspace: h.Workspace}
+		user, err := h.person()
+		if err != nil {
+			return nil, err
+		}
+		a := ApplyAction{Kind: PlanHoldOpen, Hold: h.ID, Sub: h.Sub, User: user, Workspace: h.Workspace}
 		switch as {
 		case HoldReturned:
 			a.Kind = ApplyHoldReturned
@@ -522,7 +526,11 @@ func planHoldsTx(ctx context.Context, tx pgx.Tx, st applyState) ([]ApplyAction, 
 		} else if items, err := h.closedKeysTx(ctx, tx); err != nil {
 			return nil, err
 		} else if len(items) > 0 {
-			out = append(out, *h.savedKeysAction(int64(len(items))))
+			went, err := h.savedKeysAction(int64(len(items)))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, *went)
 		}
 		out = append(out, a)
 	}
