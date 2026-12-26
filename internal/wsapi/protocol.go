@@ -588,12 +588,17 @@ type APIKeyInfo struct {
 	ActsAs   string `json:"acts_as,omitempty"`
 	ActsAsID string `json:"acts_as_id,omitempty"`
 	// An empty restricted list means no devices, never all devices.
-	DevicesRestricted bool       `json:"devices_restricted"`
-	DeviceIDs         []string   `json:"device_ids"`
-	CreatedBy         string     `json:"created_by,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
-	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
-	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
+	DevicesRestricted bool     `json:"devices_restricted"`
+	DeviceIDs         []string `json:"device_ids"`
+	// CreatedBy is the address of whoever made the key: absent for a key
+	// from the command line, and 13 months after that person left the
+	// workspace. CreatedByFormer says they are no longer a member, so a
+	// client shows "a former member" when no address comes with it.
+	CreatedBy       string     `json:"created_by,omitempty"`
+	CreatedByFormer bool       `json:"created_by_former,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	LastUsedAt      *time.Time `json:"last_used_at,omitempty"`
+	RevokedAt       *time.Time `json:"revoked_at,omitempty"`
 	// ExpiresAt is the deadline the key stops working at; absent for a key
 	// that lives until revoked.
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`

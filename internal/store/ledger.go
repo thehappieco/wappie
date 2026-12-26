@@ -78,6 +78,9 @@ func ExportLedger(ctx context.Context, pool *pgxpool.Pool, tenant uuid.UUID, fil
 // events it had to keep.
 type DeletionHousekeepingCounts struct {
 	Events, Notices int64
+	// FormerMembers counts the addresses of people who left the workspace
+	// FormerMemberRetention ago.
+	FormerMembers int64
 	// Unledgered counts the rows 30 days old that the ledger has not taken:
 	// they stay, and the oldest is named, until an export takes them.
 	Unledgered int64
@@ -104,7 +107,10 @@ type DeletionHousekeepingCounts struct {
 //     after its number was purged;
 //   - an unseen pause notice whose person no longer reads the live number.
 //     A deletion notice goes only by its own timers or when it is seen:
-//     nobody reads an excluded or purged number.
+//     nobody reads an excluded or purged number;
+//   - the address of a person who left the workspace, FormerMemberRetention
+//     after they last left it. It is here, not in Housekeeping, because its
+//     table is read only inside its workspace.
 func DeletionHousekeeping(ctx context.Context, pool *pgxpool.Pool, tenant uuid.UUID) (DeletionHousekeepingCounts, error) {
 	var out DeletionHousekeepingCounts
 	err := pg.InTenantTx(ctx, pool, tenant.String(), func(tx pgx.Tx) error {
@@ -152,7 +158,8 @@ func DeletionHousekeeping(ctx context.Context, pool *pgxpool.Pool, tenant uuid.U
 			return fmt.Errorf("store: notice housekeeping: %w", err)
 		}
 		out.Notices = tag.RowsAffected()
-		return nil
+		out.FormerMembers, err = forgetFormerMembersTx(ctx, tx, tenant)
+		return err
 	})
 	return out, err
 }

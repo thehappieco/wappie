@@ -534,7 +534,10 @@ export interface APIKeyInfo {
   /** Empty plus restricted means no devices. Absent on older installations. */
   devices_restricted?: boolean
   device_ids?: string[]
+  /** Whoever made it: absent for a key from the command line, and 13 months after that person left the workspace. */
   created_by?: string
+  /** That person is no longer a member. Absent when they are, and on older installations. */
+  created_by_former?: boolean
   created_at: string
   last_used_at?: string
   revoked_at?: string
