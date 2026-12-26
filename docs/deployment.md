@@ -486,7 +486,7 @@ late, so the prune says so before a mail is needed.
 **The mail.** To `WS_SECURITY_ALERT_EMAIL` alone, at most once per 23 hours.
 The subject is `Wappie backup: the off-host copy is N days old` or `Wappie
 backup: no off-host copy is known`. It says when that copy was taken, its age,
-the server's address and where to look (`journalctl -u wappie-backup -u
+the server's address and where to look (`journalctl --namespace=+wappie -u wappie-backup -u
 wappie-backup-push`), and never a bucket or a path on the host.
 
 **State.** `backup-alert.json` in the ledger's directory, mode 0600, under a

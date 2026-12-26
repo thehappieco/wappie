@@ -384,6 +384,9 @@ func TestRelinkWouldBeRefusedLogged(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.applied(t, w.team, v)
+	// The leader's own GETs are done first: one still on its way would be
+	// counted as the relink's.
+	w.quietDoc(t, w.team)
 	gets := w.fake.Count(contracttest.CallEntitlementsDoc)
 	w.members.Relinked(ctx, w.team, w.device)
 	if lines := w.logs.Lines("contract: link would be refused (observe)", "act=relink", "reason=new_links_off"); len(lines) != 1 {
