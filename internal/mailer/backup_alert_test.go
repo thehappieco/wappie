@@ -2,6 +2,7 @@ package mailer
 
 import (
 	"context"
+	"html"
 	"net"
 	"slices"
 	"strings"
@@ -29,7 +30,7 @@ func TestBackupAlertEmail(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		subject, plain, html := readerAlertParts(t, model)
+		subject, plain, page := readerAlertParts(t, model)
 		if subject != tc.subject {
 			t.Errorf("%s: subject %q", tc.name, subject)
 		}
@@ -37,8 +38,8 @@ func TestBackupAlertEmail(t *testing.T) {
 			"Where to look, on the host: journalctl --namespace=+wappie -u wappie-backup -u wappie-backup-push", backupAlertFooter)
 		lines := strings.Split(plain, "\n")
 		for _, w := range want {
-			if !slices.Contains(lines, w) || !strings.Contains(html, w) {
-				t.Errorf("%s: no line %q in:\n%s\n%s", tc.name, w, plain, html)
+			if !slices.Contains(lines, w) || !strings.Contains(html.UnescapeString(page), w) {
+				t.Errorf("%s: no line %q in:\n%s\n%s", tc.name, w, plain, page)
 			}
 		}
 		for _, line := range lines {
