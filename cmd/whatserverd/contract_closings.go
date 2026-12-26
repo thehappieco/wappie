@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"whatserver2/internal/blob"
+	"whatserver2/internal/closingalert"
 	"whatserver2/internal/config"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
@@ -23,13 +24,8 @@ import (
 // a closing's numbers begins here and nowhere else, so every refusal leaves
 // everything as it was. Ids, counts and times only.
 
-const (
-	// closingDays is when a closing's numbers and account must be gone,
-	// counted from when it was first seen.
-	closingDays = 30 * 24 * time.Hour
-	// closingFilesWait bounds a look at the bucket.
-	closingFilesWait = 30 * time.Second
-)
+// closingFilesWait bounds a look at the bucket.
+const closingFilesWait = 30 * time.Second
 
 // closingTools is what the closings' commands, findings and mails use beside
 // the database.
@@ -201,13 +197,6 @@ func closingID(id *uuid.UUID) string {
 	return id.String()
 }
 
-// closingDaysLeft is how many of the days are left of a closing seen at
-// seen, a day begun counting whole; 0 once they are over.
-func closingDaysLeft(now, seen time.Time) int {
-	left := seen.Add(closingDays).Sub(now)
-	return max(int((left+24*time.Hour-1)/(24*time.Hour)), 0)
-}
-
 // closingGoesOn reports whether r still has something to end: its days count
 // only then.
 func closingGoesOn(r store.ClosingRow) bool {
@@ -220,7 +209,7 @@ func closingLine(now time.Time, r store.ClosingRow) string {
 		due = stamp(*r.PurgeDueAt)
 	}
 	if closingGoesOn(r) {
-		left = fmt.Sprintf(" days_left=%d", closingDaysLeft(now, r.SeenAt))
+		left = fmt.Sprintf(" days_left=%d", closingalert.DaysLeft(now, r.SeenAt))
 	}
 	return fmt.Sprintf("closing sub=%s user=%s workspace=%s state=%s seen=%s numbers=%d purge_due=%s%s answered=%s",
 		r.Sub, closingID(r.User), closingID(r.Workspace), r.State, age(now, &r.SeenAt), r.Numbers, due, left, age(now, r.AnsweredAt))

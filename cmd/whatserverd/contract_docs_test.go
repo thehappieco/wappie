@@ -16,6 +16,7 @@ import (
 
 	kc "github.com/thehappieco/kit/contract"
 
+	"whatserver2/internal/closingalert"
 	"whatserver2/internal/config"
 	"whatserver2/internal/holdalert"
 	"whatserver2/internal/mailer"
@@ -756,10 +757,32 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 		codeSays("no open hold for sub ")
 		says("contract.md", "`no open hold for sub S`")
-		if store.ClosingWait != 28*24*time.Hour || closingDays != 30*24*time.Hour || store.MaxUnlinkAttempts != 3 {
-			t.Errorf("a purge is due after %s of %s, after %d logouts", store.ClosingWait, closingDays, store.MaxUnlinkAttempts)
+		if store.ClosingWait != 28*24*time.Hour || closingalert.Days != 30*24*time.Hour || store.MaxUnlinkAttempts != 3 {
+			t.Errorf("a purge is due after %s of %s, after %d logouts", store.ClosingWait, closingalert.Days, store.MaxUnlinkAttempts)
 		}
 		says("deployment.md", "`whatserverd contract closings -check-rollback` must exit `0`")
+	})
+
+	t.Run("the closing alerts", func(t *testing.T) {
+		for _, line := range []string{"contract closing alerts on", "contract closing alerts off", "contract closing alerts: could not read the closings"} {
+			codeSays(line)
+			says("deployment.md", line)
+		}
+		says("deployment.md", "`"+closingalert.StateFile+"`")
+		section := docSection(t, "../../docs/deployment.md", "### Contract closing alerts")
+		for _, kind := range []string{mailer.ClosingAlertWaits, mailer.ClosingAlertLate, mailer.ClosingAlertUnfinished, mailer.ClosingAlertUnconfirmed,
+			mailer.ClosingAlertStopped, mailer.ClosingAlertCancelled, mailer.ClosingAlertForgotten, mailer.ClosingAlertEnded} {
+			if !strings.Contains(section, "`"+kind+"`") {
+				t.Errorf("docs/deployment.md does not say the closing alert %q", kind)
+			}
+		}
+		// The mailer's TestClosingAlertSubjects holds the code to these.
+		for _, subject := range []string{"waits for approval, ", "LATE, ", "the 30 days are over", "approved and not finished", "not confirmed", "stopped, the mode is ",
+			"cancelled, and the platform still says closed", "forgotten and not unsubscribed"} {
+			if !strings.Contains(section, strings.TrimSpace(subject)) {
+				t.Errorf("docs/deployment.md does not say the closing alert's subject %q", subject)
+			}
+		}
 	})
 
 	t.Run("the hold alerts", func(t *testing.T) {
@@ -1230,7 +1253,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			"run backoff":             spoken(store.CommandRunBackoffMin) + " to " + spoken(store.CommandRunBackoffMax),
 			"ledger":                  spoken(store.CommandRetention),
 			"check apply":             spoken(checkApply),
-			"closing late":            spoken(closingLate),
+			"closing late":            spoken(closingalert.UnfinishedAfter),
 			"check closing":           spoken(checkClosing),
 			"check cancelled":         spoken(checkCancelled),
 			"check forgotten":         spoken(checkForgotten),

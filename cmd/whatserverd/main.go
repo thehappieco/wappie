@@ -910,10 +910,12 @@ func (a *app) begin(ctx context.Context) error {
 	}
 
 	// The operator hears when a number stays offline (docs/deployment.md,
-	// "Number offline alerts") or a removal is held ("Contract hold
-	// alerts"); the log says once whether each is on.
+	// "Number offline alerts"), a removal is held ("Contract hold alerts") or
+	// an account is closing ("Contract closing alerts"); the log says once
+	// whether each is on.
 	a.numberAlerts = numberOfflineAlerts(a.cfg, a.log)
 	a.startHoldAlerts(ctx)
+	a.startClosingAlerts(ctx)
 
 	// And keep trying. One attempt at boot is one too few: a restart overlaps
 	// with the process it replaces, the new one loses the race for the device

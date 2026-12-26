@@ -395,6 +395,59 @@ the only way to hear: `contract status --check`, which the daily job runs,
 finds an open hold, and one the platform was not told of, with the mail off
 too.
 
+### Contract closing alerts
+
+A person who closes their account at the platform has it deleted here within
+30 days, and only after an operator approved it
+([closing an account](contract.md#closing-an-account)). So the server mails
+the operator about each closing until it is over (`internal/closingalert`).
+
+**On or off.** As the [contract hold alerts](#contract-hold-alerts), and in
+the same directory. Each serving start logs `contract closing alerts on`
+(with the directory) or `contract closing alerts off` with the reason, once; a
+maintenance start logs neither and mails nothing. They look at the closings
+every minute **in every mode** of the contract. While a closing is open and
+they are off, `contract status --check` says so.
+
+**When.** Every subject begins with `Wappie closing: `, and each mail is about
+one closing.
+
+| Kind | Subject | When |
+|---|---|---|
+| `waits` | waits for approval, N days left | 5 minutes after it was confirmed, then every 24 hours |
+| `late` | LATE, N days left; past them, LATE, the 30 days are over | every 24 hours from day 21, while it is not approved |
+| `unfinished` | approved and not finished | every 24 hours from 2 hours past its date |
+| `unconfirmed` | not confirmed | every 24 hours once first seen 24 hours ago |
+| `stopped` | stopped, the mode is observe (or off) | every 24 hours below `enforce`, also for a closed document with no closing recorded |
+| `cancelled` | cancelled, and the platform still says closed | every 24 hours from 24 hours after the cancel |
+| `forgotten` | forgotten and not unsubscribed | every 24 hours from 24 hours after the account was deleted here |
+| `ended` | ended | once: deleted here, cancelled, or the platform answered something else |
+
+A closing that ended before these alerts first saw it mails no end.
+
+**The mail.** To `WS_SECURITY_ALERT_EMAIL` alone. It names the `sub`, the
+workspace's id, where the closing stands, its times, the days left, how many
+numbers are deleted and purged, and from the first mail what already stops it
+and does not go away by itself: live billing, an open hold, files no row
+names. A closing past its date names every
+[blocker](contract.md#closing-an-account). With an open hold it says what
+becomes of the history that hold keeps. An end names each number left half
+purged. It gives the commands that show the closing and cancel it, and never
+one that approves. It carries no name, address, phone number or label: the
+mailer refuses any id that is not a UUID and any word that is not one of its
+own.
+
+**State.** `closing-alerts.json` in the ledger's directory, mode 0600, under a
+`flock` on `closing-alerts.lock` beside it, holds each closing by its `sub`,
+with its workspace's id until the account is deleted, and when each kind was
+mailed, until the closing is over. It is claimed, given back and never
+overwritten as the hold alerts' is.
+
+**Logs.** `event=closing_alert` lines: per mail `closing alert`, with its
+`kind` and `outcome=sent|failed`; WARN `contract closing alerts: could not
+read the closings`, once for a run of them, and `contract closing alerts:
+could not read a closing's blockers`, whose mail goes and says so.
+
 ### Backup-age alert
 
 `whatserverd backup-alert` mails the operator when the newest backup off the

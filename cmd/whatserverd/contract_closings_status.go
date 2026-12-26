@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/closingalert"
 	"whatserver2/internal/store"
 )
 
@@ -15,9 +16,6 @@ import (
 // counts and times only.
 
 const (
-	// closingLate is how long after its date an approved closing may take.
-	// The janitor passes once an hour.
-	closingLate = 2 * time.Hour
 	// checkClosing: a closing seen this long ago and not confirmed, at
 	// enforce.
 	checkClosing = 10 * time.Minute
@@ -34,20 +32,12 @@ const (
 type closingsStatus struct {
 	list store.ClosingList
 	err  error
-	// late are the blockers of each approved closing past closingLate, in
+	// late are the blockers of each approved closing past its date, in
 	// words.
 	late map[uuid.UUID]string
 	// alertsOff is why their mails are off, "" when they can be on.
 	alertsOff string
 }
-
-// closingIsLate reports whether r is approved and not finished past its date.
-func closingIsLate(now time.Time, r store.ClosingRow) bool {
-	return r.Open() && r.ApprovedAt != nil && r.PurgeDueAt != nil && now.Sub(closingWentOn(r)) > closingLate
-}
-
-// closingWentOn is when an approved closing's purges began to be due.
-func closingWentOn(r store.ClosingRow) time.Time { return latest(*r.PurgeDueAt, *r.ApprovedAt) }
 
 func latest(a, b time.Time) time.Time {
 	if a.After(b) {
@@ -62,7 +52,7 @@ func (t closingTools) readClosings(ctx context.Context, c *store.Contract, now t
 		return s
 	}
 	for _, r := range s.list.Closings {
-		if closingIsLate(now, r) {
+		if closingalert.Unfinished(now, r) {
 			d, err := t.look(ctx, c, r.Sub)
 			s.late[r.Sub] = d.blockedBy(err)
 		}
@@ -117,7 +107,7 @@ func (s closingsStatus) findings(now, switched time.Time) []string {
 	waiting, open, unrecorded, first := 0, 0, 0, time.Time{}
 	for _, r := range s.list.Closings {
 		if r.State == store.ClosingWaiting {
-			if ends := r.SeenAt.Add(closingDays); waiting == 0 || ends.Before(first) {
+			if ends := r.SeenAt.Add(closingalert.Days); waiting == 0 || ends.Before(first) {
 				first = ends
 			}
 			waiting++
@@ -156,9 +146,9 @@ func (s closingsStatus) findings(now, switched time.Time) []string {
 			add("closing %s is not confirmed since %s", r.Sub, stamp(r.SeenAt))
 		}
 		if why, late := s.late[r.Sub]; late {
-			add("closing %s is approved and not finished since %s (%s)", r.Sub, stamp(closingWentOn(r)), why)
+			add("closing %s is approved and not finished since %s (%s)", r.Sub, stamp(closingalert.DueSince(r)), why)
 		}
-		if closingDaysLeft(now, r.SeenAt) == 0 {
+		if closingalert.DaysLeft(now, r.SeenAt) == 0 {
 			add("closing %s is past its 30 days", r.Sub)
 		}
 	}
