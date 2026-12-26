@@ -395,6 +395,65 @@ the only way to hear: `contract status --check`, which the daily job runs,
 finds an open hold, and one the platform was not told of, with the mail off
 too.
 
+### Contract closing alerts
+
+A person who closes their account at the platform has it deleted here within
+30 days, and only after an operator approved it
+([closing an account](contract.md#closing-an-account)). So the server mails
+the operator about each closing until it is over (`internal/closingalert`).
+
+**On or off.** As the [contract hold alerts](#contract-hold-alerts), and in
+the same directory. Each serving start logs `contract closing alerts on`
+(with the directory) or `contract closing alerts off` with the reason, once; a
+maintenance start logs neither and mails nothing. They look at the closings
+every minute **in every mode** of the contract. While a closing is open and
+they are off, `contract status --check` says so.
+
+**When.** Every subject begins with `Wappie closing: `, and each mail is about
+one closing.
+
+| Kind | Subject | When |
+|---|---|---|
+| `waits` | waits for approval, N days left | 5 minutes after it was confirmed, then every 24 hours |
+| `late` | LATE, N days left; past them, LATE, the 30 days are over | every 24 hours from day 21, while it is not approved |
+| `unfinished` | approved and not finished | every 24 hours from 2 hours past its date |
+| `unconfirmed` | not confirmed | every 24 hours once first seen 24 hours ago |
+| `stopped` | stopped, the mode is observe (or off) | every 24 hours below `enforce`, also for a closed document with no closing recorded |
+| `cancelled` | cancelled, and the platform still says closed | every 24 hours from 24 hours after the cancel |
+| `forgotten` | forgotten and not unsubscribed | every 24 hours from 24 hours after the account was deleted here |
+| `ended` | ended | once: deleted here, cancelled, or the platform answered something else |
+
+A closing that ended before these alerts first saw it mails no end.
+
+**The mail.** To `WS_SECURITY_ALERT_EMAIL` alone. It names the `sub`, the
+workspace's id, where the closing stands, its times, the days left, how many
+numbers are purged and how many are deleted and not purged yet, and from the
+first mail what already stops it
+and does not go away by itself: live billing, an open hold, files no row
+names. A closing past its date names every
+[blocker](contract.md#closing-an-account), or says that none is seen from here
+and the server's log has why. It names each number the person had deleted that
+goes before the closing's date, and when. One whose document no longer says
+closed says that in place of the days left, and one of which only the account
+is left says so. With an open hold it says what
+becomes of the history that hold keeps. An end names each number left half
+purged, and each still deleted and held back, as after a rollback to a release
+that knows no closing, with the command that gives them back. It gives the commands that show the closing and cancel it, and never
+one that approves. It carries no name, address, phone number or label: the
+mailer refuses any id that is not a UUID and any word that is not one of its
+own.
+
+**State.** `closing-alerts.json` in the ledger's directory, mode 0600, under a
+`flock` on `closing-alerts.lock` beside it, holds each closing by its `sub`,
+with its workspace's id until the account is deleted, and when each kind was
+mailed, until the closing is over. It is claimed, given back and never
+overwritten as the hold alerts' is.
+
+**Logs.** `event=closing_alert` lines: per mail `closing alert`, with its
+`kind` and `outcome=sent|failed`; WARN `contract closing alerts: could not
+read the closings`, once for a run of them, and `contract closing alerts:
+could not read a closing's blockers`, whose mail goes and says so.
+
 ### Backup-age alert
 
 `whatserverd backup-alert` mails the operator when the newest backup off the
@@ -507,12 +566,13 @@ whatever its status. An owner may bring the date to now from the console
 nothing is deleted in the request, and the janitor's next pass purges the
 number as any due one, so it ends within about an hour, and not while
 `WS_DELETED_NUMBER_PURGE=hold`. The ledger has no line for the new date: a
-restore from a snapshot taken before that request, and before the purge
-ended, brings the number back with its deletion's own 30-day date, and the
-owner purges it again. Every deletion, recovery, purge and move to Personal
-is also appended to the **deletion ledger**, a file outside the database
-that a restore replays over an older snapshot, so that no number deleted,
-purged or moved since the snapshot comes back as it was. The events behind
+restore replayed before the purge ended, whether or not its snapshot has
+that request, brings the number back with its deletion's own 30-day date, or
+7 days from the replay if that is later, and the owner purges it again. Every
+deletion, recovery, purge and move to Personal is also appended to the
+**deletion ledger**, a file outside the database that a restore
+replays over an older snapshot, so that no number deleted, purged or moved
+since the snapshot comes back as it was. The events behind
 it are described in [item events](item-events.md).
 
 **The file.** `WS_DELETION_LEDGER`, by default
@@ -567,7 +627,8 @@ for its purge") and of a pass that ran out of its budget.
 purge for an incident, and each pass logs WARN "deleted-number purges are
 held" with the number due. It is never a way to keep a number past its 30
 days: a suspended or closed workspace's numbers are purged on their date
-too.
+too. It also stops the last step of a [closing](contract.md#closing-an-account):
+nobody is taken out of another workspace or forgotten while it is set.
 
 ### Operator commands
 
@@ -617,7 +678,14 @@ mistyped command never starts a server whose first janitor pass would purge.
   due; `-now` purges it before its date, only with its owner's agreement.
   Its record then says it was purged early. A number of a closing account is
   not purged before an operator approved the closing, not even with `-now`,
-  nor while its WhatsApp logout has attempts left.
+  nor while its WhatsApp logout has attempts left. One that a restore left
+  held back in a team, or anywhere with no closing, has had no logout tried:
+  while its WhatsApp session is there, `-now` makes it due, says so and exits
+  non-zero, and the running server logs it out, once an hour and 3 times at
+  most, and then purges it; with `WS_DELETED_NUMBER_PURGE=hold`, the same
+  command said again after the logout does. A purge that removes a session no
+  logout was confirmed for says that the phone may still list Wappie under
+  Linked devices, where only its person can remove it.
 - `deletions export-ledger` appends every workspace's unexported events.
 - `deletions replay` is the restore's step below.
 
@@ -780,9 +848,11 @@ stopped:
      snapshot's time and the restored database's newest ledgered event, and
      refuses a ledger that adds nothing (most likely the snapshot's own
      copy) unless `-ledger-adds-nothing` says that is the one to use.
-   - It folds each number's lines by cause, never by time: a `purged` line
-     is final; a deletion is undone exactly when a `recovered` line names
-     its `deleted_at`. A torn last line (a crash) is skipped and reported; a
+   - It folds each number's lines by cause, never by time: a deletion,
+     and its purge, is undone exactly when a `recovered` line names its
+     `deleted_at`; a `purged` line not undone so is final. Only the end of a
+     closing over a restored copy lets a number the ledger says was purged
+     come back. A torn last line (a crash) is skipped and reported; a
      damaged line before valid ones, a `deleted` line whose `purge_after` is
      not its `deleted_at` plus 30 days, or two deletions left unreversed
      stop it before anything changes.
@@ -790,29 +860,95 @@ stopped:
      workspace than its ledger says (a snapshot from before a move to
      Personal) makes it refuse; `-leave-excluded ID` excludes that number
      where it is instead (with the ledger's dates, or now and 30 days on for
-     a number that only moved), or the move can be redone by hand after the
-     replay.
+     a number the ledger has as live). The refusal says which of the three the
+     ledger has it as: `LIVE`, `deleted` or `purged`. A live one is deleted
+     by the flag, and is purged unless step 6 is done. A copy that has such a
+     live number deleted, by a deletion the ledger says was recovered or on a date less than 7 days away, gives it the
+     new dates too: the old ones would soon purge it. One that an
+     account's closing deleted is held back there, with no
+     date: it is in a team, where no closing and no approval reaches it. An
+     owner of the team recovers it, or `whatserverd devices purge-deleted
+     -device ID -now` purges it, once it is logged out of WhatsApp; until then
+     `contract closings` lists it and `contract status --check` counts it.
+   - A number whose purge had started in the snapshot, under a deletion that is
+     not the ledger's (it was recovered since), makes it refuse too, whether the
+     ledger has the number as live or as deleted again: part of its archive
+     is gone from this copy, so it is not recovered, and no other number is
+     replayed meanwhile. That comes of a copy taken after an earlier restore.
+     The way out is a snapshot from before that purge, the only place that has
+     the number whole, or, for this copy, `-leave-excluded ID`, and everything
+     else is replayed. One deleted again is excluded by that deletion, purged on
+     its date, and nobody can recover it. For one the ledger has as live, what is
+     left is held back under a new deletion, and after the replay
+     `whatserverd devices purge-deleted -device ID -now` purges it.
+     Never run that before the replay: the ledger would have the purge as
+     undone, and the next restore would bring the number back. With a closing of
+     its account open in the copy, the purge waits for its approval.
+   - A number in no workspace is reported as `missing`, with what the ledger
+     has it as, and skipped: `purged`, or linked after the snapshot. But one
+     that the ledger has as `LIVE` or `deleted` after a purge that was undone
+     makes it refuse: the snapshot is from between that purge and the restore
+     that brought the number back, and has nothing of it. Restore a snapshot
+     from before that purge, or pass `-leave-excluded ID` to go on without the
+     number: its history is lost once no such snapshot is left.
    - Then, per workspace in one transaction, every exclusion and purge
      before any recovery. A number the ledger says is deleted is excluded
      again with the ledger's dates, off every restricted key, its assistant
-     connections ended. One it says was purged is excluded and left due, so
-     the first janitor pass purges it. One it says was recovered is
-     recovered with no window or capacity check, and a workspace left over
-     its plan is reported. A recovery that cannot apply (the phone is
-     linked again as another number, or its purge had started in the
-     snapshot) refuses, and that workspace's transaction rolls back.
+     connections ended. Its date is never earlier than its own 30 days, also
+     when the copy has one that is, from an approval or a purge at once. It has
+     at least 7 days from the replay to be recovered too, in a team or in
+     Personal: the ledger may be an off-host copy that lacks its recovery, and
+     has no line of the days that the end of a closing gives. The report says
+     `7 days from this replay` for one whose 30 days end sooner, and a replay run again counts them again. One an
+     account's [closing](contract.md#closing-an-account) deleted is held back
+     instead, whatever its date, also one that the copy has on a date from an
+     approval or a purge at once: the copy may know nothing of the closing,
+     and it is purged only once the closing is recorded and approved again.
+     Every open closing in the copy loses its confirmation and its approval,
+     which the report counts: it may have been cancelled since. One it says
+     was purged is excluded and left due, by whoever had deleted it, so the
+     first janitor pass purges it. One it says was recovered is recovered with
+     no window or capacity check, and a workspace left over its plan is
+     reported. A recovery that cannot apply (the phone is linked again as
+     another number) refuses, and that workspace's transaction rolls back.
+   - Its report names every number left deleted: the ones it changed, then
+     `stays_excluded`, as the copy already had it, and `kept`, by a deletion the
+     ledger does not have, each with the date of its purge, and `due` for one
+     that the first pass purges: one the ledger says was purged, or one whose
+     date is over. It says `its purge had started` of every one
+     that nobody can recover for that. And it says `the ledger has it LIVE` of
+     every one that is deleted here alone, by this replay or by an earlier one:
+     its history is purged on that date unless somebody acts (step 6). Read that
+     list before the server starts, and keep it: an owner recovers a number only
+     before its date.
    - It sends no notice. Each change writes its event row with the ledger
      line's own `event_id`, marked ledgered and replayed, so it can run
      again.
    - Whatever stops it (a refusal, a missing or damaged ledger, one that
      adds nothing, a flag it cannot read), its error ends with `do not start
      wappie-api`, and it exits non-zero.
-5. **Start the server.**
+5. **Start the server**, with `WS_DELETED_NUMBER_PURGE=hold` when an account
+   was ever closed at the platform or the copy's contract is on:
+   [Restoring with the contract](#restoring-with-the-contract) says when to take
+   it off.
+6. **Recover each number the report has as `LIVE`**, before the date on its
+   line. Only the report says so: no notice is sent. An owner of the workspace the
+   line names recovers it in the console. If the line says to move it again,
+   the person it belongs to then [moves it to
+   Personal](device-personal-transfer.md): until then whoever could read it in
+   the snapshot can again, and the next replay refuses it if it stays. One whose `purge had
+   started` cannot be recovered: only the earlier snapshot has it.
 
-A snapshot taken while a number was deleted keeps its `purge_after`, so the
-janitor still purges it on time. If the host is lost, a deletion made after
-the last off-host copy of the ledger is lost with everything else made after
-it, and its owner has to delete again.
+A snapshot taken while a number was deleted keeps its `purge_after`, or gets
+the later one above from the replay, and the janitor purges it then. If the
+host is lost, what was done after the last off-host copy of the ledger is lost
+with everything else made after it. A deletion: its owner has to delete again.
+A recovery: the number is deleted again, and purged on its date, 7 days
+from the replay at the earliest. So tell every owner to look through their
+deleted numbers within those 7 days, and to recover each one they want: neither
+the report nor anything else can say which had been recovered. One recovered
+after its purge, as only the end of a closing over a restored copy lets happen,
+is `due`, and nobody can recover it here: only the snapshot has it.
 
 ### Rolling back below 0050
 
@@ -1122,7 +1258,10 @@ whatserverd contract settings off|read [--platform-told]
 whatserverd contract settings status [--check]
 whatserverd contract apply -dry-run [-sub S]
 whatserverd contract ask [-wait 2m]
-whatserverd contract holds [-all]
+whatserverd contract holds [-all] [-sub S]
+whatserverd contract closings [-all] [-check-rollback]
+whatserverd contract closings show S
+whatserverd contract snapshot WORKSPACE
 ```
 
 Run them as the server's user, with the socket's group and its
@@ -1174,6 +1313,11 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
 - `contract holds`, `member`, `account`, `team` and `services` are what an
   operator does by hand; those that write take `-by NAME` and work with the
   server stopped, but for `holds release` ([by hand](contract.md#by-hand)).
+- `contract closings` lists the closed accounts that Wappie still holds
+  something of, and `closings approve`, which alone lets their numbers, their
+  personal workspace and the account be deleted, `cancel` and `restart` are an
+  operator's too; `contract snapshot` has the server send one workspace's
+  access snapshot at once ([closing an account](contract.md#closing-an-account)).
 
 `whatserverd contract-secret seal|promote|unpromote|drop|reset|capabilities`
 is root's, at the owner's prompt only, and reads no `.env` and no database
@@ -1280,7 +1424,10 @@ before the switch comes back at `observe`, where nothing is applied. A start
 says so with an ERROR when `WS_CONTRACT_EXPECTED_MODE` is set. In this order,
 between the replay and the first request:
 
-1. nginx stays closed.
+1. nginx stays closed, and `WS_DELETED_NUMBER_PURGE=hold` is set before the
+   start, whatever the mode: the copy may hold a closing that was cancelled
+   since, or an approval that was. No number is purged and nobody is forgotten
+   while it is set.
 2. Start `whatserverd` normally, never `-maintenance`: only the leader asks
    and applies.
 3. `whatserverd contract ask`, until it exits `0`.
@@ -1295,12 +1442,46 @@ between the replay and the first request:
    `account_suspended`, `sessions_ended` or `credentials_stopped` line
    remains.
 5. `whatserverd contract status --check`, then open nginx.
+6. Before the purges are on again, compare `whatserverd contract closings` and
+   `whatserverd devices list-deleted` with what was so before the restore. An
+   approval in the copy may have been cancelled since: the replay takes back
+   those of every open closing, and with no replay `whatserverd contract closings
+   restart S -by NAME` does it for one.
+   [Cancel](contract.md#closing-an-account) each closing that had been
+   cancelled, and approve again only what the owner says yes to again. The
+   copy may also have as `cancelled` a closing that had begun again since:
+   `closings` then lists its numbers as held with no closing, and `whatserverd
+   contract closings restart S -by NAME` takes it up again, or `cancel` gives
+   them back. Only
+   then take `WS_DELETED_NUMBER_PURGE=hold` off, and restart.
 
 A restore of the platform's database is the platform's: Wappie sees its new
 generation, or `gone`, and subscribes everyone again by itself. If a
 rotation happened after the platform's backup, Wappie holds a secret the
 platform no longer has: `contract check` exits `3`, and the owner
 reinstalls it (`contract-secret reset`, then the install).
+
+### Rolling back with a closing open
+
+A binary from before `whatserverd contract closings` may run on the same
+schema, but its janitor knows no approval: it purges a number on its date, at
+`observe` too. So before going back, with the binary that is live:
+
+1. `whatserverd contract closings -check-rollback` must exit `0`. When it
+   exits `3`, finish or [cancel](contract.md#closing-an-account) each closing
+   it names. A cancelled one is only warned about: the older binary disables
+   the account again with its next document, and deletes nothing. It also exits
+   `0` with a line for each open closing with numbers the person had deleted
+   before: this release holds them back, and the older one purges them on their
+   own dates, at once if past, with no approval. To keep them set
+   `WS_DELETED_NUMBER_PURGE=hold` for the older release too. And with a line
+   for each open closing with numbers not logged out of WhatsApp yet: the older
+   release logs them out in its first hourly pass, with no approval, and
+   `WS_DELETED_NUMBER_PURGE=hold` does not stop that. No message is lost, but a
+   later cancel gives those numbers back to be linked again. If the closing may
+   still be undone, cancel it before going back.
+2. In an emergency set `WS_DELETED_NUMBER_PURGE=hold` first, which stops the
+   older janitor, and not its `devices purge-deleted`.
 
 ### Rolling back below 0058
 

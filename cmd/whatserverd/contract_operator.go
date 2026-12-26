@@ -60,14 +60,20 @@ func age(now time.Time, t *time.Time) string {
 	return fmt.Sprintf("%ds ago", int(d.Seconds()))
 }
 
-// holdsArgs is contract holds [-all] | told H | lift H | release H.
+// holdsArgs is contract holds [-all] [-sub S] | told H | lift H | release H.
 func holdsArgs(args []string) (contractRun, error) {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		var all *bool
-		if err := operatorArgs("holds", args, func(fs *flag.FlagSet) { all = fs.Bool("all", false, "the ended holds too") }); err != nil {
+		var sub *uuid.UUID
+		if err := operatorArgs("holds", args, func(fs *flag.FlagSet) {
+			all = fs.Bool("all", false, "the ended holds too")
+			sub = idFlag(fs, "sub", "one person's only")
+		}); err != nil {
 			return nil, err
 		}
-		return bounded(func(ctx context.Context, c *store.Contract, out io.Writer) error { return listHolds(ctx, c, *all, out) }), nil
+		return bounded(func(ctx context.Context, c *store.Contract, out io.Writer) error {
+			return listHolds(ctx, c, *sub, *all, out)
+		}), nil
 	}
 	name := "holds " + args[0]
 	if !slices.Contains([]string{"told", "lift", "release"}, args[0]) {
@@ -112,11 +118,21 @@ func holdsArgs(args []string) (contractRun, error) {
 
 // listHolds prints the open holds, or all of them, the oldest first, each
 // with its numbers, and after them what the documents cannot tell of an open
-// one.
-func listHolds(ctx context.Context, c *store.Contract, all bool, out io.Writer) error {
+// one. With sub they are that person's alone, and that there is no open one
+// is said, with the mode when it is one that holds nothing.
+func listHolds(ctx context.Context, c *store.Contract, sub uuid.UUID, all bool, out io.Writer) error {
 	holds, err := c.Holds(ctx, !all)
 	if err != nil {
 		return err
+	}
+	mode := store.ContractEnforce
+	if sub != uuid.Nil {
+		holds = slices.DeleteFunc(holds, func(h store.Hold) bool { return h.Sub != sub })
+		state, err := c.State(ctx)
+		if err != nil {
+			return err
+		}
+		mode = state.Mode
 	}
 	subs := make([]uuid.UUID, 0, len(holds)+1)
 	for _, h := range holds {
@@ -161,6 +177,11 @@ func listHolds(ctx context.Context, c *store.Contract, all bool, out io.Writer) 
 	}
 	if open {
 		w.f("%s", mailer.HoldRemovedAnyway)
+	} else if sub != uuid.Nil {
+		w.f("no open hold for sub %s", sub)
+	}
+	if mode != store.ContractEnforce {
+		w.f("the mode is %s: no document is applied, so none holds a removal", mode)
 	}
 	return w.err
 }
@@ -297,7 +318,14 @@ func releaseHold(ctx context.Context, c *store.Contract, id uuid.UUID, unreadabl
 	case err != nil:
 		return err
 	case !came:
-		return refusal(name, store.ErrHoldNoAnswer, holdRefusals)
+		// Long after a closing the platform answers not_found for ever.
+		outlived, err := c.HoldOutlived(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !outlived {
+			return refusal(name, store.ErrHoldNoAnswer, holdRefusals)
+		}
 	case !answer.Agrees:
 		return refusal(name, store.ErrHoldListed, holdRefusals)
 	}
@@ -432,6 +460,7 @@ func accountArgs(args []string) (contractRun, error) {
 		}
 		if err != nil {
 			return refusal("account lift", err, map[error]string{store.ErrNotFound: "no such person",
+				store.ErrClosingOpen:    "their account is closing; contract closings cancel " + sub.String() + " undoes that",
 				store.ErrStillSuspended: "the platform's document still says disabled or closed; go back to observe, or ask the platform"})
 		}
 		w.f("lifted: account sub=%s is active", sub)
@@ -560,7 +589,11 @@ func listServices(ctx context.Context, c *store.Contract, out io.Writer) error {
 		if k.CanEnd {
 			state = "a person holds every key it keeps, by their rows"
 		}
-		w.f("kept workspace=%s user=%s sub=%s kept=%s numbers=%d %s", k.Workspace, k.User, k.Sub, age(now, &k.KeptAt), len(k.Numbers), state)
+		sub := k.Sub.String()
+		if k.Sub == uuid.Nil {
+			sub = "forgotten"
+		}
+		w.f("kept workspace=%s user=%s sub=%s kept=%s numbers=%d %s", k.Workspace, k.User, sub, age(now, &k.KeptAt), len(k.Numbers), state)
 	}
 	for _, u := range unknown {
 		w.f("inviter_unknown workspace=%s user=%s keys=%d", u.Workspace, u.User, u.Keys)

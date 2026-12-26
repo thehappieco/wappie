@@ -856,7 +856,8 @@ func deletePrivacyTokensTx(ctx context.Context, tx pgx.Tx, jid string) error {
 // must also still be that registration, and the session store must still
 // hold exactly that session: a phone linked again under the same JID has
 // another registration id and is never logged out. Neither is a number that
-// waits for its account's closing (closing_gate.go).
+// waits for its account's closing (closing_gate.go), or that is held back
+// with none recorded, as a restore leaves it.
 func (d *Devices) StillExcluded(ctx context.Context, tenant, device uuid.UUID, deletedAt time.Time, reg *int64) (bool, error) {
 	var still bool
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
@@ -864,7 +865,7 @@ func (d *Devices) StillExcluded(ctx context.Context, tenant, device uuid.UUID, d
 			var jid *string
 			err := tx.QueryRow(ctx, `SELECT wa_leftover->>'jid' FROM devices WHERE id = $1 AND deleted_at = $2
 				AND ($3::bigint IS NULL OR (wa_leftover->>'registration_id')::bigint = $3)
-				AND NOT `+closingWaitsSQL("devices.tenant_id"), device, deletedAt, reg).Scan(&jid)
+				AND purge_after <> `+closingHoldSQL+` AND NOT `+closingWaitsSQL("devices.tenant_id"), device, deletedAt, reg).Scan(&jid)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
@@ -903,10 +904,19 @@ const MaxUnlinkAttempts = 3
 var leftoverSQL = `(wa_leftover IS NOT NULL AND status <> 'logged_out'
 	AND coalesce((wa_leftover->>'attempts')::int, 0) < ` + strconv.Itoa(MaxUnlinkAttempts) + `)`
 
+// logoutFirstKey in wa_leftover marks a number an operator or an owner took
+// off the hold date where no closing gates it: no logout was ever tried of
+// one held back, so its purge waits for it as a closing's does (leftoverSQL).
+const logoutFirstKey = "logout_first"
+
+// logoutFirstSQL is wa_leftover with that mark, null for no session.
+const logoutFirstSQL = `wa_leftover || '{"` + logoutFirstKey + `": true}'`
+
 // LeftoverSessions is the excluded numbers of a workspace whose session may
 // have survived the deletion, for the janitor's retry: not logged out, fewer
 // than MaxUnlinkAttempts attempts, and no purge started. None while the
-// closing of its person's account does not let its numbers go.
+// closing of its person's account does not let its numbers go, nor one held
+// back with no closing recorded.
 func (d *Devices) LeftoverSessions(ctx context.Context, tenant uuid.UUID) ([]Leftover, error) {
 	var out []Leftover
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
@@ -914,7 +924,7 @@ func (d *Devices) LeftoverSessions(ctx context.Context, tenant uuid.UUID) ([]Lef
 			rows, err := tx.Query(ctx, `SELECT id, deleted_at, wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint,
 				coalesce((wa_leftover->>'attempts')::int, 0)
 				FROM devices WHERE deleted_at IS NOT NULL AND purge_started_at IS NULL AND `+leftoverSQL+`
-				  AND NOT `+closingWaitsSQL("devices.tenant_id")+`
+				  AND purge_after <> `+closingHoldSQL+` AND NOT `+closingWaitsSQL("devices.tenant_id")+`
 				ORDER BY deleted_at, id`)
 			if err != nil {
 				return err

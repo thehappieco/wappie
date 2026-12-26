@@ -62,6 +62,31 @@ func TestPurgesWaitForTheClosing(t *testing.T) {
 	}
 }
 
+// A closing's number that a restore left held in a team: -now says that the
+// phone is logged out first, and the next pass does it and purges the number.
+func TestNowLogsAHeldNumberOutFirst(t *testing.T) {
+	unlinker := &fakeSessionUnlinker{}
+	w := newJanitorWorld(t, unlinker)
+	unlinker.pool = w.pool
+	ctx := context.Background()
+	device, _ := w.deleted(t, 7)
+	execSQL(t, w.pool, `ALTER TABLE devices DISABLE ROW LEVEL SECURITY`)
+	execSQL(t, w.pool, `UPDATE devices SET purge_after = $1, deleted_by = NULL WHERE deleted_at IS NOT NULL`, store.ClosingHoldDate)
+	execSQL(t, w.pool, `ALTER TABLE devices ENABLE ROW LEVEL SECURITY; ALTER TABLE devices FORCE ROW LEVEL SECURITY`)
+	w.app.storage = store.NewStorage(w.pool)
+	w.app.maintainOnce(ctx, 30*24*time.Hour, &bucket{})
+	var out bytes.Buffer
+	for n, want := range []string{"logged out of WhatsApp first", "waits for its WhatsApp logout"} {
+		if err := purgeDeleted(ctx, w.app, &bucket{}, "", device.String(), true, &out); err == nil || !strings.Contains(err.Error(), want) || unlinker.logouts != 0 {
+			t.Fatalf("-now, %d: %v, %d logouts\n%s", n, err, unlinker.logouts, out.String())
+		}
+	}
+	w.app.maintainOnce(ctx, 30*24*time.Hour, &bucket{})
+	if listed, err := w.devices.ListAllDeleted(ctx, w.tenant); err != nil || len(listed) != 0 || unlinker.logouts != 1 {
+		t.Fatalf("after the pass: %+v %v, %d logouts", listed, err, unlinker.logouts)
+	}
+}
+
 // With the closing approved and the date passed, a pass tries the logout
 // first and purges only once it is done, or after the last attempt.
 func TestJanitorLogsOutBeforeAClosingsPurge(t *testing.T) {

@@ -215,8 +215,15 @@ func (m *Members) applySteps(ctx context.Context, sub uuid.UUID, tried map[uuid.
 
 // applied acts on a committed result: it ends the relinks of who lost a
 // membership, wakes this process's sockets when it changed anything, then
-// has the readers of the connections it ended told.
+// has the readers of the connections it ended told. The numbers that came
+// back with the end of a closing go to the deletion ledger at once, or a
+// restore would delete them again.
 func (m *Members) applied(ctx context.Context, res store.ApplyResult) {
+	for _, a := range res.Actions {
+		if a.Kind == store.ApplyClosingEnded && a.Workspace != uuid.Nil && m.Ledger != nil {
+			m.Ledger(context.WithoutCancel(ctx), a.Workspace)
+		}
+	}
 	if m.Relinks != nil {
 		for _, l := range res.Losses {
 			for _, device := range l.Relinks {

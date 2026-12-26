@@ -150,7 +150,10 @@ type PurgeOptions struct {
 	// Now purges an excluded number whatever its date: an operator's
 	// --now. Its purge_after becomes the purge's start, so its record
 	// says it was purged early. The closing of an account still holds its
-	// numbers back.
+	// numbers back. One held back that no closing gates (a replay left it in
+	// a team) has had no logout tried: while its WhatsApp session is there,
+	// Now makes it due and answers ErrLogoutWaits with Dated, and the
+	// janitor logs it out and purges it.
 	Now bool
 	// Batch is the most rows one batch deletes from one table; zero is 2000.
 	Batch int
@@ -172,6 +175,9 @@ type PurgeResult struct {
 	Done, Final bool
 	Batches     int
 	Rows        map[string]int64
+	// Dated is a number held back that this call made due and did not purge:
+	// its logout comes first.
+	Dated bool
 	// SessionRemoved is the leftover WhatsApp session the start removed.
 	SessionRemoved bool
 	// Objects released by the batches: deleted, failed (left in
@@ -243,13 +249,13 @@ func PurgeDevice(ctx context.Context, pool *pgxpool.Pool, tenant, device uuid.UU
 			return err
 		}
 		return withQuarantine(txCtx, tx, func() error {
-			var due, started, held, logout bool
+			var due, started, held, untried, logout bool
 			var jid *string
 			var reg *int64
 			err := tx.QueryRow(txCtx, `SELECT purge_after <= clock_timestamp(), purge_started_at IS NOT NULL, purge_after = `+closingHoldSQL+`,
-				`+leftoverSQL+` AND `+closingOpenSQL("devices.tenant_id")+`,
+				`+leftoverSQL+`, `+leftoverSQL+` AND (`+closingOpenSQL("devices.tenant_id")+` OR wa_leftover ? '`+logoutFirstKey+`'),
 				wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint
-				FROM devices WHERE id = $1 AND deleted_at IS NOT NULL FOR UPDATE`, device).Scan(&due, &started, &held, &logout, &jid, &reg)
+				FROM devices WHERE id = $1 AND deleted_at IS NOT NULL FOR UPDATE`, device).Scan(&due, &started, &held, &untried, &logout, &jid, &reg)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -260,21 +266,30 @@ func PurgeDevice(ctx context.Context, pool *pgxpool.Pool, tenant, device uuid.UU
 				return err
 			}
 			// Held back by a closing with no record here: a restored copy, or
-			// an older release that dropped it.
+			// an older release that dropped it. In a team, where a replay left
+			// it, no closing ever comes to it: an operator's -now is its end.
 			if held && !started {
-				active, err := personalOwnerActiveTx(txCtx, tx, tenant)
+				closed, err := personalOwnerClosedTx(txCtx, tx, tenant)
 				if err != nil {
 					return err
 				}
-				if !active {
+				if closed {
 					return ErrClosingWaits
 				}
+				logout = untried
 			}
 			// The phone of a closed account is never left with Wappie linked
-			// for want of one more attempt.
+			// for want of one more attempt, nor that of a number held back.
 			if logout {
 				present, err := sessionExistsTx(txCtx, tx, *jid, reg)
 				if err != nil {
+					return err
+				}
+				if present && held && !started {
+					// Off the hold date, the janitor tries its logout, and
+					// then purges it.
+					out.Dated = true
+					_, err := tx.Exec(txCtx, `UPDATE devices SET purge_after = clock_timestamp(), wa_leftover = `+logoutFirstSQL+` WHERE id = $1`, device)
 					return err
 				}
 				if present {
@@ -315,6 +330,9 @@ func PurgeDevice(ctx context.Context, pool *pgxpool.Pool, tenant, device uuid.UU
 			return deletePrivacyTokensTx(txCtx, tx, *jid)
 		})
 	})
+	if err == nil && out.Dated {
+		err = ErrLogoutWaits
+	}
 	if err != nil || out.Busy {
 		return out, err
 	}
@@ -436,6 +454,12 @@ func PurgeDevice(ctx context.Context, pool *pgxpool.Pool, tenant, device uuid.UU
 			}); err != nil {
 				return err
 			}
+			// A replay wrote it already, with the time of the purge before the
+			// restore: goneNumbersSQL needs this one's.
+			if _, err := tx.Exec(txCtx, `UPDATE item_events SET replayed_at = $3 WHERE tenant_id = $1 AND dedupe_key = $2 AND replayed_at IS NOT NULL`,
+				tenant, dedupeKey(eventPurged, device, deletedAt), at); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(txCtx, `DELETE FROM devices WHERE id = $1`, device); err != nil {
 				return fmt.Errorf("store: purge the number's row: %w", err)
 			}
@@ -463,13 +487,13 @@ func purgeGoesOnTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, due bool) e
 	return nil
 }
 
-// personalOwnerActiveTx reports whether tenant is the personal workspace of
-// a person whose account is active.
-func personalOwnerActiveTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) (bool, error) {
-	var active bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tenants t JOIN users u ON u.id = t.personal_owner_id
-		WHERE t.id = $1 AND u.status = 'active')`, tenant).Scan(&active)
-	return active, err
+// personalOwnerClosedTx reports whether tenant is the personal workspace of
+// a person whose account is not active.
+func personalOwnerClosedTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) (bool, error) {
+	var closed bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tenants t LEFT JOIN users u ON u.id = t.personal_owner_id
+		WHERE t.id = $1 AND t.personal_owner_id IS NOT NULL AND u.status IS DISTINCT FROM 'active')`, tenant).Scan(&closed)
+	return closed, err
 }
 
 // scrubFormerWorkspacesTx nulls the label and hint of the number's event

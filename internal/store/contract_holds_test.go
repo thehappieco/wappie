@@ -547,7 +547,7 @@ func TestHoldOfACancelledClosing(t *testing.T) {
 			if open := w.open(t); len(open) != 1 {
 				t.Fatalf("the holds: %+v", open)
 			}
-			w.exec(t, `UPDATE contract_closings SET canceled_at = clock_timestamp(), canceled_by = 'Operador'`)
+			w.cancels(t, w.p)
 			w.settle(t, "")
 			for _, a := range w.plan(t).Actions {
 				if a.Kind == store.ApplyHoldSavedKeys || a.Kind == store.ApplyHoldGone {

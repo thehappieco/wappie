@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -363,7 +364,8 @@ func TestClosingAtObserveKeepsItsClock(t *testing.T) {
 	}
 	w.excludes(t, p, device)
 	w.confirms(t, p)
-	w.exec(t, `UPDATE contract_closings SET approved_at = clock_timestamp(), approved_by = 'Operador'`)
+	w.exec(t, `UPDATE contract_closings c SET approved_at = clock_timestamp(), approved_by = 'Operador', seen_at = a.applied_at FROM contract_accounts a WHERE a.sub = c.sub`)
+	w.exec(t, `UPDATE contract_accounts SET answer_at = applied_at`)
 	w.exec(t, `UPDATE contract_state SET published_through = clock_timestamp()`)
 	w.moveDates(t, p, "-1 minute")
 	w.purgeRefused(t, "only the answer that brought it", p, device, store.ErrClosingWaits)
@@ -448,7 +450,7 @@ func TestApprovalDiesWithItsClosing(t *testing.T) {
 			w.excludes(t, p, device)
 			w.approves(t, p)
 			w.closes(t, other)
-			w.exec(t, `UPDATE contract_closings SET canceled_at = clock_timestamp(), canceled_by = 'Operador' WHERE sub = $1`, other.sub)
+			w.cancels(t, other)
 			was, _ := w.closing(t, p)
 			c.do(t, w, p, active)
 			got, found := w.closing(t, p)
@@ -464,7 +466,7 @@ func TestApprovalDiesWithItsClosing(t *testing.T) {
 			q := w.person(t)
 			active = w.put(t, q, docSpec{})
 			w.closes(t, q)
-			w.exec(t, `UPDATE contract_closings SET canceled_at = clock_timestamp(), canceled_by = 'Operador' WHERE sub = $1`, q.sub)
+			w.cancels(t, q)
 			c.do(t, w, q, active)
 			if got, found := w.closing(t, q); !found || got.canceled != c.cancel {
 				t.Fatalf("the cancelled closing: %+v %v", got, found)
@@ -493,7 +495,7 @@ func TestCancelledClosingIsNotApplied(t *testing.T) {
 	p, owner := w.person(t), w.person(t)
 	device := w.number(t, p.personal)
 	w.closes(t, p)
-	w.exec(t, `UPDATE contract_closings SET canceled_at = clock_timestamp(), canceled_by = 'Operador' WHERE sub = $1`, p.sub)
+	w.cancels(t, p)
 	w.enabled(t, p, true)
 	team := w.team(t, "Piloto", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""})
 	s := w.session(t, p.user, p.personal, w.at(t, "0 seconds"), uuid.Nil)
@@ -601,20 +603,23 @@ func TestClosingKeepsAStaleRecordWithNumbers(t *testing.T) {
 	}
 }
 
-// A copy of the database from before the closing, with the ledger replayed
-// over it: the numbers are deleted again, by nobody, and an active document
-// brings each back.
-func TestRestoreThenActive(t *testing.T) {
-	w := newApplyWorld(t)
+// restored replays p's deletions over a copy of the database from before
+// them, and before the closing.
+func (w *applyWorld) restored(t *testing.T, p applyPerson) {
+	t.Helper()
 	ctx := context.Background()
-	p := w.person(t)
-	device := w.number(t, p.personal)
-	w.closes(t, p)
-	w.excludes(t, p, device)
 	path := filepath.Join(t.TempDir(), "deletion-ledger.jsonl")
 	if _, err := store.ExportLedger(ctx, w.pool, p.personal, &ledger.File{Path: path}); err != nil {
 		t.Fatal(err)
 	}
+	w.replayedOver(t, p, readLedger(t, path))
+}
+
+// replayedOver puts p's workspace back to a copy from before any deletion
+// and any closing, and replays lines over it.
+func (w *applyWorld) replayedOver(t *testing.T, p applyPerson, lines []ledger.Line) store.ReplayReport {
+	t.Helper()
+	ctx := context.Background()
 	w.in(t, p.personal, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE devices SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL, wa_leftover = NULL, paused = false, pause_cause = NULL`); err != nil {
 			return err
@@ -624,14 +629,127 @@ func TestRestoreThenActive(t *testing.T) {
 	})
 	w.exec(t, `DELETE FROM contract_closings`)
 	w.exec(t, `DELETE FROM contract_accounts`)
-	if _, err := store.ReplayLedger(ctx, w.pool, readLedger(t, path), store.ReplayOptions{SnapshotTime: w.at(t, "-1 day")}); err != nil {
-		t.Fatal(err)
+	r, err := store.ReplayLedger(ctx, w.pool, lines, store.ReplayOptions{SnapshotTime: w.at(t, "-1 day")})
+	if err != nil {
+		t.Fatalf("the replay: %v\n%s", err, r)
 	}
+	return r
+}
+
+// Restored so, the numbers are deleted again, by nobody, and an active
+// document brings each back.
+func TestRestoreThenActive(t *testing.T) {
+	w := newApplyWorld(t)
+	p := w.person(t)
+	device := w.number(t, p.personal)
+	w.closes(t, p)
+	w.excludes(t, p, device)
+	w.restored(t, p)
 	w.closes(t, p)
 	w.purgeRefused(t, "closed again", p, device, store.ErrClosingWaits)
 	at := w.at(t, "0 seconds")
 	w.put(t, p, docSpec{disabled: &at})
 	if r := w.apply(t, p); r.Held != "" || !w.live(t, p, device) {
 		t.Fatalf("then active: %v held %q, the number live %v", kinds(r), r.Held, w.live(t, p, device))
+	}
+}
+
+// Restored so, the numbers are held back before any closing is recorded, and
+// its cancel brings each back.
+func TestRestoreThenCancel(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p := w.person(t)
+	replayed, live := w.number(t, p.personal), w.number(t, p.personal)
+	w.closes(t, p)
+	w.excludes(t, p, replayed)
+	w.restored(t, p)
+	w.closes(t, p)
+	w.answers(t, p)
+	if at := w.purgeAfter(t, p, replayed); !at.Equal(store.ClosingHoldDate) {
+		t.Fatalf("the replayed number goes on %s", at)
+	}
+	if r, err := w.c.ExcludeClosingNumber(ctx, p.sub); err != nil || r.Number == nil || r.Number.DeviceID != live {
+		t.Fatalf("the next number: %+v %v", r, err)
+	}
+	if at := w.purgeAfter(t, p, replayed); !at.Equal(store.ClosingHoldDate) {
+		t.Fatalf("the replayed number goes on %s", at)
+	}
+	if _, err := w.c.CancelClosing(ctx, p.sub, "ana", false); err != nil || !w.live(t, p, replayed) || !w.live(t, p, live) {
+		t.Fatalf("the cancel: %v", err)
+	}
+}
+
+// A replay takes back the confirmation and the approval of every open
+// closing the copy holds: one may have been cancelled since. A dry run does
+// not, and an emptied account the platform no longer knows keeps its own.
+func TestReplayTakesApprovalsBack(t *testing.T) {
+	ctx := context.Background()
+	w, _, _ := scrubbed(t, nil)
+	w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - interval '14 months'`)
+	p, team := w.person(t), w.person(t)
+	w.number(t, p.personal)
+	w.waits(t, p, "0 days")
+	w.approved(t, p, false)
+	device := w.number(t, team.personal)
+	w.deletes(t, team, device)
+	lines := readLedger(t, w.settles(t))
+	snapshot := w.at(t, "-1 day")
+	replay := func(dry bool) {
+		t.Helper()
+		r, err := store.ReplayLedger(ctx, w.pool, lines, store.ReplayOptions{SnapshotTime: snapshot, LedgerAddsNothing: true, DryRun: dry})
+		if err != nil || r.Doubted != 1 || !strings.Contains(r.String(), "1 open ones need a new confirmation and a new approval") {
+			t.Fatalf("dry %v: %v\n%s", dry, err, r)
+		}
+	}
+	replay(true)
+	if c, _ := w.closing(t, p); !c.approved {
+		t.Fatal("a dry run took the approval back")
+	}
+	replay(false)
+	if c, _ := w.closing(t, p); c.approved || c.confirmed {
+		t.Fatalf("the approval stands: %+v", c)
+	}
+	if c, _ := w.closing(t, w.p); !c.approved {
+		t.Fatalf("the emptied one, 14 months old: %+v", c)
+	}
+	w.exec(t, `UPDATE contract_closings SET seen_at = clock_timestamp() - interval '12 months' WHERE sub = $1`, w.p.sub)
+	replay(false)
+	if c, _ := w.closing(t, w.p); c.approved {
+		t.Fatalf("the emptied one, 12 months old: %+v", c)
+	}
+}
+
+// With no closing recorded, what a replay held back is neither due nor
+// logged out, however old its deletion.
+func TestReplayedNumberIsNeitherDueNorLoggedOut(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p := w.person(t)
+	sessionStore(t, w.pool)
+	device := w.number(t, p.personal)
+	w.linked(t, p.personal, device, 7)
+	w.closes(t, p)
+	q := w.excludes(t, p, device)
+	w.exec(t, `DELETE FROM contract_closings`)
+	devices := store.NewDevices(w.pool)
+	if due, total, waiting, err := devices.DueDeletions(ctx, p.personal, 5); err != nil || len(due)+total+waiting != 0 {
+		t.Fatalf("due: %v %d %d %v", due, total, waiting, err)
+	}
+	if left, err := devices.LeftoverSessions(ctx, p.personal); err != nil || len(left) != 0 {
+		t.Fatalf("to log out: %+v %v", left, err)
+	}
+	reg := int64(7)
+	still := func(want bool) {
+		t.Helper()
+		if ok, err := devices.StillExcluded(ctx, p.personal, device, q.DeletedAt, &reg); err != nil || ok != want {
+			t.Fatalf("a logout may go on: %v %v, want %v", ok, err, want)
+		}
+	}
+	still(false)
+	w.moveDates(t, p, "1 day")
+	still(true)
+	if left, err := devices.LeftoverSessions(ctx, p.personal); err != nil || len(left) != 1 {
+		t.Fatalf("on a date: %+v %v", left, err)
 	}
 }

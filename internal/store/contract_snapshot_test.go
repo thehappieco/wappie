@@ -281,6 +281,32 @@ func TestContractSnapshotsDirty(t *testing.T) {
 	}
 }
 
+// An operator's ask counts a snapshot already due, or on its way when they
+// asked, for nothing: the one after it is due at once too.
+func TestSnapshotNowOutlivesOneOnItsWay(t *testing.T) {
+	pool := pgtest.Fresh(t, migrate.Run)
+	ctx := context.Background()
+	c := store.NewContract(pool)
+	ws := recordWorkspace(t, pool, "personal")
+	if _, err := pool.Exec(ctx, `UPDATE contract_workspaces SET snapshot_due_at = clock_timestamp() - interval '1 second'`); err != nil {
+		t.Fatal(err)
+	}
+	sent, ok, err := c.SnapshotNumbered(ctx, ws)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	at, parked, err := c.SnapshotNow(ctx, ws)
+	if err != nil || parked != nil || !at.After(sent.MeasuredAt) {
+		t.Fatalf("asked at %s, measured at %s, parked %v, %v", at, sent.MeasuredAt, parked, err)
+	}
+	if rec, err := c.SnapshotSent(ctx, ws, sent.Seq, sent.MeasuredAt, store.SnapshotAccepted, "", snapshotTimes); err != nil || !rec.Again {
+		t.Fatalf("the one on its way: %+v %v", rec, err)
+	}
+	if next, ok, err := c.NextSnapshot(ctx); err != nil || !ok || !next.Due || !next.DueAt.Equal(at) {
+		t.Fatalf("the next due: %+v %v %v", next, ok, err)
+	}
+}
+
 // 0051's contract_mark_due: a new record, a due time made sooner or due
 // now, and a park released each notify the workspace's id, from whichever
 // process; the sender's own later due times notify nobody.

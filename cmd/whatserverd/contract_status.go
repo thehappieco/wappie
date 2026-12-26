@@ -91,12 +91,12 @@ func contractStatusCommand(args []string, out io.Writer) error {
 		return err
 	}
 	defer closeAll()
-	return contractStatus(ctx, store.NewContract(a.pools.API), a.cfg.Contract, *check, out)
+	return contractStatus(ctx, store.NewContract(a.pools.API), a.cfg.Contract, newClosingTools(a.cfg), *check, out)
 }
 
 // contractStatus prints the contract's state and, with check, its findings,
 // and then returns exit status 1 when there is any.
-func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract, check bool, out io.Writer) error {
+func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract, t closingTools, check bool, out io.Writer) error {
 	st, err := c.Status(ctx)
 	if err != nil {
 		return err
@@ -111,6 +111,7 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	checks, cerr := c.LinkChecks(ctx)
 	terr = errors.Join(terr, cerr)
 	members := readMembers(ctx, c)
+	closings := t.readClosings(ctx, c, st.Now)
 	w := &lines{w: out}
 	s := st.State
 	w.f("mode: %s (since %s)", s.Mode, stamp(s.ModeChangedAt))
@@ -155,6 +156,7 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 		w.f("last error: none")
 	}
 	membersLines(w, st, members)
+	closings.line(w)
 	w.f("platform workspaces: %d", len(st.Workspaces))
 	for _, ws := range st.Workspaces {
 		state := ws.Status
@@ -231,6 +233,7 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	}
 	found := statusFindings(st, cfg, loaded, published, lerr, files)
 	found = append(found, membersFindings(st, members)...)
+	found = append(found, closings.findings(st.Now, st.State.ModeChangedAt)...)
 	if serr != nil {
 		found = append(found, fmt.Sprintf("the settings part's state could not be read: %v", serr))
 	} else {
@@ -438,7 +441,6 @@ func membersLines(w *lines, st store.ContractStatus, m membersStatus) {
 	} else {
 		w.f("suspended by a document: %d accounts, %d teams", m.people.Suspended, st.TeamsSuspended)
 	}
-	w.f("closings seen: %d", st.ClosingsSeen)
 }
 
 // applyWhy is the class a pending apply is named with.

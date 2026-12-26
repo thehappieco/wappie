@@ -220,6 +220,15 @@ type opTeam struct {
 // put stores p's next document, as an answer of the platform.
 func (w *opWorld) put(t *testing.T, p opPerson, status string, disabled *time.Time, teams ...opTeam) {
 	t.Helper()
+	w.next(t, p, status, disabled, teams...)
+	if out := w.answer(t, w.last[p.sub]); out != store.ContractDocStored {
+		t.Fatalf("the document of %s was %s", p.sub, out)
+	}
+}
+
+// next is p's next document at the platform, which has not come yet.
+func (w *opWorld) next(t *testing.T, p opPerson, status string, disabled *time.Time, teams ...opTeam) {
+	t.Helper()
 	w.ver[p.sub]++
 	d := store.ContractDoc{Sub: p.sub, Generation: w.gen, Version: w.ver[p.sub], Status: status, DisabledAt: disabled}
 	raw := []map[string]any{}
@@ -242,9 +251,6 @@ func (w *opWorld) put(t *testing.T, p opPerson, status string, disabled *time.Ti
 		t.Fatal(err)
 	}
 	w.last[p.sub] = d
-	if out := w.answer(t, d); out != store.ContractDocStored {
-		t.Fatalf("the document of %s was %s", p.sub, out)
-	}
 }
 
 func (w *opWorld) answer(t *testing.T, d store.ContractDoc) store.ContractDocOutcome {
@@ -662,7 +668,7 @@ func TestOperatorRefusedOverTheDocument(t *testing.T) {
 	w.apply(t, other)
 	w.refuses(t, words("holds lift %s -by ana", w.hold(t)), "the document still removes them")
 	w.refuses(t, words("account lift -sub %s -by ana", w.owner.sub), "still says disabled or closed")
-	w.refuses(t, words("account lift -sub %s -by ana", other.sub), "still says disabled or closed")
+	w.refuses(t, words("account lift -sub %s -by ana", other.sub), "contract closings cancel "+other.sub.String())
 	w.refuses(t, words("team lift -workspace %s -by ana", w.team), "the platform still says closed")
 }
 
@@ -810,7 +816,9 @@ func TestOperatorEndsAKeptService(t *testing.T) {
 	w.exec(t, w.team, `INSERT INTO device_permissions (tenant_id, device_id, user_id, can_read, can_send, can_manage) VALUES ($1, $2, $3, true, false, false)
 			ON CONFLICT (tenant_id, device_id, user_id) DO UPDATE SET can_read = true, can_send = false, can_manage = false`,
 		w.team, device, w.owner.user)
-	w.does(t, 0, words("services"), "a person holds every key it keeps")
+	// Its person forgotten since, it is kept for nobody.
+	execSQL(t, w.pool, `UPDATE contract_kept_services SET sub = $1`, uuid.Nil)
+	w.does(t, 0, words("services"), "a person holds every key it keeps", "sub=forgotten")
 	w.refuses(t, end, "goes for good", device.String(), "open an old message of each", "-confirmed -by NAME")
 	w.does(t, 0, confirmed, "ended: service account workspace="+w.team.String())
 	if n := w.count(t, w.team, `SELECT (SELECT count(*) FROM device_key_grants WHERE user_id = $1) + (SELECT count(*) FROM workspace_memberships WHERE user_id = $1)`,
@@ -925,6 +933,27 @@ func TestOperatorReleaseWithoutAnAnswer(t *testing.T) {
 		t.Fatalf("the acts: %v", got)
 	}
 	w.refuses(t, release, "this hold ended already")
+}
+
+// TestOperatorReleaseOutlivesTheClosing: over 13 months after a closing the
+// platform answers nothing more, and the release of a hold of its emptied
+// account goes on without it.
+func TestOperatorReleaseOutlivesTheClosing(t *testing.T) {
+	old := releaseAnswerWait
+	t.Cleanup(func() { releaseAnswerWait = old })
+	releaseAnswerWait = 300 * time.Millisecond
+	w, h := removedReader(t)
+	release := words("holds release %s -unreadable 1 -by ana", h)
+	w.exec(t, w.p.user, `DELETE FROM tenants WHERE id = $1`, w.p.user)
+	w.exec(t, w.p.user, `UPDATE users SET email = 'closed-' || id || '@invalid', status = 'disabled' WHERE id = $1`, w.p.user)
+	execSQL(t, w.pool, `UPDATE contract_accounts SET status = 'closed', generation = NULL, version = NULL, answer_at = NULL, answer_version = NULL,
+		answer_agrees = NULL WHERE sub = $1`, w.p.sub)
+	execSQL(t, w.pool, `UPDATE contract_holds SET opened_at = opened_at - interval '14 months'`)
+	execSQL(t, w.pool, `INSERT INTO contract_closings (sub, user_id, seen_at, confirmed_at, purge_due_at, approved_at, approved_by)
+		SELECT $1, $2, at, at, at, at, 'ana' FROM (SELECT clock_timestamp() - interval '12 months' AS at) q`, w.p.sub, w.p.user)
+	w.refuses(t, release, "no fresh answer from the platform; the hold stays")
+	execSQL(t, w.pool, `UPDATE contract_closings SET seen_at = seen_at - interval '32 days'`)
+	w.does(t, 0, release, "released hold "+h.String())
 }
 
 // operatorLines are command lines that write, each by nobody yet.

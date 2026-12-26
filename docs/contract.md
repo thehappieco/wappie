@@ -2070,7 +2070,10 @@ sealed files; never calls the platform. It prints:
   of (the ended ones too), and each open one with why
   ([by hand](#by-hand));
 - the service accounts kept for their keys, the accounts and teams a
-  document suspended, and the closed accounts seen;
+  document suspended;
+- `closings`: how many are open, by [where they stand](#closing-an-account),
+  how many people are forgotten here and still subscribed at the platform,
+  and how many closings were cancelled;
 - each platform workspace: its kind and status, when it was named, the age
   of its last accepted snapshot, its events pending, parked and coalesced,
   and its parks and failing runs;
@@ -2098,7 +2101,8 @@ clean until its bounds pass:
   `result_parked`, `person_invalid`, and the entitlements part's
   `ent_feed_silent`, `ent_reset_loop`, `ent_ack_failing`,
   `ent_enforce_in_e0`, `usage_mismatch`, `usage_invalid`, and slice 19's
-  `trial_key`, `event_record`, and the apply's `apply_failed`;
+  `trial_key`, `event_record`, the apply's `apply_failed`, and the closings'
+  `closing_contradicted`, `closing_refused` and `closing_look`;
 - `the mode is <mode>, and WS_CONTRACT_EXPECTED_MODE says <mode>`, at once,
   when the database's mode is the lower: a restored copy from before a
   switch, or a way back that `WS_CONTRACT_EXPECTED_MODE` was not told of;
@@ -2117,6 +2121,24 @@ clean until its bounds pass:
     a line and no finding: that state may last;
   - `the memberships' state could not be read: …`: the rest of the report
     goes on;
+- the [closings](#closing-an-account)', at once unless said, their days
+  counted from when each was first seen:
+  - `N closings wait for approval, the first of their 30 days ends …`;
+  - `closing S is not confirmed since …`, at enforce past 10 minutes;
+  - `closing S is approved and not finished since … (<blockers>)`, 2 hours
+    past its date, with what stops it, the bucket looked at too;
+  - `closing S is past its 30 days`;
+  - `N closings are open and the mode is observe: nothing goes on`;
+  - `the stored document of S says closed and no closing is recorded`: at
+    enforce past 10 minutes, for the next pass records it;
+  - `closing S was cancelled and the platform still says closed`, past 24
+    hours: `closings restart` takes it up again, or the platform sends the
+    account as active;
+  - `closing S is forgotten here and not unsubscribed since …`, past an
+    hour;
+  - `N numbers are held with no closing`: `contract closings` lists them;
+  - `a closing is open and its alerts are off: …`, with why;
+  - `the closings could not be read: …`: the rest of the report goes on;
 - the memberships', at enforce only, each time counted from the later of its
   own and the switch:
   - `N documents not applied, the oldest stored … (<why>)`, past 10 minutes;
@@ -2272,7 +2294,19 @@ operator disable stands", "contract apply: failed; it is tried again" and
 sweep or the pass itself (`what`) that failed for 10 minutes. Another ERROR,
 not recorded, comes at each pass until an operator looks: "contract apply: an
 open closing names another workspace, with deleted numbers: it is not
-replaced" (`personal_mismatch`). A failure's `class` is `busy`, `timeout`,
+replaced" (`personal_mismatch`). So does "contract closing: the database
+refuses to forget the person; nothing is written" (its `sqlstate`, `table` and
+`constraint`; `closing_refused`, recorded), once a closing's last step runs.
+The other ERRORs of the closings come once for as long as they stay: "contract closing: the platform
+does not say again that the account is closed; nothing goes on"
+(`closing_contradicted`, recorded) and "contract closing: the look for the
+person in every workspace took too long; they are not forgotten"
+(`closing_look`, recorded). The two recorded of a last step are recorded again
+every 12 hours while they stay. Every other
+step that does not go on is WARN "contract closing: a step does not go on; it
+is tried again", once too: its `class` is one of a failure's, or `files` (the
+bucket could not be read), `unsettled`, `mismatch`, `active` or
+`numbers_left`. A failure's `class` is `busy`, `timeout`,
 `sqlstate_` and the code, or `other`, never its message. A refused sign-in is
 WARN "contract: sign-in refused" (`reason` `account_disabled`,
 `account_closed`, `stale`, `not_applied` or `unread`).
@@ -2281,7 +2315,10 @@ WARN "contract: sign-in refused" (`reason` `account_disabled`,
 rows takes them in one order: `contract_state`, then `contract_accounts`
 by sub and `contract_workspaces` by id, then the workspace (`FOR KEY
 SHARE`, behind a purge's `FOR UPDATE`), then its `item_events` rows in
-`seq` order, with a retry on a deadlock.
+`seq` order, with a retry on a deadlock. The end of a closing takes its
+person's row before any of them, and looks through every workspace with only
+that held: the look grows with the workspaces there are, and no sign-in
+waits for it.
 
 ## What enforce adds
 
@@ -2408,20 +2445,24 @@ operator's command waits 5 seconds for a lock.
   invitation is.
 - **`closed`** suspends the person, takes them out of every team, with
   their saved AI keys there, a [held removal's](#held-removals) too, and
-  records the closing once (`contract_closings`). Nothing else happens to
-  it in this release: their personal workspace, its numbers and saved AI
-  keys, and the person stay. While the record stands, no number of that
+  records the closing once (`contract_closings`). Their personal workspace,
+  its numbers and saved AI keys, and the person go by
+  [a closing's steps](#closing-an-account), and only once an operator
+  approved it. The record of a closing that ended is kept for
+  13 months. While the record stands, no number of that
   workspace is purged, logged out or recovered, one deleted before the
-  closing included, until an operator approves it, which nothing does yet.
+  closing included, until an operator approves it.
   The record's time (`seen_at`) is when the document was stored, at
   `observe` too.
 - **Any other status ends a closing.** A document that is not closed, or an
   answer that says so without replacing the stored one, takes back the
   closing's confirmation and approval as soon as it is stored, in every
-  mode; so does another generation. Applied, a document that is not closed
-  brings back, paused, the numbers the closing had deleted, gives those the
-  person had deleted their 30 days again, at least 7 from then, and deletes
-  the record. A number whose purge had begun cannot come back: what is left
+  mode; so does another generation, but for a person of whom only the account
+  is left, for a [hold](#held-removals), and whose closing is over 90 days
+  old: no copy the platform goes back to is from before it. Applied, a
+  document that is not closed brings back, paused, the numbers the closing
+  had deleted, gives those the person had deleted their 30 days again, at
+  least 7 from then, and deletes the record. A number whose purge had begun cannot come back: what is left
   of it is held, and only an operator's `purge-deleted -device ID -now`, or
   its active owner's [purge at once](devices.md#purging-at-once), goes on
   with it. When a client still holds a number, its phone is linked again as
@@ -2448,8 +2489,9 @@ deleted number's too, that no active person holds with Read. Such a one is
 to get one, and no new number (`contract_kept_services`). It counts in the
 item's `other_backups`, but not for Wappie's own refusals: nobody opens
 anything with it, so the last person beside it is the number's last reader
-(`last_device_reader`). Nothing removes it by itself, and the console
-cannot either: a removal, a disable, a revoked key and any change of its
+(`last_device_reader`). Once the person whose recovery stopped it is
+forgotten, it is kept for nobody (`sub=forgotten`). Nothing removes it by
+itself, and the console cannot either: a removal, a disable, a revoked key and any change of its
 flags answer 409 `service_kept` (`conflict` on the socket). An operator
 ends it, and is refused while a key it keeps has no active person. A row
 that says one has it proves nothing, so a person first opens an old message
@@ -2512,7 +2554,10 @@ A hold ends as:
   them. It needs a confirmed generation (at enforce, a settled one), a signed
   answer of the platform newer than the hold and at most 5 minutes old that
   is the stored document and leaves the person out, and the right count of
-  the numbers that become unreadable. A live number nobody can read any more,
+  the numbers that become unreadable. Over 13 months after the person's
+  closing the platform answers `not_found` for ever: when nothing but the
+  account is left of them, the answer that confirmed the closing stands for a
+  new one. A live number nobody can read any more,
   and whose current key no other open hold keeps, stops, with the cause
   `no_reader`;
 - `gone`: no number's key was left to keep. The pass ends such a hold by
@@ -2522,7 +2567,7 @@ A hold ends as:
 Nothing deletes a held key by itself, but its number's purge: another
 person's row for the key proves nothing. An ended hold's row, ids and
 counts only, is deleted after 13 months. Each command that changed
-something records who ran it (`contract_operator_acts`).
+something records who ran it (`contract_operator_acts`), for 13 months.
 
 ### The dry run: contract apply
 
@@ -2606,7 +2651,7 @@ With the contract off it exits `3`.
 ### By hand
 
 ```
-whatserverd contract holds [-all]
+whatserverd contract holds [-all] [-sub S]
 whatserverd contract holds told H -by NAME
 whatserverd contract holds lift H -by NAME
 whatserverd contract holds release H [-unreadable N -by NAME]
@@ -2632,6 +2677,10 @@ refusal after 5 seconds.
   `unreadable`, `another person can read it` or `also in hold H`. It ends by
   saying that an owner may have confirmed such a removal on Members, which no
   document tells: the platform's activity log shows `member.removed_anyway`.
+  With `-sub` it lists one person's alone, and prints `no open hold for sub
+  S` when none is open, and the mode when it is not `enforce`, where no
+  document is applied and so none holds a removal: what the platform asks
+  before it closes an account.
   **`told`** records that the platform was told.
 - **`holds lift`** gives the person back their place, flags and keys. At
   enforce it is refused unless the document lists them. At `observe`, while
@@ -2640,7 +2689,8 @@ refusal after 5 seconds.
   the person's saved AI keys there. Without `-unreadable` it says which
   numbers nobody will be able to read afterwards, and stops there. With it,
   it asks the platform about the person and waits up to 30 seconds for the
-  answer; with none, or one that lists them, the hold stays.
+  answer; with none, or one that lists them, the hold stays (but for a
+  [closed person](#held-removals) of over 13 months ago).
 - **`member remove`** removes a person from a team as a document would,
   with the same effects, event and hold: for a removal the platform tells
   while the contract is at `observe` or off. At enforce a person with a
@@ -2660,9 +2710,157 @@ refusal after 5 seconds.
   person since the invitation stops the account with the next pass at
   enforce, also one applied before this was said.
 
+### Closing an account
+
+```
+whatserverd contract closings [-all] [-check-rollback]
+whatserverd contract closings show S
+whatserverd contract closings approve S [-numbers N -by NAME [-now]]
+whatserverd contract closings cancel S -by NAME [-partly]
+whatserverd contract closings restart S -by NAME
+whatserverd contract snapshot WORKSPACE
+```
+
+Nothing of a person whose account was closed at the platform is deleted
+before an operator approved it by name. `S` is the person's `sub`. The exit
+statuses are [those above](#by-hand), and every refusal leaves everything as
+it was. Ids, counts and times only: never a name, an address or a phone
+number. They need the database, and `approve` the running server and a new
+answer of the platform too.
+
+At `enforce` the leader takes each closing as far as it goes by itself, one
+step at a time, in a loop of its own that no suspension waits for. Every step
+reads everything again, refuses with nothing written, and is tried again:
+
+1. it asks the platform about the person: at once, every 5 minutes while a
+   step waits for the answer and every 30 minutes otherwise, less often, up to
+   an hour, while no document comes. No step goes on without a signed answer
+   under 5 minutes old that the account is closed, or before the stored
+   document is wholly applied;
+2. it deletes the person's numbers, one by one, each held back: no date
+   purges it. Then the closing is confirmed, and waits for an operator;
+3. once it is approved, the janitor purges the numbers from the closing's
+   date on;
+4. with no number left, it takes what is left of the person out of each other
+   workspace, looks at the bucket, asks the platform one last time, and
+   deletes the personal workspace and the account. A file under the
+   workspace's prefix that no row names, or a bucket that could not be read,
+   keeps them: nothing is ever deleted by its prefix, and an operator decides
+   on such a file. What keeps the person is logged once, and it is tried again
+   after 5 minutes, then less often, up to every 30. While
+   `WS_DELETED_NUMBER_PURGE=hold` this step does not run at all;
+5. the [sweep](#sign-in-the-round-and-the-sweep) unsubscribes them. A late sign-in of theirs is
+   refused and subscribes us to them again, until the next sweep.
+
+An answer that the account is not closed, while the stored document says it
+is, is an ERROR (`closing_contradicted`), and nothing goes on. A maintenance
+start moves no closing, and neither does `observe`.
+
+A closing stands at one of these:
+
+| State | What it is |
+|---|---|
+| `not_recorded` | the stored document says closed and no closing is recorded: at `observe` it stays so, at `enforce` until the next pass |
+| `seen` | the account is disabled; its numbers are not all deleted, or the platform did not say again that it is closed |
+| `waiting` | confirmed, and waiting for an operator: nothing is purged |
+| `approved` | its numbers are purged from the closing's date on |
+| `held` | approved, and nothing is left but the account a [hold](#held-removals) elsewhere needs: its id and keys, disabled, with no name or address |
+| `cancelled` | an operator undid it, and the platform still says closed |
+| `forgotten` | the account and its personal workspace are gone, and the platform still sends us the `sub` |
+| `done` | unsubscribed: only this record is left |
+
+An account emptied so (`only the account is left`) goes back to `seen` when its
+approval no longer counts, as after the platform's new generation, and then
+needs a new one like any other; `approve` says that only the account is left.
+
+- **`closings`** lists them, the first seen first: `closing sub=… user=…
+  workspace=… state=… seen=… numbers=… purged=… purge_due=… days_left=…
+  answered=…`. `numbers` are those deleted and not purged yet, and `purged`
+  those gone whole since the closing was seen. The numbers and the account must
+  be gone 30 days after the
+  closing was first seen, and `days_left` counts to there, `0` once they are
+  over. `on hold: mode observe` follows an open one below `enforce`, where no
+  step goes on; there, a line also says of an open one that `the platform's
+  document no longer says closed`: it ends at `enforce`, or with `cancel`. It
+  leaves out those `done` but with `-all`, and also lists the numbers held
+  back, or half purged, that no open closing explains, with the `sub` to
+  `cancel`, which gives them back. For one in a team, where only a restore's
+  `-leave-excluded` leaves it, it names an owner's recovery and `whatserverd
+  devices purge-deleted -device ID -now`, which logs it out of WhatsApp
+  first. `no closing` when there is nothing.
+- **`closings show`** adds each time, each number with its dates, who
+  deleted it, its WhatsApp logout (`confirmed`, `no session` or `N of 3
+  failed`) and whether its purge began; what each team loses with the person
+  (their saved AI keys, and the assistants they made with those' send and
+  usage records); the numbers of each team that nobody else can read; their
+  open holds; live billing; the files under the workspace's prefix that no
+  row names; and every blocker, what stops the account from going now:
+  `not_allowed` (the approval, its date, the mode or the platform's fresh
+  answer is missing), `numbers_left`, `logout_waits`, `objects_left`,
+  `files_left`, `events_left`, `assistants_left`, `billing_live`, `moving`,
+  `still_member`, `traces_left`, `hold_open` and `purges_held`
+  (`WS_DELETED_NUMBER_PURGE=hold`). `not_allowed` goes by an answer of the last
+  hour, as the purge does; the step itself asks anew. A bucket that could not
+  be read is said, and never taken for an empty one; with none configured the
+  account never goes, and `files_left` says so. Two are met by the leader's
+  last step alone, and shown for a day after it recorded them, while no other
+  ERROR was recorded since: `refused_by_database` and `look_too_long`. With
+  none of these on a closing past its date, `status --check` says `nothing seen
+  here blocks it`: the server's log has why, in its lines `contract closing: …`.
+  A number purged since the closing was seen is listed as `purged whole`.
+- **`closings approve`** without `-numbers` says what goes for good and from
+  when, and stops there (exit `3`). With it, it has the running server ask the
+  platform about the person, waits up to 30 seconds for the answer, and gives
+  each number the closing's date: 28 days after the closing was first seen, or
+  now if that is past or with `-now`. A number the person had deleted before
+  keeps its own date if that is sooner and still to come: each is named with
+  its date, before the approval and after it, and a cancel saves it only until
+  then. One whose own date passed while the closing waited goes on the
+  closing's, never at once, and that date ends with the closing. It is refused with nothing approved
+  when the closing is `not confirmed yet`, when there is `no fresh answer from
+  the platform` or it `now answers something else`, when the generation is not
+  settled, below `enforce`, when it was cancelled, when the numbers are not `N`,
+  and while a subscription, a checkout or a billing event is live in the
+  workspace. The first approver stands: a second approval changes nothing,
+  unless `-now` brings the date nearer. While `WS_DELETED_NUMBER_PURGE=hold` it
+  warns that nothing is purged and nobody forgotten.
+- **`closings cancel`** undoes a closing in any mode, until the name and
+  address are gone: its numbers come back paused, those the person had deleted
+  stay deleted, with their 30 days again and at least 7 from then, and the account is enabled unless an operator had disabled it.
+  What the suspension ended does not come back. Once a number's purge began it
+  is refused, naming each such number, and `-partly` saves the rest: a number
+  half purged [stays so](#suspension-recovery-and-closing). While the
+  platform's document still says closed the person cannot sign in through it,
+  and the record stays, `cancelled`, so that it is not applied again. The
+  numbers that came back are in the [deletion
+  ledger](deployment.md#deleted-numbers-and-the-deletion-ledger) when it
+  returns, or a warning says that it could not be written: run `whatserverd deletions export-ledger` then,
+  before any restore. Of a closing cancelled already it changes nothing, but
+  that numbers still held back, as a restored copy may leave them, come back;
+  `restart` takes that closing up again instead. While the platform says closed and no closing is recorded
+  yet, `cancel` and `restart` say so and change nothing.
+- **`closings restart`** has a cancelled closing, or one approved by
+  mistake, begin again: it is confirmed anew and needs a new approval, and the
+  30 days do not begin again. `contract account lift` is refused for the
+  account of an open closing: cancel it.
+- **`closings -check-rollback`** says whether a closing stops a return to the
+  release before these commands, which asks a number's date alone and purges on
+  it with no approval. It exits `0` with `no closing stops a rollback`, or `3`
+  with each one that does: approved, emptied, or with a number on a date. It
+  also names each open closing with numbers the person had deleted, and stops
+  for none: this release holds them back while the closing is open, and `the
+  older release purges` them on their own dates, at once if past, unless
+  `WS_DELETED_NUMBER_PURGE=hold`. It names too each with numbers not logged out
+  of WhatsApp yet: `the older release logs` them out within the hour, whatever
+  that setting, so a cancel after it gives them back to be linked again.
+- **`contract snapshot`** makes the [access snapshot](#access-snapshots) of
+  one workspace due at once, in place of its backoff, and prints that time:
+  only one measured after it counts, also when one was on its way. The platform
+  asks for it before it closes an account. It is refused for a workspace no
+  document named, a parked one, and with the contract off.
+
 ### Not in this release
 
-- a closed account's confirmation, and the purge of its personal workspace;
 - the reconciliation of the pilot's team and the retirement of the teams no
   document names.
 
@@ -2691,6 +2889,12 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | round | 1 minute | how often a round that is done is asked again |
 | apply every | 1 minute | how often the leader looks for documents not applied, beside what wakes it at once |
 | apply late | 10 minutes | how long one apply may keep failing before its ERROR |
+| closings every | 1 minute | how often the leader looks at the open closings |
+| closing ask | 30 minutes | between two asks about a closing with no step to take |
+| closing step ask | 5 minutes | the same while a step waits for the answer |
+| closing ask backoff | 1 hour | the longest wait after asks about a closing that got no document, each twice the one before |
+| closing end | 5 minutes to 30 minutes | between two tries to delete a person that the same things keep |
+| closing files | 3 minutes | one look at the bucket before a person is deleted |
 | orphan sweep | 1 hour | how often the pass sweeps the orphan service accounts, beside the leader's start |
 | leader retry | 30 seconds | how often a process that does not lead tries the lock |
 | heartbeat | 10 seconds | how often the lock's connection is checked |
@@ -2733,6 +2937,10 @@ Each value below is the code's, and `TestContractDocsMatchTheCode` and
 | ledger | 30 days | a command's ledger row, from its take, never less and never more |
 | ledger trim | 5 minutes | how often the leader trims the ledger (and every process's hourly maintenance) |
 | check apply | 10 minutes | `--check`: a stored document, a part of one or a team's closing not applied at enforce; and how long after a document an older answer still counts as one that crossed it |
+| closing late | 2 hours | `--check`: an approved closing past its date and not finished |
+| check closing | 10 minutes | `--check`: a closed account not recorded, or a closing not confirmed, at enforce |
+| check cancelled | 24 hours | `--check`: a closing cancelled while the platform still says closed |
+| check forgotten | 1 hour | `--check`: a person forgotten here and still subscribed |
 | check commands | 2 minutes | `--check`: the command feed's last page, while settings are read or on |
 | check results | 5 minutes | `--check`: the oldest result not delivered |
 | check taken | 10 minutes | `--check`: the oldest command with no result |

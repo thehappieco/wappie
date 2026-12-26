@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"whatserver2/internal/store"
 )
 
 // TestReadFlagClearedOnlyBySetDevicePermission pins what DS48 rests on (the
@@ -55,7 +57,8 @@ func TestReadFlagClearedOnlyBySetDevicePermission(t *testing.T) {
 				statements = append(statements, statement{file, l.value})
 				namesTable = namesTable || l.value == "device_permissions"
 			}
-			if !namesTable {
+			// A closing's clean names it only as a row that stops it.
+			if !namesTable || strings.HasSuffix(file, "store/contract_forget.go") && store.UserKeysForTest()["device_permissions.user_id"] == "stops" {
 				return nil
 			}
 			for _, l := range lits {

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -173,6 +174,14 @@ func SetApplyLockTimeoutsForTest(t testing.TB, workspace, lock time.Duration) {
 	t.Cleanup(func() { workspaceLockTimeout, applyLockTimeout = was[0], was[1] })
 }
 
+// SetApplyBudgetsForTest sets how long a forgetting's look and an apply may
+// take, until the test ends.
+func SetApplyBudgetsForTest(t testing.TB, look, apply time.Duration) {
+	was := [2]time.Duration{closingLookBudget, applyBudget}
+	closingLookBudget, applyBudget = look, apply
+	t.Cleanup(func() { closingLookBudget, applyBudget = was[0], was[1] })
+}
+
 // ExcludeByClosingForTest deletes a number as the closing of sub's account
 // will.
 func ExcludeByClosingForTest(ctx context.Context, pool *pgxpool.Pool, tenant, device, sub uuid.UUID) (Quarantined, error) {
@@ -201,3 +210,16 @@ func TakeBackForTest(ctx context.Context, pool *pgxpool.Pool, tenant, device, su
 	})
 	return out, err
 }
+
+// UserKeysForTest is userKeys: each foreign key to users, as table.column,
+// with what a closing does with it.
+func UserKeysForTest() map[string]string {
+	out := map[string]string{}
+	for _, k := range userKeys {
+		out[k.table+"."+k.column] = string(k.end)
+	}
+	return out
+}
+
+// ContractRowsForTest is contractRows.
+func ContractRowsForTest() []string { return slices.Clone(contractRows) }

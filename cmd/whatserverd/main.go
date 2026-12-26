@@ -101,12 +101,16 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
                    trial-key init|check --probe|suspend|resume | cloud on|off|status |
                    assistants on|off|status |
                    apply -dry-run [-sub S] | apply -read HEX -by NAME | ask [-wait 2m] |
-                   holds [-all] | holds told|lift H -by NAME | holds release H [-unreadable N -by NAME] |
+                   holds [-all] [-sub S] | holds told|lift H -by NAME |
+                   holds release H [-unreadable N -by NAME] |
                    member remove -workspace W -sub S|-user U -dry-run|-by NAME |
                    account lift|adopt -sub S -by NAME | team lift|adopt -workspace W -by NAME |
                    services | services end -workspace W -user U [-confirmed -by NAME] |
                    services inviter -workspace W -user U -sub S|-none -by NAME |
-                   recovery-notice on|off [-all]|status|closed -sub S
+                   closings [-all] [-check-rollback] | closings show S |
+                   closings approve S [-numbers N -by NAME [-now]] |
+                   closings cancel S -by NAME [-partly] | closings restart S -by NAME |
+                   snapshot WORKSPACE | recovery-notice on|off [-all]|status|closed -sub S
        whatserverd contract-secret seal | promote | unpromote | drop | reset | capabilities ...
 `
 
@@ -383,7 +387,7 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 	// configuration: the socket's acts ask it from the first frame
 	// (startContract gives it its transport).
 	a.members = &membership.Members{Contract: store.NewContract(pools.API), Log: lg, Trial: trialKeyConfig(cfg.Contract),
-		NoApply: maint != nil}
+		NoApply: maint != nil, Ledger: a.exportLedger}
 	if cfg.Deletion.Ledger != "" {
 		a.ledger = &ledger.File{Path: cfg.Deletion.Ledger}
 	}
@@ -906,10 +910,12 @@ func (a *app) begin(ctx context.Context) error {
 	}
 
 	// The operator hears when a number stays offline (docs/deployment.md,
-	// "Number offline alerts") or a removal is held ("Contract hold
-	// alerts"); the log says once whether each is on.
+	// "Number offline alerts"), a removal is held ("Contract hold alerts") or
+	// an account is closing ("Contract closing alerts"); the log says once
+	// whether each is on.
 	a.numberAlerts = numberOfflineAlerts(a.cfg, a.log)
 	a.startHoldAlerts(ctx)
+	a.startClosingAlerts(ctx)
 
 	// And keep trying. One attempt at boot is one too few: a restart overlaps
 	// with the process it replaces, the new one loses the race for the device

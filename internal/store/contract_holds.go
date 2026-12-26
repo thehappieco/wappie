@@ -350,6 +350,22 @@ func alsoHeldSQL(g string) string {
 		WHERE o.device_id = ` + g + `.device_id AND o.epoch = ` + g + `.epoch AND o.hold_id <> ` + g + `.hold_id)`
 }
 
+// heldGiver is who gave each held key. An open hold of the person comes
+// back, or goes, as it was sealed.
+var heldGiver = userKey{"contract_held_grants", "granted_by", keyNull, "tenant_id",
+	`NOT EXISTS (SELECT 1 FROM contract_holds h WHERE h.id = x.hold_id AND h.user_id = $2 AND h.closed_at IS NULL)`}
+
+// heldAloneTx lists the numbers whose key a hold keeps and no person reads.
+// Another open hold on the same key reads nothing either, and counts for
+// nobody. The caller scopes the transaction to the hold's workspace.
+func heldAloneTx(ctx context.Context, tx pgx.Tx, hold uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT g.device_id FROM contract_held_grants g WHERE g.hold_id = $1 AND NOT `+personHoldsSQL("g"), hold)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
 // returnedKeySQL holds for a grant (alias g) whose key one of the holds in
 // the parameter holds keeps with Read, as readmitTx gives them back: a flag
 // row missing is Read (0023).
@@ -407,6 +423,9 @@ type heldAccount struct {
 	doc *applyDoc
 	// recorded: the platform names the workspace.
 	recorded bool
+	// outlived is the answer that confirmed the closing of the hold's
+	// person, once the platform keeps none (outlivedTx); nil otherwise.
+	outlived *closingAnswer
 }
 
 // lockHoldTx takes a hold for a change, in an apply's order: the caller has
@@ -554,7 +573,8 @@ func (h heldAccount) changed(ctx context.Context, tx pgx.Tx) error {
 // refused unless the generation is confirmed (at enforce, its dry run read
 // too), the stored document leaves the person out of the workspace, and the
 // platform's last signed answer, newer than the hold and under
-// HoldAnswerFor old, is that document.
+// HoldAnswerFor old, is that document. The one that confirmed the person's
+// closing will do once the platform keeps none (outlivedTx).
 // unreadable is how many numbers the operator says no person will be able
 // to read afterwards (HoldNumbers); any other count changes nothing. A live
 // number nobody can read any more, and whose current key no other open hold
@@ -567,8 +587,15 @@ func (c *Contract) ReleaseHold(ctx context.Context, id uuid.UUID, by string, unr
 		if err != nil {
 			return err
 		}
+		if h.outlived, err = outlivedTx(ctx, tx, h.Sub); err != nil {
+			return err
+		}
 		if err := h.mayRelease(ctx, tx); err != nil {
 			return err
+		}
+		repeat := closingAnswer{h.acct.generation, h.acct.answerVersion, h.acct.answerAt}
+		if h.outlived != nil {
+			repeat = *h.outlived
 		}
 		numbers, err := holdNumbersTx(ctx, tx, id)
 		if err != nil {
@@ -595,7 +622,7 @@ func (c *Contract) ReleaseHold(ctx context.Context, id uuid.UUID, by string, unr
 		}
 		if out.Hold, err = scanHold(tx.QueryRow(ctx, `UPDATE contract_holds SET closed_at = clock_timestamp(), closed_as = 'released', closed_by = $2,
 			repeat_generation = $3, repeat_version = $4, repeat_at = $5 WHERE id = $1 RETURNING `+holdColumns,
-			id, by, h.acct.generation, h.acct.answerVersion, h.acct.answerAt)); err != nil {
+			id, by, repeat.generation, repeat.version, repeat.at)); err != nil {
 			return err
 		}
 		if err := h.changed(ctx, tx); err != nil {
@@ -611,6 +638,22 @@ func (c *Contract) ReleaseHold(ctx context.Context, id uuid.UUID, by string, unr
 	return out, nil
 }
 
+// HoldOutlived reports whether the platform can answer no more about a
+// hold's person, whose closing is done but for the hold: ReleaseHold then
+// needs no new answer.
+func (c *Contract) HoldOutlived(ctx context.Context, id uuid.UUID) (outlived bool, err error) {
+	err = readOnly(ctx, c, func(tx pgx.Tx) error {
+		h, err := scanHold(tx.QueryRow(ctx, `SELECT `+holdColumns+` FROM contract_holds WHERE id = $1`, id))
+		if err != nil {
+			return err
+		}
+		a, err := outlivedTx(ctx, tx, h.Sub)
+		outlived = a != nil
+		return err
+	})
+	return outlived, err
+}
+
 // mayRelease is ReleaseHold's refusals but the count.
 func (h heldAccount) mayRelease(ctx context.Context, tx pgx.Tx) error {
 	switch a := h.acct; {
@@ -618,6 +661,8 @@ func (h heldAccount) mayRelease(ctx context.Context, tx pgx.Tx) error {
 		return ErrHoldUnsettled
 	case h.role() != "":
 		return ErrHoldListed
+	case h.outlived != nil && h.outlived.at.After(h.OpenedAt):
+		return nil
 	// The version too: a feed page may have stored a later document than
 	// the one the answer agreed with.
 	case h.doc == nil || a.answerAt == nil || !*a.answerAgrees || *a.answerVersion != *a.version || !a.answerAt.After(h.OpenedAt):

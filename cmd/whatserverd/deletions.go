@@ -139,7 +139,7 @@ func replayCommand(args []string, out io.Writer) error {
 	dryRun := fs.Bool("dry-run", false, "run every step and roll it back: say what would change, and what would refuse, and change nothing")
 	addsNothing := fs.Bool("ledger-adds-nothing", false, "go on with a ledger that holds nothing newer than the snapshot")
 	var leave ids
-	fs.Var(&leave, "leave-excluded", "a number found in another workspace than its ledger says: exclude it where it is (repeatable)")
+	fs.Var(&leave, "leave-excluded", "a number found in another workspace than its ledger says, excluded where it is, or one whose purge had started and that was recovered since, of which the rest stays deleted, or one the restored database does not have at all, purged in it and brought back since, to go on without it (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -290,6 +290,9 @@ func purgeDeleted(ctx context.Context, a *app, objects objectStore, only, device
 			a.purged(ctx, tenant, id, res)
 			p.say("purged %s in %s: %d batches, objects %d removed, %d failed, %d left for the orphan pass\n",
 				id, tenant, res.Batches, res.ObjectsRemoved, res.ObjectsFailed, res.ObjectsSkipped)
+			if res.SessionRemoved {
+				p.say("no WhatsApp logout of %s was confirmed: its phone may still list Wappie under Linked devices, and only there can it be removed\n", id)
+			}
 		}
 		return res, err
 	}
@@ -307,6 +310,10 @@ func purgeDeleted(ctx context.Context, a *app, objects objectStore, only, device
 				return fmt.Errorf("number %s is not due yet: pass -now to purge it before its date", id)
 			case errors.Is(err, store.ErrClosingWaits):
 				return fmt.Errorf("number %s waits for the closing of its account: not even -now purges it before an operator approves the closing", id)
+			case errors.Is(err, store.ErrLogoutWaits) && res.Dated:
+				return fmt.Errorf("number %s is due now, and nobody can recover it; it is logged out of WhatsApp first: the running server tries that once an hour, "+
+					"%d times at most, and then purges it. If its log says that the session could not be logged out, "+
+					"the phone still lists Wappie under Linked devices, and only there can it be removed", id, store.MaxUnlinkAttempts)
 			case errors.Is(err, store.ErrLogoutWaits):
 				return fmt.Errorf("number %s waits for its WhatsApp logout, tried once an hour, %d times at most", id, store.MaxUnlinkAttempts)
 			case err != nil:

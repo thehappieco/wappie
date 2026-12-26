@@ -74,6 +74,15 @@ const (
 	// record, that no apply at enforce could apply for ten minutes, or the
 	// pass itself that could not go on for as long.
 	ContractErrorApplyFailed = "apply_failed"
+	// ContractErrorClosingContradicted: the platform answered about a
+	// closing's account that it is not closed, or not as the stored document
+	// says it.
+	ContractErrorClosingContradicted = "closing_contradicted"
+	// ContractErrorClosingRefused: the database refused to delete a closing's
+	// person (BlockerRefused); ContractErrorClosingLook: the look before it
+	// took too long (BlockerLook).
+	ContractErrorClosingRefused = "closing_refused"
+	ContractErrorClosingLook    = "closing_look"
 	// ContractErrorSnapshotParked: a workspace's snapshot parked, after a
 	// day of not_found or on an invalid_request; ContractErrorSnapshotInvalid:
 	// one Wappie would not send (over README 8's limits, or not valid).
@@ -571,9 +580,8 @@ type ContractStatus struct {
 	// HoldsUntold those the platform was not told of, the ended ones too.
 	HoldsOpen, HoldsUntold int
 	HoldsSince             *time.Time
-	// TeamsSuspended are the teams a document suspended, ClosingsSeen the
-	// closed accounts seen.
-	TeamsSuspended, ClosingsSeen int
+	// TeamsSuspended are the teams a document suspended.
+	TeamsSuspended int
 }
 
 // ContractApplyPart is a part of sub's document that waits (apply_held).
@@ -691,8 +699,7 @@ func applyStatusTx(ctx context.Context, tx pgx.Tx, out *ContractStatus) error {
 			p.n, p.since, coalesce(p.held, ''),
 			(SELECT count(*) FROM contract_workspaces w LEFT JOIN tenants t ON t.id = w.workspace_id WHERE `+workspacePendingSQL+`),
 			h.open, h.untold, h.since,
-			(SELECT count(*) FROM contract_workspaces WHERE applied_status = 'closed'),
-			(SELECT count(*) FROM contract_closings)
+			(SELECT count(*) FROM contract_workspaces WHERE applied_status = 'closed')
 		FROM contract_state s
 		CROSS JOIN LATERAL (SELECT count(*) AS n, min(a.applied_at) AS since, (array_agg(a.apply_held ORDER BY a.applied_at, a.sub))[1] AS held
 			FROM contract_accounts a JOIN platform_identities pi ON pi.sub = a.sub WHERE `+accountPendingSQL+`) p
@@ -700,7 +707,7 @@ func applyStatusTx(ctx context.Context, tx pgx.Tx, out *ContractStatus) error {
 				min(opened_at) FILTER (WHERE closed_at IS NULL) AS since
 			FROM contract_holds) h`).Scan(&out.ApplyReadGeneration, &out.ApplyReadAt, &out.ApplyReadBy,
 		&out.ApplyPending, &out.ApplyPendingSince, &held, &out.ApplyWorkspaces,
-		&out.HoldsOpen, &out.HoldsUntold, &out.HoldsSince, &out.TeamsSuspended, &out.ClosingsSeen); err != nil {
+		&out.HoldsOpen, &out.HoldsUntold, &out.HoldsSince, &out.TeamsSuspended); err != nil {
 		return err
 	}
 	if out.ApplyPending > 0 {

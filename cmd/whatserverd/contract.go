@@ -85,7 +85,7 @@ func newContractClient(cfg config.Contract, log *slog.Logger) *membership.Client
 func (a *app) startContract(ctx context.Context, hup <-chan os.Signal) {
 	if a.members == nil && a.pools != nil {
 		a.members = &membership.Members{Contract: store.NewContract(a.pools.API), Log: a.log, Trial: trialKeyConfig(a.cfg.Contract),
-			NoApply: a.maintenance != nil}
+			NoApply: a.maintenance != nil, Ledger: a.exportLedger}
 	}
 	defer a.logContractStart(ctx)
 	if !a.cfg.Contract.Configured() {
@@ -112,9 +112,21 @@ func (a *app) startContract(ctx context.Context, hup <-chan os.Signal) {
 	// leader's work writes. Sign-in still asks the contract through the
 	// transport.
 	if a.members != nil && a.maintenance == nil {
-		a.leader = &membership.Leader{Members: a.members, Pool: a.pools.API, Log: a.log, Settings: a.settingsConfig()}
+		a.leader = &membership.Leader{Members: a.members, Pool: a.pools.API, Log: a.log, Settings: a.settingsConfig(),
+			Closings: a.closingsConfig()}
 		go a.leader.Run(ctx)
 	}
+}
+
+// closingsConfig is what the leader's closings use of this process: the
+// bucket, and whether the purges are on hold.
+func (a *app) closingsConfig() membership.ClosingsConfig {
+	cfg := membership.ClosingsConfig{Hold: a.cfg.Deletion.PurgeHold}
+	// Never a typed nil: with no bucket nobody's files are known.
+	if a.blob.Configured() {
+		cfg.Files = a.blob
+	}
+	return cfg
 }
 
 // logContractStart logs the contract's start line: the mode the database
@@ -186,7 +198,9 @@ func contractCommand(args []string, stdout io.Writer) error {
 		return contractCloudCommand(args[1:], stdout)
 	case "assistants":
 		return contractAssistantsCommand(args[1:], stdout)
-	case "apply", "ask", "holds", "member", "account", "team", "services", "recovery-notice":
+	case "closings":
+		return contractClosingsCommand(args[1:], stdout)
+	case "apply", "ask", "holds", "member", "account", "team", "services", "snapshot", "recovery-notice":
 		return contractOperate(args, stdout)
 	}
 	return usageError{arg: "contract " + strings.Join(args, " ")}

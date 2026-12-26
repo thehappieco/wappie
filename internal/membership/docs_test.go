@@ -27,7 +27,8 @@ var spoken = membershiptest.Spoken
 var timingsElsewhere = []string{
 	"fresh", "backup fresh", "clock skew", "orphan", "heartbeat", "long-poll", "snapshot not found", "event not found",
 	"event expiry", "call timeout", "feed grace", "check feed", "check snapshot", "check published", "check errors",
-	"check round", "check parked", "check events", "check apply", "hot path", "hot path bound",
+	"check round", "check parked", "check events", "check apply", "closing late", "check closing", "check cancelled",
+	"check forgotten", "hot path", "hot path bound",
 	"section not found", "run backoff", "ledger", "check commands", "check results", "check taken", "check section",
 	"person not found", "resume repair", "check person", "start bound", "failed start wait",
 	"check entitlements feed", "check acknowledgement", "check GET", "check freshness", "check usage", "usage kept",
@@ -123,6 +124,13 @@ func TestContractTimingsMatchTheDocs(t *testing.T) {
 		"relink session": spoken(wa.RelinkWindow),
 		"QR ahead":       spoken(numberacts.PairingAheadMax),
 		"pairing hold":   spoken(kc.PairingHold),
+		// The closings of accounts (closings.go).
+		"closings every":      spoken(closingEvery),
+		"closing ask":         spoken(closingAskIdle),
+		"closing step ask":    spoken(closingAskEvery),
+		"closing ask backoff": spoken(closingAskMax),
+		"closing end":         span(closingEndMin, closingEndMax),
+		"closing files":       spoken(closingFilesWait),
 	}
 	for name, want := range ours {
 		if got := rows[name]; got != want {

@@ -89,6 +89,9 @@ type Members struct {
 	Readers ApplyReaders
 	Sockets ApplySockets
 	Relinks ApplyRelinks
+	// Ledger appends a workspace's new deletions and recoveries to the
+	// deletion ledger, once what wrote them committed; nil for none.
+	Ledger func(ctx context.Context, workspace uuid.UUID)
 	// NoApply is a maintenance start's: documents are stored and never
 	// applied, and a sign-in whose document would change anything is refused.
 	NoApply bool

@@ -148,7 +148,7 @@ func TestContractEntitlementsCommand(t *testing.T) {
 	}
 	// contract status --check carries them too.
 	var all bytes.Buffer
-	if err := contractStatus(ctx, c, config.Contract{}, true, &all); !errors.As(err, new(exitError)) {
+	if err := contractStatus(ctx, c, config.Contract{}, closingTools{}, true, &all); !errors.As(err, new(exitError)) {
 		t.Fatalf("contract status --check: %v", err)
 	}
 	if !strings.Contains(all.String(), "finding: "+want[0]) || !strings.Contains(all.String(), "entitlements documents: ") {

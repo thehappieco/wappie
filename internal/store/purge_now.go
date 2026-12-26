@@ -83,7 +83,8 @@ func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID)
 				out.Already = true
 				return nil
 			}
-			if err := tx.QueryRow(ctx, `UPDATE devices SET purge_after = least(purge_after, clock_timestamp())
+			if err := tx.QueryRow(ctx, `UPDATE devices SET purge_after = least(purge_after, clock_timestamp()),
+				wa_leftover = CASE WHEN purge_after = `+closingHoldSQL+` THEN `+logoutFirstSQL+` ELSE wa_leftover END
 				WHERE id = $1 AND deleted_at IS NOT NULL RETURNING purge_after`, device).Scan(&out.PurgeAfter); err != nil {
 				return err
 			}

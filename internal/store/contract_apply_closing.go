@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -144,7 +145,8 @@ func closingNumbersTx(ctx context.Context, tx pgx.Tx, lock bool) (closingNumbers
 // its workspace, whose row tx holds and which it is scoped to. Those it
 // deleted come back, paused. Those the person had deleted stay deleted, with
 // their 30 days again, which an approval may have cut short, and at least 7
-// from now to recover them. One whose purge began cannot come back whole: it
+// from now to recover them; the date an approval gave one ends with the closing,
+// and a replay gives as many days (decideReplay). One whose purge began cannot come back whole: it
 // goes to the hold date, where only an operator's -now, or its owner's purge
 // now, goes on with it.
 func (n closingNumbers) giveBackTx(ctx context.Context, tx pgx.Tx, workspace, sub uuid.UUID) error {
@@ -158,7 +160,7 @@ func (n closingNumbers) giveBackTx(ctx context.Context, tx pgx.Tx, workspace, su
 			return err
 		}
 		_, err := tx.Exec(ctx, `WITH own AS (
-				UPDATE devices SET purge_after = greatest(purge_after, deleted_at + interval '30 days', clock_timestamp() + interval '7 days')
+				UPDATE devices SET purge_after = greatest(deleted_at + interval '30 days', clock_timestamp() + interval '7 days')
 				WHERE id = ANY ($1) RETURNING id, purge_after)
 			UPDATE device_notices n SET until = own.purge_after FROM own
 			WHERE n.device_id = own.id AND n.kind IN ('`+NoticeNumberDeleted+`', '`+NoticeNumberStranded+`') AND n.until IS NOT NULL`, n.own)
@@ -215,6 +217,33 @@ func (r *applyRun) closing(ctx context.Context) error {
 	return err
 }
 
+// reopen makes the empty personal workspace again of a person whose closing
+// deleted theirs and kept the account for a hold (scrubTx), once the
+// platform's document names it. Nobody else is without one, and nothing else
+// makes one.
+func (r *applyRun) reopen(ctx context.Context, personal uuid.UUID) error {
+	if r.personal != uuid.Nil || r.email != closedAddress(r.user) || r.facts[personal].local {
+		return nil
+	}
+	if !r.writes() {
+		r.personal = personal
+		return nil
+	}
+	if _, err := r.tx.Exec(ctx, `INSERT INTO tenants (id, name, kind, personal_owner_id) VALUES ($1, 'Personal', 'personal', $2)`, personal, r.user); err != nil {
+		return err
+	}
+	if err := r.inWorkspace(ctx, personal); err != nil {
+		return err
+	}
+	if _, err := r.tx.Exec(ctx, `INSERT INTO workspace_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'owner')`, personal, r.user); err != nil {
+		return err
+	}
+	r.personal, r.changed[personal] = personal, true
+	obs.LoggerFrom(ctx).Warn("contract apply: a person whose closing had deleted everything but the account is back, with an empty personal workspace",
+		"sub", r.sub, "user", r.user, "workspace", personal)
+	return nil
+}
+
 // deletedIn reports whether the workspace has a deleted number not purged.
 func (r *applyRun) deletedIn(ctx context.Context, workspace uuid.UUID) (found bool, err error) {
 	if err := r.inWorkspace(ctx, workspace); err != nil {
@@ -226,17 +255,35 @@ func (r *applyRun) deletedIn(ctx context.Context, workspace uuid.UUID) (found bo
 	return found, err
 }
 
+// platformCopies is how old a copy of itself the platform may go back to.
+const platformCopies = 90 * 24 * time.Hour
+
 // doubtClosingsTx takes back the confirmation and the approval of the open
-// closing of sub, or of every sub for nil: something other than closed was
-// heard, or nothing the platform said counts any more. The numbers' dates
-// stay, behind the gate, so no workspace is waited for.
+// closing of sub: something other than closed was heard. For nil it is of
+// every sub, since another generation began, but of the emptied accounts
+// (scrubTx) whose closing is in every copy the platform can have gone back
+// to: nothing of theirs is left to save, and once the platform keeps their
+// closing no more (outlivedTx) nothing could confirm it again. The numbers'
+// dates stay, behind the gate, so no workspace is waited for.
 func doubtClosingsTx(ctx context.Context, tx pgx.Tx, sub *uuid.UUID) error {
-	tag, err := tx.Exec(ctx, `UPDATE contract_closings SET confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL
-		WHERE ($1::uuid IS NULL OR sub = $1) AND canceled_at IS NULL AND forgotten_at IS NULL AND confirmed_at IS NOT NULL`, sub)
+	tag, err := tx.Exec(ctx, `UPDATE contract_closings cl SET confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL
+		WHERE (cl.sub = $1 OR $1::uuid IS NULL AND NOT (cl.seen_at < clock_timestamp() - $2::interval AND `+scrubbedClosingSQL+`))
+		  AND `+openClosingSQL+` AND cl.confirmed_at IS NOT NULL`, sub, platformCopies)
 	if err == nil && tag.RowsAffected() > 0 {
 		obs.LoggerFrom(ctx).Warn("contract: a closing's confirmation and approval no longer count", "closings", tag.RowsAffected())
 	}
 	return err
+}
+
+// doubtRestoredTx does the same for a restored copy: whatever an operator
+// did after the copy was taken, a cancel included, is not in it. Only an
+// emptied account past the platform's record is left: nothing could confirm
+// it again, and a cancel never reaches it (ErrClosingScrubbed).
+func doubtRestoredTx(ctx context.Context, tx pgx.Tx) (int64, error) {
+	tag, err := tx.Exec(ctx, `UPDATE contract_closings cl SET confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL
+		WHERE `+openClosingSQL+` AND cl.confirmed_at IS NOT NULL
+		  AND NOT (cl.seen_at < clock_timestamp() - $1::interval AND `+scrubbedClosingSQL+`)`, ClosingRetention)
+	return tag.RowsAffected(), err
 }
 
 // restartClosingTx makes sub's closing one just seen, whatever an operator

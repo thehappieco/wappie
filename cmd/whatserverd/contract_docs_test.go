@@ -16,6 +16,7 @@ import (
 
 	kc "github.com/thehappieco/kit/contract"
 
+	"whatserver2/internal/closingalert"
 	"whatserver2/internal/config"
 	"whatserver2/internal/holdalert"
 	"whatserver2/internal/mailer"
@@ -329,7 +330,13 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			{"whatserverd contract apply -dry-run [-sub S]", "apply -dry-run [-sub S]"},
 			{"whatserverd contract apply -read HEX -by NAME", "apply -read HEX -by NAME"},
 			{"whatserverd contract ask [-wait 2m]", "ask [-wait 2m]"},
-			{"whatserverd contract holds [-all]", "holds [-all]"},
+			{"whatserverd contract holds [-all] [-sub S]", "holds [-all] [-sub S]"},
+			{"whatserverd contract closings [-all] [-check-rollback]", "closings [-all] [-check-rollback]"},
+			{"whatserverd contract closings show S", "closings show S"},
+			{"whatserverd contract closings approve S [-numbers N -by NAME [-now]]", "closings approve S [-numbers N -by NAME [-now]]"},
+			{"whatserverd contract closings cancel S -by NAME [-partly]", "closings cancel S -by NAME [-partly]"},
+			{"whatserverd contract closings restart S -by NAME", "closings restart S -by NAME"},
+			{"whatserverd contract snapshot WORKSPACE", "snapshot WORKSPACE"},
 			{"whatserverd contract holds told H -by NAME", "holds told|lift H -by NAME"},
 			{"whatserverd contract holds lift H -by NAME", "holds told|lift H -by NAME"},
 			{"whatserverd contract holds release H [-unreadable N -by NAME]", "holds release H [-unreadable N -by NAME]"},
@@ -661,6 +668,17 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			" has no active owner",
 			"people in teams have no platform account",
 			"service accounts have no known inviter",
+			"closings wait for approval, the first of their 30 days ends ",
+			" is not confirmed since ",
+			" is approved and not finished since ",
+			" is past its 30 days",
+			"closings are open and the mode is ",
+			" says closed and no closing is recorded",
+			" was cancelled and the platform still says closed",
+			" is forgotten here and not unsubscribed since ",
+			"numbers are held with no closing",
+			"a closing is open and its alerts are off: ",
+			"the closings could not be read: ",
 		} {
 			codeSays(f)
 			if strings.Contains(f, "%d") {
@@ -702,11 +720,70 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			store.ContractErrorSectionParked, store.ContractErrorResultParked, store.ContractErrorEntFeedSilent,
 			store.ContractErrorEntResetLoop, store.ContractErrorEntAckFailing, store.ContractErrorEntEnforceInE0,
 			store.ContractErrorUsageMismatch, store.ContractErrorUsageInvalid, store.ContractErrorTrialKey,
-			store.ContractErrorEventRecord, store.ContractErrorApplyFailed} {
+			store.ContractErrorEventRecord, store.ContractErrorApplyFailed, store.ContractErrorClosingContradicted,
+			store.ContractErrorClosingRefused, store.ContractErrorClosingLook} {
 			says("contract.md", "`"+class+"`")
 		}
 		says("contract-events.md", "`"+store.ContractErrorEventActor+"`")
 		says("contract-events.md", "`"+store.ContractErrorEventParked+"`")
+	})
+
+	t.Run("the closings", func(t *testing.T) {
+		rows := tableRows(t, "../../docs/contract.md", "### Closing an account")
+		delete(rows, "State")
+		for _, state := range []store.ClosingState{store.ClosingNotRecorded, store.ClosingSeen, store.ClosingWaiting, store.ClosingApproved,
+			store.ClosingHeld, store.ClosingCancelled, store.ClosingForgotten, store.ClosingDone} {
+			if _, ok := rows["`"+string(state)+"`"]; !ok {
+				t.Errorf("docs/contract.md does not say the state %q", state)
+			}
+			delete(rows, "`"+string(state)+"`")
+		}
+		for state := range rows {
+			t.Errorf("docs/contract.md says a state %s the code has not", state)
+		}
+		section := docSection(t, "../../docs/contract.md", "### Closing an account")
+		for _, b := range []store.ClosingBlocker{store.BlockerNotAllowed, store.BlockerNumbersLeft, store.BlockerLogoutWaits, store.BlockerObjectsLeft,
+			store.BlockerFilesLeft, store.BlockerEventsLeft, store.BlockerAssistantsLeft, store.BlockerBillingLive, store.BlockerMoving,
+			store.BlockerStillMember, store.BlockerTracesLeft, store.BlockerHoldOpen, store.BlockerPurgesHeld, store.BlockerRefused, store.BlockerLook} {
+			if !strings.Contains(section, "`"+string(b)+"`") {
+				t.Errorf("docs/contract.md does not say the blocker %q", b)
+			}
+		}
+		for _, line := range []string{"no closing stops a rollback", "on hold: mode ", "no closing", "not confirmed yet", "no fresh answer from the platform",
+			"now answers something else", "no longer says closed", "the older release purges", "only the account is left"} {
+			codeSays(line)
+			if !strings.Contains(section, strings.TrimSpace(line)) {
+				t.Errorf("docs/contract.md does not say %q of a closing", line)
+			}
+		}
+		codeSays("no open hold for sub ")
+		says("contract.md", "`no open hold for sub S`")
+		if store.ClosingWait != 28*24*time.Hour || closingalert.Days != 30*24*time.Hour || store.MaxUnlinkAttempts != 3 {
+			t.Errorf("a purge is due after %s of %s, after %d logouts", store.ClosingWait, closingalert.Days, store.MaxUnlinkAttempts)
+		}
+		says("deployment.md", "`whatserverd contract closings -check-rollback` must exit `0`")
+	})
+
+	t.Run("the closing alerts", func(t *testing.T) {
+		for _, line := range []string{"contract closing alerts on", "contract closing alerts off", "contract closing alerts: could not read the closings"} {
+			codeSays(line)
+			says("deployment.md", line)
+		}
+		says("deployment.md", "`"+closingalert.StateFile+"`")
+		section := docSection(t, "../../docs/deployment.md", "### Contract closing alerts")
+		for _, kind := range []string{mailer.ClosingAlertWaits, mailer.ClosingAlertLate, mailer.ClosingAlertUnfinished, mailer.ClosingAlertUnconfirmed,
+			mailer.ClosingAlertStopped, mailer.ClosingAlertCancelled, mailer.ClosingAlertForgotten, mailer.ClosingAlertEnded} {
+			if !strings.Contains(section, "`"+kind+"`") {
+				t.Errorf("docs/deployment.md does not say the closing alert %q", kind)
+			}
+		}
+		// The mailer's TestClosingAlertSubjects holds the code to these.
+		for _, subject := range []string{"waits for approval, ", "LATE, ", "the 30 days are over", "approved and not finished", "not confirmed", "stopped, the mode is ",
+			"cancelled, and the platform still says closed", "forgotten and not unsubscribed"} {
+			if !strings.Contains(section, strings.TrimSpace(subject)) {
+				t.Errorf("docs/deployment.md does not say the closing alert's subject %q", subject)
+			}
+		}
 	})
 
 	t.Run("the hold alerts", func(t *testing.T) {
@@ -1177,6 +1254,10 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			"run backoff":             spoken(store.CommandRunBackoffMin) + " to " + spoken(store.CommandRunBackoffMax),
 			"ledger":                  spoken(store.CommandRetention),
 			"check apply":             spoken(checkApply),
+			"closing late":            spoken(closingalert.UnfinishedAfter),
+			"check closing":           spoken(checkClosing),
+			"check cancelled":         spoken(checkCancelled),
+			"check forgotten":         spoken(checkForgotten),
 			"check commands":          spoken(checkCommands),
 			"check results":           spoken(checkResults),
 			"check taken":             spoken(checkTaken),
@@ -1202,6 +1283,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		// The rows the membership package checks (TestContractTimingsMatchTheDocs,
 		// which lists these as checked here), and wsapi's and mcpauth's.
 		elsewhere := []string{"call bound", "mode cache", "stale retry", "shared GET", "pace", "sweep", "round", "leader retry", "apply every", "apply late", "orphan sweep", "peer checks",
+			"closings every", "closing ask", "closing step ask", "closing ask backoff", "closing end", "closing files",
 			"feed backoff", "feed silent", "warn", "round failing", "debounce", "snapshot", "snapshot backoff", "labels",
 			"event backoff", "event scan", "load retry", "load retry for", "load retry late", "hot path", "hot path bound",
 			"command long-poll", "command backoff", "reset floor", "section debounce", "connection debounce", "section",

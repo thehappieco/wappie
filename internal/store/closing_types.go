@@ -37,6 +37,17 @@ var (
 	// ErrClosingUnsettled: the generation is not confirmed, or its dry run
 	// was not read.
 	ErrClosingUnsettled = errors.New("store: the platform's generation is not confirmed, or its dry run was not read")
+	// ErrClosingMismatch is a closing whose record names another person or
+	// another personal workspace than the account has.
+	ErrClosingMismatch = errors.New("store: this closing's record is not of the account's person and workspace")
+	// ErrClosingActive is a closing whose person's account is not disabled.
+	ErrClosingActive = errors.New("store: this closing's account is active")
+	// ErrClosingNumbersLeft refuses a confirmation or an approval while a
+	// linked number is not deleted, or a deleted one is not held back.
+	ErrClosingNumbersLeft = errors.New("store: a number of this closing is not deleted, or not held back, yet")
+	// ErrClosingNotRecorded is an act on a closing whose document is stored
+	// and that no apply recorded yet.
+	ErrClosingNotRecorded = errors.New("store: the platform says closed, and no closing is recorded yet")
 	// ErrClosingNotConfirmed is an approval of a closing not confirmed yet.
 	ErrClosingNotConfirmed = errors.New("store: this closing is not confirmed yet")
 	// ErrClosingCount is an approval that names another count of numbers.
@@ -51,6 +62,10 @@ var (
 	ErrClosingForgotten = errors.New("store: this account is already forgotten")
 	// ErrClosingPurging refuses a cancel once a number's purge began.
 	ErrClosingPurging = errors.New("store: the purge of this closing's numbers began and cannot be undone")
+	// ErrClosingLook is a forgetting whose look through every workspace took
+	// longer than closingLookBudget. Nothing is held by another: trying
+	// again is no use.
+	ErrClosingLook = errors.New("store: the look for the person in every workspace took too long")
 	// ErrClosingScrubbed refuses a cancel once the person's name and
 	// address are gone.
 	ErrClosingScrubbed = errors.New("store: this closing's name and address are already gone")
@@ -88,7 +103,8 @@ const (
 	// ClosingWaiting: confirmed, and waiting for an operator's approval.
 	ClosingWaiting  ClosingState = "waiting"
 	ClosingApproved ClosingState = "approved"
-	// ClosingHeld: all but done, with an open hold of the person elsewhere.
+	// ClosingHeld: approved, and all but done, with an open hold of the
+	// person elsewhere.
 	ClosingHeld      ClosingState = "held"
 	ClosingCancelled ClosingState = "cancelled"
 	ClosingForgotten ClosingState = "forgotten"
@@ -114,4 +130,10 @@ const (
 	// BlockerRefused: the database refused a statement; the log has its
 	// SQLSTATE and constraint.
 	BlockerRefused ClosingBlocker = "refused_by_database"
+	// BlockerPurgesHeld: WS_DELETED_NUMBER_PURGE=hold, which stops every
+	// step that deletes for good; what runs those steps says it.
+	BlockerPurgesHeld ClosingBlocker = "purges_held"
+	// BlockerLook: the look for the person in every workspace took too long
+	// (ErrClosingLook).
+	BlockerLook ClosingBlocker = "look_too_long"
 )
