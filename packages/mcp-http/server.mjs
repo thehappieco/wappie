@@ -296,10 +296,6 @@ export async function startReader(options = {}) {
 
 const invokedDirectly = process.argv[1] && (() => { try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href } catch { return false } })()
 if (invokedDirectly) {
-  // Node prints an uncaught error whole, and one of JSON.parse quotes its
-  // input: only a fixed code may describe a crash.
-  const fatal = () => { process.stderr.write('Wappie MCP HTTP: uncaught.\n'); process.exit(1) }
-  process.on('uncaughtException', fatal); process.on('unhandledRejection', fatal)
   try {
     const reader = await startReader()
     const stop = () => { void reader.close().finally(() => { process.exitCode = 0 }) }
