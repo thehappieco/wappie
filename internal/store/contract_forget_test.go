@@ -143,6 +143,25 @@ func (w *applyWorld) told(t *testing.T) {
 	w.exec(t, `UPDATE mcp_connections SET reader_notified_at = clock_timestamp() WHERE status IN ('revoked', 'expired') AND reader_notified_at IS NULL`)
 }
 
+// leavesKey leaves p's key of a team's number behind their membership, which
+// nothing should: a key that nobody gave, and no other trace.
+func (w *applyWorld) leavesKey(t *testing.T, team uuid.UUID, p applyPerson) {
+	t.Helper()
+	device := w.number(t, team)
+	w.join(t, team, applyMember{p.user, "member", ""})
+	w.in(t, team, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(context.Background(), `INSERT INTO device_key_grants (tenant_id, device_id, user_id, epoch, sealed_dsk) VALUES ($1, $2, $3, 1, 'k')`,
+			team, device, p.user); err != nil {
+			return err
+		}
+		_, err := tx.Exec(context.Background(), `DELETE FROM workspace_memberships WHERE user_id = $1`, p.user)
+		return err
+	})
+	if n := w.count(t, team, `SELECT count(*) FROM device_key_grants WHERE user_id = $1`, p.user); n != 1 {
+		t.Fatalf("%d keys left behind, want 1", n)
+	}
+}
+
 // Each thing left refuses the forgetting by its name, and nothing is
 // written; with it gone, the person is forgotten.
 func TestForgetEachBlocker(t *testing.T) {
@@ -275,6 +294,15 @@ func TestForgetEachBlocker(t *testing.T) {
 				})
 			}
 		}, []store.ClosingBlocker{store.BlockerStillMember, store.BlockerTracesLeft}},
+		{"a team number's key", func(t *testing.T, w *world) func() {
+			w.leavesKey(t, w.team, w.p)
+			return func() {
+				w.in(t, w.team, func(tx pgx.Tx) error {
+					_, err := tx.Exec(context.Background(), `DELETE FROM device_key_grants WHERE user_id = $1`, w.p.user)
+					return err
+				})
+			}
+		}, []store.ClosingBlocker{store.BlockerTracesLeft}},
 		{"a trace", func(t *testing.T, w *world) func() {
 			w.exec(t, `UPDATE tenants SET mcp_switched_by = $2 WHERE id = $1`, w.team, w.p.user)
 			return func() { w.cleans(t, w.p) }
@@ -424,9 +452,43 @@ func needlesOf(p applyPerson, addresses ...string) map[string]string {
 	return out
 }
 
-// Nothing of a forgotten person is in any column of any table, nor their
-// address in the ledger's file, but the ids on the list.
-func TestForgetLeavesNothingBehind(t *testing.T) {
+// everywhere is a world whose p left a trace in every table that can name a
+// person, with the closing's numbers purged and every other workspace
+// cleaned: only the forgetting is left to do.
+type everywhere struct {
+	*applyWorld
+	p                applyPerson
+	team, kept, mine uuid.UUID
+	scopes           []uuid.UUID
+	needles          map[string]string
+	// ledger is its file.
+	ledger string
+}
+
+// left is what still holds a trace.
+func (w *everywhere) left(t *testing.T) map[string]string {
+	t.Helper()
+	return w.traces(t, w.scopes, []uuid.UUID{w.p.user}, w.needles)
+}
+
+// only checks that the traces left are the listed ones, each of them there.
+func (w *everywhere) only(t *testing.T, allowed map[string]string) {
+	t.Helper()
+	for column, what := range w.left(t) {
+		if allowed[column] != what {
+			t.Errorf("%s still holds the %s", column, what)
+		}
+		delete(allowed, column)
+	}
+	for column := range allowed {
+		t.Errorf("%s is on the list and holds nothing: the fixture misses it", column)
+	}
+}
+
+// newEverywhere makes one; held has the closing leave an open hold in a
+// team whose number p alone read.
+func newEverywhere(t *testing.T, held bool) *everywhere {
+	t.Helper()
 	w := newApplyWorld(t)
 	ctx := context.Background()
 	sessionStore(t, w.pool)
@@ -434,8 +496,14 @@ func TestForgetLeavesNothingBehind(t *testing.T) {
 	past := w.at(t, "-2 days")
 	team := w.team(t, "Vendas", applyMember{p.user, "owner", ""})
 	other := w.team(t, "Suporte", applyMember{owner.user, "owner", ""})
-	w.put(t, owner, docSpec{teams: []docTeam{{id: team, role: "owner"}, {id: other, role: "owner"}}})
-	w.put(t, p, docSpec{teams: []docTeam{{id: team, role: "owner"}}})
+	owners, places := []docTeam{{id: team, role: "owner"}, {id: other, role: "owner"}}, []docTeam{{id: team, role: "owner"}}
+	if held {
+		alone := w.team(t, "Compras", applyMember{owner.user, "owner", ""}, applyMember{p.user, "member", ""})
+		w.reads(t, alone, w.number(t, alone), p.user)
+		owners, places = append(owners, docTeam{id: alone, role: "owner"}), append(places, docTeam{id: alone, role: "member"})
+	}
+	w.put(t, owner, docSpec{teams: owners})
+	w.put(t, p, docSpec{teams: places})
 	w.apply(t, p)
 	w.exec(t, `UPDATE contract_workspaces SET named_at = clock_timestamp() - interval '1 hour'`)
 	w.exec(t, `UPDATE contract_state SET events_from = clock_timestamp() - interval '1 hour'`)
@@ -500,6 +568,7 @@ func TestForgetLeavesNothingBehind(t *testing.T) {
 	w.key(t, team, p.user, uuid.Nil, past)
 	w.key(t, team, p.user, p.user, past)
 	w.service(t, team, p.user, past)
+	w.exec(t, `INSERT INTO contract_kept_services (tenant_id, user_id, sub) VALUES ($1, $2, $3)`, team, w.service(t, team, owner.user, past), p.sub)
 	w.invite(t, team, p.user, past)
 	w.session(t, p.user, team, past, uuid.Nil)
 	theirs := w.connection(t, team, owner.user, past)
@@ -565,7 +634,7 @@ func TestForgetLeavesNothingBehind(t *testing.T) {
 
 	scopes, needles := append(w.tenants(t), p.personal), needlesOf(p, address, idAddress, "Ana Souza")
 	before := w.traces(t, scopes, []uuid.UUID{p.user}, needles)
-	if len(before) < 45 {
+	if len(before) < 46 {
 		t.Fatalf("the fixture names the person in %d columns only: %v", len(before), before)
 	}
 
@@ -588,6 +657,15 @@ func TestForgetLeavesNothingBehind(t *testing.T) {
 		t.Fatalf("cleaned, there is left %+v %v", left, err)
 	}
 	w.told(t)
+	return &everywhere{applyWorld: w, p: p, team: team, kept: kept, mine: mine, scopes: scopes, needles: needles, ledger: path}
+}
+
+// Nothing of a forgotten person is in any column of any table, nor their
+// address in the ledger's file, but the ids on the list.
+func TestForgetLeavesNothingBehind(t *testing.T) {
+	ctx := context.Background()
+	w := newEverywhere(t, false)
+	p, team := w.p, w.team
 	w.forgotten(t, p)
 	var seen time.Time
 	if err := w.pool.QueryRow(ctx, `SELECT subscribed_at FROM contract_accounts WHERE sub = $1`, p.sub).Scan(&seen); err != nil {
@@ -600,38 +678,103 @@ func TestForgetLeavesNothingBehind(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	allowed := map[string]string{
+	w.only(t, map[string]string{
 		// 13 months.
 		"contract_closings.sub": "sub ", "contract_holds.sub": "sub ",
 		// The next migration trims them.
 		"platform_key_pins.sub": "sub ", "security_events.sub": "sub ", "security_events.user_id": "user ",
 		// The team's events, for their 30 days.
 		"item_events.actor_sub": "sub ", "item_events.reader_subs": "sub ", "item_events.reader_user_ids": "user ", "item_events.to_tenant_id": "workspace ",
-	}
-	for column, what := range w.traces(t, scopes, []uuid.UUID{p.user}, needles) {
-		if allowed[column] != what {
-			t.Errorf("%s still holds the %s", column, what)
-		}
-		delete(allowed, column)
-	}
-	for column := range allowed {
-		t.Errorf("%s is on the list and holds nothing: the fixture misses it", column)
+	})
+	if n := w.count(t, team, `SELECT count(*) FROM contract_kept_services WHERE sub = $1`, uuid.Nil); n != 1 {
+		t.Errorf("%d service accounts are kept for nobody, want 1", n)
 	}
 	if n := w.count(t, team, `SELECT count(*) FROM item_events x WHERE type IN ('linked', 'identity_updated') AND (actor_sub = $1 OR $1 = ANY (reader_subs) OR $2 = ANY (reader_user_ids))`,
 		p.sub, p.user); n != 0 {
 		t.Errorf("%d events kept for a number's life name the person", n)
 	}
-	file, err := os.ReadFile(path)
+	file, err := os.ReadFile(w.ledger)
 	if err != nil || len(file) == 0 {
 		t.Fatalf("the ledger: %v", err)
 	}
-	for word, what := range needles {
+	for word, what := range w.needles {
 		if strings.Contains(strings.ToLower(string(file)), word) && what != "workspace" {
 			t.Errorf("the ledger's file holds the %s", what)
 		}
 	}
 	if c, _ := w.closing(t, p); c.user != nil || c.workspace != nil {
 		t.Errorf("the closing keeps ids: %+v", c)
+	}
+}
+
+// With an open hold elsewhere, what is left of the person is the account
+// that opens its keys, the hold, and what stays of a forgotten one too.
+func TestScrubLeavesTheAccountAlone(t *testing.T) {
+	w := newEverywhere(t, true)
+	if end := w.forgets(t, w.p); !end.Scrubbed || end.Forgotten || !slices.Equal(end.Blockers, []store.ClosingBlocker{store.BlockerHoldOpen}) {
+		t.Fatalf("with an open hold: %+v", end)
+	}
+	w.only(t, map[string]string{
+		// The account: its id, its home and the address in place of theirs,
+		// both made of ids.
+		"users.id": "user ", "users.tenant_id": "workspace ", "users.email": "user ",
+		"user_logins.user_id": "user ", "user_logins.tenant_id": "workspace ", "user_logins.email": "user ",
+		"platform_identities.sub": "sub ", "platform_identities.user_id": "user ", "platform_identities.email": "user ",
+		"platform_wraps.user_id": "user ",
+		// What the platform says of it, and the closing.
+		"contract_accounts.sub": "sub ", "contract_accounts.doc": "sub ", "contract_persons.sub": "sub ",
+		"contract_closings.user_id": "user ", "contract_closings.personal_workspace": "workspace ",
+		// The hold, sealed as it was.
+		"contract_holds.user_id": "user ", "contract_held_grants.granted_by": "user ", "item_events.person_sub": "sub ",
+		// And what stays of a forgotten one.
+		"contract_closings.sub": "sub ", "contract_holds.sub": "sub ",
+		"platform_key_pins.sub": "sub ", "security_events.sub": "sub ", "security_events.user_id": "user ",
+		"item_events.actor_sub": "sub ", "item_events.reader_subs": "sub ", "item_events.reader_user_ids": "user ", "item_events.to_tenant_id": "workspace ",
+	})
+}
+
+// What is another person's stays, though it names the address, or an
+// account, that goes.
+func TestForgetKeepsWhatIsAnothers(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	owner, p, other := w.person(t), w.person(t), w.person(t)
+	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""})
+	address, idAddress := p.user.String()[:8]+"@example.com", p.sub.String()[:8]+"@id.test"
+	w.exec(t, `INSERT INTO invites (invite_id, tenant_id, created_by, expires_at, email)
+		VALUES ($1, $3, $4, clock_timestamp() + interval '1 day', $5), ($2, $3, $4, clock_timestamp(), $5)`,
+		randBytes(t, 32), randBytes(t, 32), team, owner.user, address)
+	// The address p has at the platform is what another account signs in by.
+	w.in(t, other.personal, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE users SET email = $2 WHERE id = $1`, other.user, idAddress)
+		return err
+	})
+	for _, a := range []string{address, idAddress} {
+		w.exec(t, `INSERT INTO email_signup_verifications (token_hash, email, expires_at, completed_at) VALUES ($1, $2, clock_timestamp(), clock_timestamp())`, randBytes(t, 32), a)
+		w.exec(t, `INSERT INTO invites (invite_id, tenant_id, created_by, expires_at, email, revoked_at) VALUES ($1, $2, $3, clock_timestamp(), $4, clock_timestamp())`,
+			randBytes(t, 32), team, owner.user, a)
+	}
+	service, alone := w.service(t, p.personal, p.user, w.at(t, "-1 hour")), w.service(t, p.personal, p.user, w.at(t, "-1 hour"))
+	w.join(t, team, applyMember{service, "service", ""})
+	w.purged(t, p)
+	w.cleans(t, p)
+	w.forgotten(t, p)
+	for what, c := range map[string]struct {
+		got, want int
+	}{
+		"live invitations to the address":      {w.count(t, team, `SELECT count(*) FROM invites WHERE email = $1 AND expires_at > clock_timestamp()`, address), 1},
+		"ended invitations to the address":     {w.count(t, team, `SELECT count(*) FROM invites WHERE email = $1 AND expires_at <= clock_timestamp()`, address), 0},
+		"the other account":                    {w.count(t, other.personal, `SELECT count(*) FROM users WHERE id = $1 AND email = $2`, other.user, idAddress), 1},
+		"verifications of the address":         {w.count(t, team, `SELECT count(*) FROM email_signup_verifications WHERE email = $1`, address), 0},
+		"verifications of the other account":   {w.count(t, team, `SELECT count(*) FROM email_signup_verifications WHERE email = $1`, idAddress), 1},
+		"invitations of the other account":     {w.count(t, team, `SELECT count(*) FROM invites WHERE email = $1`, idAddress), 1},
+		"the service account the team has too": {w.count(t, p.personal, `SELECT count(*) FROM users WHERE id = $1`, service), 1},
+		"its place in the team":                {w.count(t, team, `SELECT count(*) FROM workspace_memberships WHERE user_id = $1`, service), 1},
+		"the one of the workspace alone":       {w.count(t, p.personal, `SELECT count(*) FROM users WHERE id = $1`, alone), 0},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s: %d, want %d", what, c.got, c.want)
+		}
 	}
 }
 
@@ -649,6 +792,12 @@ func TestEveryKeyToUsersIsListed(t *testing.T) {
 		t.Fatalf("the keys: %v %v", real, err)
 	}
 	listed := store.UserKeysForTest()
+	// Cascades of the person that would take a team's last key with them.
+	for _, name := range []string{"device_key_grants.user_id", "device_permissions.user_id", "reader_preferences.user_id", "workspace_memberships.user_id"} {
+		if listed[name] != "stops" {
+			t.Errorf("%s in another workspace does not stop the forgetting: %q", name, listed[name])
+		}
+	}
 	for _, k := range real {
 		name, rule, _ := strings.Cut(k, " ")
 		end, ok := listed[name]
@@ -912,6 +1061,18 @@ func TestForgetOutlivesThePlatformsRecord(t *testing.T) {
 	w.unchanged(t, "an account that is not emptied", store.ErrHoldNoAnswer, func() error { return release(h.ID) })
 	name("closed-" + p.user.String() + "@invalid")
 	outlived("over 13 months", true)
+	w.exec(t, `UPDATE contract_closings SET approved_at = NULL, approved_by = NULL WHERE sub = $1`, p.sub)
+	sum := w.checksum(t)
+	if end := w.forgets(t, p); end.Forgotten || end.Scrubbed || !slices.Contains(end.Blockers, store.BlockerNotAllowed) || w.checksum(t) != sum {
+		t.Fatalf("with no approval: %+v", end)
+	}
+	w.exec(t, `UPDATE contract_closings SET approved_at = confirmed_at, approved_by = 'ana' WHERE sub = $1`, p.sub)
+	opened := func(offset string) {
+		w.exec(t, `UPDATE contract_holds SET opened_at = (SELECT confirmed_at FROM contract_closings WHERE sub = $1) + $2::interval WHERE sub = $1`, p.sub, offset)
+	}
+	opened("1 minute")
+	w.unchanged(t, "a hold opened after the last answer", store.ErrHoldNoAnswer, func() error { return release(h.ID) })
+	opened("-1 minute")
 	w.settle(t, "unread")
 	w.unchanged(t, "an unsettled generation", store.ErrHoldUnsettled, func() error { return release(h.ID) })
 	if end := w.forgets(t, p); !slices.Contains(end.Blockers, store.BlockerNotAllowed) {
@@ -1102,6 +1263,12 @@ func TestCleanClosingRefusals(t *testing.T) {
 		_, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE user_id = $1`, p.user)
 		return err
 	})
+	w.leavesKey(t, team, p)
+	w.unchanged(t, "a number's key of theirs", store.ErrClosingWaits, clean(team))
+	w.in(t, team, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM device_key_grants WHERE user_id = $1`, p.user)
+		return err
+	})
 	assistant := w.connection(t, team, p.user, w.at(t, "0 seconds"))
 	w.unchanged(t, "an assistant lives", store.ErrClosingWaits, clean(team))
 	w.exec(t, `UPDATE mcp_connections SET status = 'revoked', revoked_at = clock_timestamp() WHERE id = $1`, assistant)
@@ -1267,4 +1434,335 @@ func TestForgottenClosingIsUnsubscribed(t *testing.T) {
 		t.Fatalf("the repair: %d %v", n, err)
 	}
 	done(true)
+}
+
+// The platform's own restore, once it keeps the closing of an emptied
+// account no more, cannot take back what nothing could confirm again: the
+// hold's release and the end still go. A closing it may have lost, one not
+// emptied, and an answer that is not closed take the approval back.
+func TestRestartKeepsAnEmptiedClosing(t *testing.T) {
+	ctx := context.Background()
+	aged := func(w *applyWorld, age string) {
+		w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - $1::interval, confirmed_at = confirmed_at - $1::interval,
+			purge_due_at = purge_due_at - $1::interval, approved_at = approved_at - $1::interval`, age)
+		w.exec(t, `UPDATE contract_holds SET opened_at = opened_at - $1::interval`, age)
+	}
+	stands := func(w *applyWorld, p applyPerson, what string, want bool) {
+		t.Helper()
+		if c, found := w.closing(t, p); !found || c.confirmed != want || c.approved != want {
+			t.Fatalf("%s: %+v, want the approval to stand: %v", what, c, want)
+		}
+	}
+	restart := func(w *applyWorld) {
+		t.Helper()
+		gen := uuid.New()
+		w.restart(t, &gen)
+		w.gen = gen
+		w.settle(t, "")
+	}
+
+	w, h, _ := scrubbed(t, nil)
+	aged(w.applyWorld, "14 months")
+	if err := w.c.Unfollowed(ctx, w.p.sub); err != nil {
+		t.Fatal(err)
+	}
+	// Another, as old and with its numbers purged, whose workspace is there.
+	full := w.person(t)
+	w.number(t, full.personal)
+	w.purged(t, full)
+	w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - interval '14 months' WHERE sub = $1`, full.sub)
+	restart(w.applyWorld)
+	stands(w.applyWorld, w.p, "emptied, 14 months", true)
+	stands(w.applyWorld, full, "not emptied", false)
+	if err := w.c.Unfollowed(ctx, w.p.sub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.c.ReleaseHold(ctx, h.ID, "ana", 1); err != nil {
+		t.Fatalf("the release: %v", err)
+	}
+	w.settles(t)
+	w.cleans(t, w.p)
+	w.forgotten(t, w.p)
+
+	w, _, _ = scrubbed(t, nil)
+	aged(w.applyWorld, "89 days")
+	restart(w.applyWorld)
+	stands(w.applyWorld, w.p, "in no copy of 90 days ago", false)
+
+	w, _, _ = scrubbed(t, nil)
+	aged(w.applyWorld, "91 days")
+	restart(w.applyWorld)
+	stands(w.applyWorld, w.p, "emptied, 91 days", true)
+	if end := w.forgets(t, w.p); !slices.Contains(end.Blockers, store.BlockerNotAllowed) {
+		t.Fatalf("with no answer of the new generation: %+v", end)
+	}
+	w.put(t, w.p, docSpec{})
+	stands(w.applyWorld, w.p, "an active answer", false)
+}
+
+// An older account's own password and recovery code are all that open its
+// key when the platform keeps none: they stay, to the byte.
+func TestScrubKeepsTheOnlyWraps(t *testing.T) {
+	var was string
+	read := func(w *heldWorld) (out string) {
+		w.in(t, w.p.personal, func(tx pgx.Tx) error {
+			return tx.QueryRow(context.Background(), `SELECT jsonb_build_array(auth_hash, kdf_salt, kdf_params, wrapped_usk, recovery_wrap, recovery_hash)::text
+				FROM users WHERE id = $1 AND num_nonnulls(auth_hash, kdf_salt, kdf_params, wrapped_usk, recovery_wrap, recovery_hash) = 6`, w.p.user).Scan(&out)
+		})
+		return out
+	}
+	w, _, _ := scrubbed(t, func(w *heldWorld) {
+		w.in(t, w.p.personal, func(tx pgx.Tx) error {
+			_, err := tx.Exec(context.Background(), `UPDATE users SET auth_hash = 'h', kdf_salt = $2, kdf_params = '{}', wrapped_usk = 'w', recovery_wrap = 'r', recovery_hash = 'r' WHERE id = $1`,
+				w.p.user, randBytes(t, 16))
+			return err
+		})
+		was = read(w)
+	})
+	if got := read(w); got != was {
+		t.Fatalf("the account's own wraps: %s, were %s", got, was)
+	}
+}
+
+// Every column a clean answers for is a trace by itself: with nothing else
+// in the team it stops the forgetting, and the clean takes it, with its row
+// only where the row is the person's.
+func TestCleanEachTrace(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	owner, third, p := w.person(t), w.person(t), w.person(t)
+	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""})
+	w.put(t, owner, docSpec{teams: []docTeam{{id: team, role: "owner"}}})
+	w.exec(t, `UPDATE contract_workspaces SET named_at = clock_timestamp() - interval '1 hour'`)
+	w.exec(t, `UPDATE contract_state SET events_from = clock_timestamp() - interval '1 hour'`)
+	past := w.at(t, "-2 days")
+	device, gone := w.number(t, team), w.number(t, team)
+	w.reads(t, team, device, owner.user)
+	theirs, key := w.connection(t, team, owner.user, past), w.key(t, team, owner.user, uuid.Nil, past)
+	service := w.service(t, team, owner.user, past)
+	w.exec(t, `UPDATE mcp_connections SET status = 'revoked', revoked_at = clock_timestamp(), reader_notified_at = clock_timestamp()`)
+	hold, own := uuid.New(), uuid.New()
+	event := func(kind, key string, settled bool) string {
+		return `INSERT INTO item_events (event_id, tenant_id, type, item_id, dedupe_key, occurred_at, actor_kind, ledgered_at, settled_at, outcome, ` + key + `)
+			SELECT gen_random_uuid(), $1, '` + kind + `', '` + device.String() + `', gen_random_uuid()::text, clock_timestamp(), 'person', clock_timestamp(),
+				` + map[bool]string{true: `clock_timestamp(), 'accepted'`, false: `NULL, NULL`}[settled] + `, `
+	}
+	one := func(q string, args ...any) {
+		t.Helper()
+		w.in(t, team, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(context.Background(), q, args...); err != nil {
+				return fmt.Errorf("%s: %w", q, err)
+			}
+			return nil
+		})
+	}
+	one(`UPDATE devices SET deleted_by = $2, deleted_at = clock_timestamp(), purge_after = clock_timestamp() + interval '30 days', paused = true WHERE id = $1`, gone, owner.user)
+	one(`UPDATE devices SET paused = true, pause_cause = 'person', paused_at = clock_timestamp(), paused_by_kind = 'person' WHERE id = $1`, device)
+	one(`INSERT INTO device_transfers (device_id, source_workspace_id, target_workspace_id, actor_id) VALUES ($1, $2, gen_random_uuid(), $3)`, gone, team, owner.user)
+	one(`INSERT INTO mcp_outbound (id, tenant_id, connection_id, device_id, chat_key, kind, status, client_ref) VALUES (gen_random_uuid(), $1, $2, $3, 'c', 'send', 'sent', 'aaaaaaaaaaaaaaaaaaaaaa')`,
+		team, theirs, device)
+	one(`INSERT INTO device_notices (tenant_id, device_id, user_id, kind, raised_by_kind, until) VALUES ($1, $2, $3, 'number_deleted', 'person', clock_timestamp())`, team, gone, owner.user)
+	one(`INSERT INTO ai_usage_daily (tenant_id, day, authorization_id, device_id, feature, provider, model, keychain_id, origin, requester_id, items)
+		VALUES ($1, current_date, $2, $3, 'audio', 'google', 'm', gen_random_uuid(), 'console', $4, 4)`, team, theirs, device, owner.user)
+	one(`INSERT INTO contract_holds (id, workspace_id, user_id, sub, role, opened_by, operator, strands) VALUES ($1, $2, $3, $4, 'member', 'operator', 'ana', 1)`, hold, team, third.user, third.sub)
+	one(`INSERT INTO contract_held_grants (hold_id, tenant_id, device_id, epoch, sealed_dsk, created_at) VALUES ($1, $2, $3, 1, 'k', clock_timestamp())`, hold, team, device)
+	one(`INSERT INTO contract_holds (id, workspace_id, sub, role, opened_by, operator, strands, closed_at, closed_as)
+		VALUES ($1, $2, $3, 'member', 'operator', 'ana', 1, clock_timestamp(), 'gone')`, own, team, p.sub)
+	one(`INSERT INTO contract_kept_services (tenant_id, user_id, sub) VALUES ($1, $2, $3)`, team, service, owner.sub)
+	w.number(t, p.personal)
+	w.purged(t, p)
+
+	// Each sets the column with $1 the team and $2 the person, or their sub.
+	bySub := []string{"contract_kept_services.sub", "item_events.actor_sub", "item_events.reader_subs"}
+	traces := map[string]string{
+		"mcp_connections.created_by": `INSERT INTO mcp_connections (tenant_id, request_id, api_key_id, created_by, client_name, redirect_host, device_count, reader_kid,
+				status, expires_at, revoked_at, reader_notified_at)
+			SELECT $1, gen_random_uuid()::text, '` + key.String() + `', $2, 'Claude', 'claude.ai', 1, '0123456789abcdef', 'revoked', clock_timestamp(), clock_timestamp(), clock_timestamp()`,
+		"api_keys.acts_as":                 `INSERT INTO api_keys (tenant_id, prefix, key_hash, name, acts_as) VALUES ($1, 'aaaaaaaa', 'x', 'k', $2)`,
+		"mcp_connection_seen.user_id":      `INSERT INTO mcp_connection_seen (tenant_id, user_id, connection_id) VALUES ($1, $2, '` + theirs.String() + `')`,
+		"ai_keychain.user_id":              `INSERT INTO ai_keychain (id, tenant_id, user_id, provider, label, suffix, envelope) VALUES (gen_random_uuid(), $1, $2, 'google', 'Chave', 'abcd', '\x01')`,
+		"workspace_member_history.user_id": `INSERT INTO workspace_member_history (tenant_id, user_id, email) VALUES ($1, $2, 'a@example.com')`,
+
+		"tenants.mcp_switched_by":              `UPDATE tenants SET mcp_switched_by = $2 WHERE id = $1`,
+		"api_keys.created_by":                  `UPDATE api_keys SET created_by = $2 WHERE tenant_id = $1 AND id = '` + key.String() + `'`,
+		"devices.deleted_by":                   `UPDATE devices SET deleted_by = $2 WHERE tenant_id = $1 AND deleted_at IS NOT NULL`,
+		"devices.paused_by_user":               `UPDATE devices SET paused_by_kind = 'person', paused_by_user = $2 WHERE tenant_id = $1 AND deleted_at IS NULL`,
+		"device_key_grants.granted_by":         `UPDATE device_key_grants SET granted_by = $2 WHERE tenant_id = $1`,
+		"device_transfers.actor_id":            `UPDATE device_transfers SET actor_id = $2 WHERE source_workspace_id = $1`,
+		"mcp_outbound.decided_by":              `UPDATE mcp_outbound SET decided_by = $2 WHERE tenant_id = $1`,
+		"device_notices.raised_by":             `UPDATE device_notices SET raised_by = $2 WHERE tenant_id = $1`,
+		"item_events.actor_user_id":            event("linked", "actor_user_id", true) + `$2::uuid`,
+		"contract_holds.user_id":               `UPDATE contract_holds SET user_id = $2 WHERE workspace_id = $1 AND closed_at IS NOT NULL`,
+		"contract_held_grants.granted_by":      `UPDATE contract_held_grants SET granted_by = $2 WHERE tenant_id = $1`,
+		"contract_service_inviters.invited_by": `UPDATE contract_service_inviters SET invited_by = $2 WHERE tenant_id = $1`,
+
+		"ai_usage_daily.requester_id": `UPDATE ai_usage_daily SET requester_id = $2 WHERE tenant_id = $1`,
+		"contract_kept_services.sub":  `UPDATE contract_kept_services SET sub = $2 WHERE tenant_id = $1`,
+		"item_events.actor_sub":       event("linked", "actor_sub", true) + `$2::uuid`,
+		"item_events.reader_subs":     event("linked", "reader_subs", true) + `ARRAY[$2]::uuid[]`,
+		"item_events.reader_user_ids": event("identity_updated", "reader_user_ids", true) + `ARRAY[$2]::uuid[]`,
+	}
+	for name, end := range store.UserKeysForTest() {
+		if _, there := traces[name]; !there && (end == "null" || end == "delete") {
+			t.Errorf("%s has no case here", name)
+		}
+	}
+	traced := func(name string, want ...string) {
+		t.Helper()
+		got, err := w.c.ClosingTraces(ctx, p.sub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var left []string
+		for _, one := range got {
+			left = append(left, one.Left...)
+		}
+		if !slices.Equal(left, want) {
+			t.Errorf("%s: the traces are %v, want %v", name, left, want)
+		}
+	}
+	blocked := func(name string) {
+		t.Helper()
+		w.answers(t, p)
+		if end := w.forgets(t, p); end.Forgotten || !slices.Equal(end.Blockers, []store.ClosingBlocker{store.BlockerTracesLeft}) {
+			t.Fatalf("%s: the forgetting: %+v", name, end)
+		}
+	}
+	for name, set := range traces {
+		table, _, _ := strings.Cut(name, ".")
+		who := p.user
+		if slices.Contains(bySub, name) {
+			who = p.sub
+		}
+		traced("before "+name, []string(nil)...)
+		one(set, team, who)
+		rows := w.count(t, team, `SELECT count(*) FROM `+table)
+		// The one name for whoever is in such an event.
+		column := name
+		if strings.HasPrefix(name, "item_events.reader_") {
+			column = "item_events.actor_sub"
+		}
+		traced(name, column)
+		blocked(name)
+		if _, err := w.c.CleanClosing(ctx, p.sub, team); err != nil {
+			t.Fatalf("%s: the clean: %v", name, err)
+		}
+		traced("after "+name, []string(nil)...)
+		if store.UserKeysForTest()[name] == "delete" {
+			rows--
+		}
+		if n := w.count(t, team, `SELECT count(*) FROM `+table); n != rows {
+			t.Errorf("%s: %d rows after the clean, want %d", name, n, rows)
+		}
+	}
+
+	// One still owed to the platform goes there as it was first.
+	const owed = "an event the platform has not"
+	one(event("linked", "actor_sub", false)+`$2::uuid`, team, p.sub)
+	w.answers(t, p)
+	if _, err := w.c.CleanClosing(ctx, p.sub, team); err != nil {
+		t.Fatal(err)
+	}
+	if n := w.count(t, team, `SELECT count(*) FROM item_events WHERE settled_at IS NULL AND actor_sub = $1`, p.sub); n != 1 {
+		t.Fatal("an event still owed lost its actor")
+	}
+	traced(owed, "item_events.actor_sub")
+	blocked(owed)
+	w.settles(t)
+	if _, err := w.c.CleanClosing(ctx, p.sub, team); err != nil {
+		t.Fatal(err)
+	}
+	traced(owed + ", settled")
+	w.answers(t, p)
+	w.forgotten(t, p)
+}
+
+// A saved AI key of the person that another member's assistant uses ends
+// with the clean, and the assistant with it, told to its reader.
+func TestCleanEndsWhoUsesTheirKey(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	owner, p := w.person(t), w.person(t)
+	// The console took them out of the team: the key stayed.
+	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""})
+	past := w.at(t, "-2 days")
+	item := w.keychain(t, team, p.user, past)
+	uses, other := w.aiConnection(t, team, owner.user, item, past), w.aiConnection(t, team, owner.user, uuid.New(), past)
+	w.number(t, p.personal)
+	w.purged(t, p)
+	r, err := w.c.CleanClosing(ctx, p.sub, team)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Ended) != 1 || r.Ended[0].ID != uses.String() || r.Loss.SavedKeys != 1 || r.Loss.Assistants != 0 {
+		t.Fatalf("the clean: %+v, want %s ended", r, uses)
+	}
+	if got := w.reason(t, "mcp_connections", uses); got != "ai_key_deleted" || !w.revoked(t, "mcp_connections", uses) {
+		t.Errorf("the assistant that used it: %q", got)
+	}
+	if w.revoked(t, "mcp_connections", other) {
+		t.Error("an assistant with another key ended")
+	}
+	if n := w.count(t, team, `SELECT count(*) FROM ai_keychain`); n != 0 {
+		t.Errorf("%d saved keys left", n)
+	}
+	w.answers(t, p)
+	w.forgotten(t, p)
+}
+
+// The look through every workspace may take longer than an apply lives, and
+// stops no sign-in meanwhile: it holds nothing that storing a document
+// takes. Past its own time it says so, and nothing is written.
+func TestForgetLooksBeforeItsLocks(t *testing.T) {
+	ctx := context.Background()
+	const budget = 3 * time.Second
+	store.SetApplyLockTimeoutsForTest(t, 8*time.Second, 20*time.Second)
+	w := newApplyWorld(t)
+	p := w.person(t)
+	w.number(t, p.personal)
+	w.purged(t, p)
+	f := w.files(t, p.personal, nil)
+	forget := func() error { _, err := w.c.ForgetClosing(ctx, p.sub, f); return err }
+
+	t.Run("out of time", func(t *testing.T) {
+		store.SetApplyBudgetsForTest(t, time.Microsecond, budget)
+		w.unchanged(t, "a look out of time", store.ErrClosingLook, forget)
+	})
+
+	store.SetApplyBudgetsForTest(t, time.Minute, budget)
+	// Something the look reads in each workspace makes it wait.
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // let go below
+	var pid int
+	if _, err := tx.Exec(ctx, `LOCK TABLE workspace_member_history IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	// Another workspace, or there is nothing to look through.
+	w.team(t, "Vendas", applyMember{w.person(t).user, "owner", ""})
+	done := make(chan error, 1)
+	began := time.Now()
+	go func() { done <- forget() }()
+	waitBlockedOn(t, w.pool, pid, 1)
+	for _, row := range []string{`SELECT 1 FROM contract_state FOR UPDATE NOWAIT`, `SELECT 1 FROM contract_accounts FOR UPDATE NOWAIT`,
+		`SELECT 1 FROM contract_workspaces FOR UPDATE NOWAIT`, `SELECT 1 FROM tenants FOR UPDATE NOWAIT`} {
+		if _, err := w.pool.Exec(ctx, row); err != nil {
+			t.Errorf("beside the look, %s: %v", row, err)
+		}
+	}
+	time.Sleep(time.Until(began.Add(budget + 500*time.Millisecond)))
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("after a long look: %v", err)
+	}
+	if c, _ := w.closing(t, p); c.user != nil {
+		t.Fatal("the person is not forgotten")
+	}
 }

@@ -54,6 +54,9 @@ var (
 	workspaceLockTimeout = 500 * time.Millisecond
 	// applyBudget bounds one apply's whole transaction.
 	applyBudget = 10 * time.Second
+	// closingLookBudget bounds the look through every workspace that comes
+	// before a forgetting's apply (applyAfterTx).
+	closingLookBudget = 5 * time.Minute
 	// operatorLockTimeout bounds each lock an operator's command waits for.
 	operatorLockTimeout = 5 * time.Second
 )
@@ -324,26 +327,63 @@ func applyStateTx(ctx context.Context, tx pgx.Tx, apply, gate bool) (applyState,
 // included, and is run again after a deadlock. gate refuses any mode but
 // enforce. What ran out of time is ErrApplyBusy.
 func (c *Contract) applyTx(ctx context.Context, wait time.Duration, gate bool, fn func(context.Context, pgx.Tx, applyState) error) error {
+	return c.applyAfterTx(ctx, wait, gate, nil, fn)
+}
+
+// applyAfterTx is applyTx with look, unless nil, run first in the same
+// transaction: before contract_state and every other lock of an apply, and
+// for closingLookBudget (ErrClosingLook past it), so that a long one stops
+// nobody's sign-in.
+func (c *Contract) applyAfterTx(ctx context.Context, wait time.Duration, gate bool, look func(context.Context, pgx.Tx) error,
+	fn func(context.Context, pgx.Tx, applyState) error) error {
+	whole := applyBudget
+	if look != nil {
+		whole += closingLookBudget
+	}
 	err := retryDeadlock(ctx, func() error {
-		bounded, cancel := context.WithTimeout(ctx, applyBudget)
-		defer cancel()
-		err := pg.InTx(bounded, c.pool, func(tx pgx.Tx) error {
-			if err := setLockTimeoutTx(bounded, tx, wait); err != nil {
-				return err
-			}
-			st, err := applyStateTx(bounded, tx, true, gate)
-			if err != nil {
-				return err
-			}
-			return fn(bounded, tx, st)
+		err := inTime(ctx, whole, ErrApplyBusy, func(ctx context.Context) error {
+			return pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+				if err := setLockTimeoutTx(ctx, tx, wait); err != nil {
+					return err
+				}
+				if look != nil {
+					if err := inTime(ctx, closingLookBudget, ErrClosingLook, func(ctx context.Context) error {
+						if err := look(ctx, tx); err != nil {
+							return err
+						}
+						return scope(ctx, tx, uuid.Nil, uuid.Nil)
+					}); err != nil {
+						return err
+					}
+				}
+				return inTime(ctx, applyBudget, ErrApplyBusy, func(ctx context.Context) error {
+					st, err := applyStateTx(ctx, tx, true, gate)
+					if err != nil {
+						return err
+					}
+					return fn(ctx, tx, st)
+				})
+			})
 		})
-		if lockTimedOut(err) || err != nil && bounded.Err() != nil && ctx.Err() == nil {
+		if lockTimedOut(err) {
 			return ErrApplyBusy
 		}
 		return err
 	})
 	if errors.Is(err, ErrApplyBusy) {
 		obs.LoggerFrom(ctx).Warn("contract apply: another change holds a row; nothing is written")
+	}
+	return err
+}
+
+// inTime runs fn for at most d. A failure once that is spent, and not the
+// caller's own time, is spent.
+func inTime(ctx context.Context, d time.Duration, spent error, fn func(context.Context) error) error {
+	bounded, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	err := fn(bounded)
+	if err != nil && bounded.Err() != nil && ctx.Err() == nil {
+		return spent
 	}
 	return err
 }

@@ -568,7 +568,11 @@ func listServices(ctx context.Context, c *store.Contract, out io.Writer) error {
 		if k.CanEnd {
 			state = "a person holds every key it keeps, by their rows"
 		}
-		w.f("kept workspace=%s user=%s sub=%s kept=%s numbers=%d %s", k.Workspace, k.User, k.Sub, age(now, &k.KeptAt), len(k.Numbers), state)
+		sub := k.Sub.String()
+		if k.Sub == uuid.Nil {
+			sub = "forgotten"
+		}
+		w.f("kept workspace=%s user=%s sub=%s kept=%s numbers=%d %s", k.Workspace, k.User, sub, age(now, &k.KeptAt), len(k.Numbers), state)
 	}
 	for _, u := range unknown {
 		w.f("inviter_unknown workspace=%s user=%s keys=%d", u.Workspace, u.User, u.Keys)

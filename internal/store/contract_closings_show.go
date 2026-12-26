@@ -301,7 +301,11 @@ func (c *Contract) ClosingOf(ctx context.Context, sub uuid.UUID, files *ClosingF
 		if err != nil {
 			return err
 		}
-		if out.Blockers, err = s.blockersTx(ctx, tx, files); err != nil {
+		traces, err := closingTracesTx(ctx, tx, s.user, sub, s.personal)
+		if err != nil {
+			return err
+		}
+		if out.Blockers, err = s.blockersTx(ctx, tx, files, traces); err != nil {
 			return err
 		}
 		waits := slices.ContainsFunc(out.Numbers, func(n ClosingNumber) bool { return n.Logout == LogoutWaiting })

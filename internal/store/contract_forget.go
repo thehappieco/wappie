@@ -175,6 +175,7 @@ func workspaceTracesTx(ctx context.Context, tx pgx.Tx, workspace, user, sub uuid
 		found(k.table+"."+k.column, k.rows())
 	}
 	found("ai_usage_daily.requester_id", `ai_usage_daily x WHERE x.tenant_id = $1 AND x.requester_id = $2`)
+	found("contract_kept_services.sub", `contract_kept_services x WHERE x.tenant_id = $1 AND x.sub = $3`)
 	found("item_events.actor_sub", `item_events x WHERE x.tenant_id = $1 AND `+codeEventSQL)
 	err := withQuarantine(ctx, tx, func() error {
 		return tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM mcp_connections c WHERE c.tenant_id = $1 AND c.created_by = $2 AND `+waitingAssistantSQL+`),
@@ -305,6 +306,11 @@ func cleanWorkspaceTx(ctx context.Context, tx pgx.Tx, workspace, user, sub uuid.
 	// What they asked of other people's assistants stays in the workspace's
 	// sums: the id is part of the row's key, so one of nobody replaces it.
 	if _, err := tx.Exec(ctx, `UPDATE ai_usage_daily SET requester_id = $3 WHERE tenant_id = $1 AND requester_id = $2`, workspace, user, uuid.New()); err != nil {
+		return err
+	}
+	// A service account their recovery stopped stays the workspace's, kept
+	// for nobody (KeptService.Sub).
+	if _, err := tx.Exec(ctx, `UPDATE contract_kept_services SET sub = $3 WHERE tenant_id = $1 AND sub = $2`, workspace, sub, uuid.Nil); err != nil {
 		return err
 	}
 	// One the contract still owes the platform is left until it went.
@@ -459,8 +465,8 @@ var errClosingMoving = fmt.Errorf("%w: %s", ErrApplyBusy, HeldWorkspaceMoving)
 // blockersTx lists what still keeps the closing's person from being
 // forgotten, in a fixed order. files is a look at the bucket, nil when the
 // caller did not look: a forgetting then counts it as a blocker, a look
-// does not.
-func (s closingStep) blockersTx(ctx context.Context, tx pgx.Tx, files *ClosingFiles) ([]ClosingBlocker, error) {
+// does not. traces is closingTracesTx's.
+func (s closingStep) blockersTx(ctx context.Context, tx pgx.Tx, files *ClosingFiles, traces []ClosingTraces) ([]ClosingBlocker, error) {
 	var out []ClosingBlocker
 	add := func(blocked bool, b ClosingBlocker) {
 		if blocked {
@@ -523,13 +529,53 @@ func (s closingStep) blockersTx(ctx context.Context, tx pgx.Tx, files *ClosingFi
 		return nil, err
 	}
 	add(member, BlockerStillMember)
-	traces, err := closingTracesTx(ctx, tx, s.user, s.Sub, s.personal)
-	if err != nil {
-		return nil, err
-	}
 	add(slices.ContainsFunc(traces, func(t ClosingTraces) bool { return len(t.Left) > 0 }), BlockerTracesLeft)
 	add(hold, BlockerHoldOpen)
 	return out, nil
+}
+
+// closingLook is the look through every workspace that comes before a
+// forgetting. It takes time with their number, so it holds none of an
+// apply's locks, but the person's: from the lock to the commit no row can
+// name them by a key to users, which is all a forgetting would delete.
+type closingLook struct {
+	user, personal uuid.UUID
+	traces         []ClosingTraces
+}
+
+// closingLookTx looks for sub's person. nil, with no look and no lock for longer
+// than an apply holds it, for a closing not approved, before its date, or of an
+// active account: not_allowed stops the forgetting then.
+func closingLookTx(ctx context.Context, tx pgx.Tx, sub uuid.UUID) (*closingLook, error) {
+	var l closingLook
+	var home uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT pi.user_id, l.tenant_id, coalesce(t.id, $2) FROM contract_closings cl
+		JOIN platform_identities pi ON pi.sub = cl.sub AND pi.user_id = cl.user_id
+		JOIN user_logins l ON l.user_id = pi.user_id LEFT JOIN tenants t ON t.personal_owner_id = pi.user_id
+		WHERE cl.sub = $1 AND `+openClosingSQL+` AND cl.approved_at IS NOT NULL AND cl.purge_due_at <= clock_timestamp()`, sub, uuid.Nil).
+		Scan(&l.user, &home, &l.personal)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// In a sign-in's order, as closingPersonTx.
+	if err := lockPasskeyRegistration(ctx, tx, l.user); err != nil {
+		return nil, err
+	}
+	if err := scope(ctx, tx, home, uuid.Nil); err != nil {
+		return nil, err
+	}
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM users WHERE id = $1 FOR UPDATE`, l.user).Scan(&status); err != nil {
+		return nil, fmt.Errorf("store: the closing's person: %w", err)
+	}
+	if status == "active" {
+		return nil, nil
+	}
+	l.traces, err = closingTracesTx(ctx, tx, l.user, sub, l.personal)
+	return &l, err
 }
 
 // ClosingEnd is what a ForgetClosing did.
@@ -556,24 +602,30 @@ type ClosingEnd struct {
 // The hold's end lets a later call delete it.
 //
 // Everything is one transaction: a blocker, or a statement the database
-// refuses, writes nothing.
+// refuses, writes nothing. Its look through every workspace comes first
+// (closingLook), and one that runs out of time is ErrClosingLook.
 func (c *Contract) ForgetClosing(ctx context.Context, sub uuid.UUID, files *ClosingFiles) (ClosingEnd, error) {
 	var out ClosingEnd
-	err := c.applyTx(ctx, applyLockTimeout, false, func(ctx context.Context, tx pgx.Tx, st applyState) error {
+	var look *closingLook
+	err := c.applyAfterTx(ctx, applyLockTimeout, false, func(ctx context.Context, tx pgx.Tx) (err error) {
+		look, err = closingLookTx(ctx, tx, sub)
+		return err
+	}, func(ctx context.Context, tx pgx.Tx, st applyState) error {
 		out = ClosingEnd{}
 		s, err := closingStepTx(ctx, tx, st, sub)
 		if err != nil {
 			return err
 		}
-		// The stronger lock: no new row can name the person from here on.
-		if err := scope(ctx, tx, s.home, uuid.Nil); err != nil {
+		var traces []ClosingTraces
+		if look != nil {
+			traces = look.traces
+		}
+		if out.Blockers, err = s.blockersTx(ctx, tx, files, traces); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, s.user); err != nil {
-			return err
-		}
-		if out.Blockers, err = s.blockersTx(ctx, tx, files); err != nil {
-			return err
+		if look == nil && !slices.Contains(out.Blockers, BlockerNotAllowed) || look != nil && (look.user != s.user || look.personal != s.personal) {
+			// It became another closing, or an approved one, since the look.
+			return ErrApplyBusy
 		}
 		held := slices.Equal(out.Blockers, []ClosingBlocker{BlockerHoldOpen})
 		if len(out.Blockers) > 0 && !held {

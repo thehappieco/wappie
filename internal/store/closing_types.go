@@ -59,6 +59,10 @@ var (
 	ErrClosingForgotten = errors.New("store: this account is already forgotten")
 	// ErrClosingPurging refuses a cancel once a number's purge began.
 	ErrClosingPurging = errors.New("store: the purge of this closing's numbers began and cannot be undone")
+	// ErrClosingLook is a forgetting whose look through every workspace took
+	// longer than closingLookBudget. Nothing is held by another: trying
+	// again is no use.
+	ErrClosingLook = errors.New("store: the look for the person in every workspace took too long")
 	// ErrClosingScrubbed refuses a cancel once the person's name and
 	// address are gone.
 	ErrClosingScrubbed = errors.New("store: this closing's name and address are already gone")

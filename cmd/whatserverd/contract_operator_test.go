@@ -810,7 +810,9 @@ func TestOperatorEndsAKeptService(t *testing.T) {
 	w.exec(t, w.team, `INSERT INTO device_permissions (tenant_id, device_id, user_id, can_read, can_send, can_manage) VALUES ($1, $2, $3, true, false, false)
 			ON CONFLICT (tenant_id, device_id, user_id) DO UPDATE SET can_read = true, can_send = false, can_manage = false`,
 		w.team, device, w.owner.user)
-	w.does(t, 0, words("services"), "a person holds every key it keeps")
+	// Its person forgotten since, it is kept for nobody.
+	execSQL(t, w.pool, `UPDATE contract_kept_services SET sub = $1`, uuid.Nil)
+	w.does(t, 0, words("services"), "a person holds every key it keeps", "sub=forgotten")
 	w.refuses(t, end, "goes for good", device.String(), "open an old message of each", "-confirmed -by NAME")
 	w.does(t, 0, confirmed, "ended: service account workspace="+w.team.String())
 	if n := w.count(t, w.team, `SELECT (SELECT count(*) FROM device_key_grants WHERE user_id = $1) + (SELECT count(*) FROM workspace_memberships WHERE user_id = $1)`,

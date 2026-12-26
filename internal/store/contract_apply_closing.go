@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -253,13 +254,20 @@ func (r *applyRun) deletedIn(ctx context.Context, workspace uuid.UUID) (found bo
 	return found, err
 }
 
+// platformCopies is how old a copy of itself the platform may go back to.
+const platformCopies = 90 * 24 * time.Hour
+
 // doubtClosingsTx takes back the confirmation and the approval of the open
-// closing of sub, or of every sub for nil: something other than closed was
-// heard, or nothing the platform said counts any more. The numbers' dates
-// stay, behind the gate, so no workspace is waited for.
+// closing of sub: something other than closed was heard. For nil it is of
+// every sub, since another generation began, but of the emptied accounts
+// (scrubTx) whose closing is in every copy the platform can have gone back
+// to: nothing of theirs is left to save, and once the platform keeps their
+// closing no more (outlivedTx) nothing could confirm it again. The numbers'
+// dates stay, behind the gate, so no workspace is waited for.
 func doubtClosingsTx(ctx context.Context, tx pgx.Tx, sub *uuid.UUID) error {
-	tag, err := tx.Exec(ctx, `UPDATE contract_closings SET confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL
-		WHERE ($1::uuid IS NULL OR sub = $1) AND canceled_at IS NULL AND forgotten_at IS NULL AND confirmed_at IS NOT NULL`, sub)
+	tag, err := tx.Exec(ctx, `UPDATE contract_closings cl SET confirmed_at = NULL, purge_due_at = NULL, approved_at = NULL, approved_by = NULL
+		WHERE (cl.sub = $1 OR $1::uuid IS NULL AND NOT (cl.seen_at < clock_timestamp() - $2::interval AND `+scrubbedClosingSQL+`))
+		  AND `+openClosingSQL+` AND cl.confirmed_at IS NOT NULL`, sub, platformCopies)
 	if err == nil && tag.RowsAffected() > 0 {
 		obs.LoggerFrom(ctx).Warn("contract: a closing's confirmation and approval no longer count", "closings", tag.RowsAffected())
 	}

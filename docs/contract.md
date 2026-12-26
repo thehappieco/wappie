@@ -2283,7 +2283,10 @@ WARN "contract: sign-in refused" (`reason` `account_disabled`,
 rows takes them in one order: `contract_state`, then `contract_accounts`
 by sub and `contract_workspaces` by id, then the workspace (`FOR KEY
 SHARE`, behind a purge's `FOR UPDATE`), then its `item_events` rows in
-`seq` order, with a retry on a deadlock.
+`seq` order, with a retry on a deadlock. The end of a closing takes its
+person's row before any of them, and looks through every workspace with only
+that held: the look grows with the workspaces there are, and no sign-in
+waits for it.
 
 ## What enforce adds
 
@@ -2421,10 +2424,12 @@ operator's command waits 5 seconds for a lock.
 - **Any other status ends a closing.** A document that is not closed, or an
   answer that says so without replacing the stored one, takes back the
   closing's confirmation and approval as soon as it is stored, in every
-  mode; so does another generation. Applied, a document that is not closed
-  brings back, paused, the numbers the closing had deleted, gives those the
-  person had deleted their 30 days again, at least 7 from then, and deletes
-  the record. A number whose purge had begun cannot come back: what is left
+  mode; so does another generation, but for a person of whom only the account
+  is left, for a [hold](#held-removals), and whose closing is over 90 days
+  old: no copy the platform goes back to is from before it. Applied, a
+  document that is not closed brings back, paused, the numbers the closing
+  had deleted, gives those the person had deleted their 30 days again, at
+  least 7 from then, and deletes the record. A number whose purge had begun cannot come back: what is left
   of it is held, and only an operator's `purge-deleted -device ID -now`, or
   its active owner's [purge at once](devices.md#purging-at-once), goes on
   with it. When a client still holds a number, its phone is linked again as
@@ -2451,8 +2456,9 @@ deleted number's too, that no active person holds with Read. Such a one is
 to get one, and no new number (`contract_kept_services`). It counts in the
 item's `other_backups`, but not for Wappie's own refusals: nobody opens
 anything with it, so the last person beside it is the number's last reader
-(`last_device_reader`). Nothing removes it by itself, and the console
-cannot either: a removal, a disable, a revoked key and any change of its
+(`last_device_reader`). Once the person whose recovery stopped it is
+forgotten, it is kept for nobody (`sub=forgotten`). Nothing removes it by
+itself, and the console cannot either: a removal, a disable, a revoked key and any change of its
 flags answer 409 `service_kept` (`conflict` on the socket). An operator
 ends it, and is refused while a key it keeps has no active person. A row
 that says one has it proves nothing, so a person first opens an old message

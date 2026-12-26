@@ -125,7 +125,8 @@ func removeStandingServiceTx(ctx context.Context, tx pgx.Tx, tenant, service uui
 // KeptService is one service account kept only for its keys.
 type KeptService struct {
 	Workspace, User uuid.UUID
-	// Sub is the person whose recovery stopped it.
+	// Sub is the person whose recovery stopped it, Nil once they are
+	// forgotten.
 	Sub    uuid.UUID
 	KeptAt time.Time
 	// Numbers are those it holds a key of.
