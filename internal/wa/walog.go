@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 
+	signallog "go.mau.fi/libsignal/logger"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -161,3 +162,25 @@ func (a *slogAdapter) Debugf(msg string, args ...any) {
 func (a *slogAdapter) Sub(module string) waLog.Logger {
 	return &slogAdapter{lg: a.lg, module: a.module + "/" + module, wire: a.wire, redactJIDs: a.redactJIDs}
 }
+
+// LogSignal sends the Signal library's lines to lg. They went to stdout past
+// the log and its mask, and the library has one logger for the whole process:
+// a start sets it once, before any client runs.
+func LogSignal(lg *slog.Logger) {
+	var l signallog.Loggable = signalAdapter{lg}
+	signallog.Setup(&l)
+}
+
+type signalAdapter struct{ lg *slog.Logger }
+
+func (a signalAdapter) log(level slog.Level, caller, msg string) {
+	a.lg.Log(context.Background(), level, msg, "module", "signal", "caller", caller)
+}
+
+// Debug says nothing, even in the wire log: its lines are the sessions' keys
+// and the messages' bodies.
+func (a signalAdapter) Debug(string, string)       {}
+func (a signalAdapter) Info(caller, msg string)    { a.log(slog.LevelInfo, caller, msg) }
+func (a signalAdapter) Warning(caller, msg string) { a.log(slog.LevelWarn, caller, msg) }
+func (a signalAdapter) Error(caller, msg string)   { a.log(slog.LevelError, caller, msg) }
+func (a signalAdapter) Configure(string)           {}

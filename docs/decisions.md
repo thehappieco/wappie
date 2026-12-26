@@ -1038,7 +1038,8 @@ that a database error quotes, or a reply that Go's HTTP client never asked for,
 is cut whole. What a program writes to
 stderr without its logger (the error it stops with, and Go's own log package,
 which net/http's servers use) goes through the same mask, since a unit's
-stderr is its journal. Only a crash of the Go runtime itself does not. A search of the pilot's whole
+stderr is its journal, and the Signal library, which printed to stdout, has the
+logger. Only a crash of the Go runtime itself does not. A search of the pilot's whole
 log found that no secret had ever been written this way.
 
 **The account wrap is bound to the address.** Every other seal carries its row

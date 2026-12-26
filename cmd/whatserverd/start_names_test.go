@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	signallog "go.mau.fi/libsignal/logger"
+
 	"whatserver2/internal/migrate"
 	"whatserver2/internal/pgtest"
 )
@@ -53,7 +55,11 @@ func TestServeListensBeforeTheNames(t *testing.T) {
 	}
 
 	// It returns once the listener is up, although the first step waits.
+	signallog.Logger = nil
 	a, base, stop := startServe(t, serveOptions{nameSteps: steps})
+	if signallog.Logger == nil {
+		t.Error("the Signal library still has its own logger, which prints past the mask")
+	}
 	if !slices.Contains(a.started, "names and groups") {
 		t.Fatalf("a normal start did not start the names: %q", a.started)
 	}
