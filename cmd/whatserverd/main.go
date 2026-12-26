@@ -436,6 +436,8 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 		return nil, nil, err
 	}
 
+	wa.LogSignal(lg)
+
 	// whatsmeow owns the schema of its own tables and runs its own migrations,
 	// so it gets its own connection rather than sharing one of ours. Two
 	// systems responsible for one database's shape is a bad trade.

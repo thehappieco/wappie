@@ -141,12 +141,18 @@ func TestProdGuards(t *testing.T) {
 	})
 	t.Run("rejects the wire log", func(t *testing.T) {
 		minimalEnv(t)
-		t.Setenv("WS_ENV", "prod")
 		t.Setenv("WS_POSTGRES_DSN", "postgres://user:pw@db/whatserver2")
 		t.Setenv("WS_LOG_WIRE", "true")
-		err := mustFail(t)
-		if !strings.Contains(err.Error(), "plaintext") {
-			t.Errorf("error = %v", err)
+		// Unset is dev for everything else.
+		for _, env := range []string{"prod", ""} {
+			t.Setenv("WS_ENV", env)
+			if err := mustFail(t); !strings.Contains(err.Error(), "plaintext") {
+				t.Errorf("WS_ENV=%q: error = %v", env, err)
+			}
+		}
+		t.Setenv("WS_ENV", "dev")
+		if cfg, err := Load(); err != nil || !cfg.Log.Wire {
+			t.Errorf("WS_ENV=dev: %v %v", cfg.Log.Wire, err)
 		}
 	})
 	t.Run("requires the login decoy key", func(t *testing.T) {

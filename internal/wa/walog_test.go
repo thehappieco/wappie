@@ -6,7 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	signallog "go.mau.fi/libsignal/logger"
+	"go.mau.fi/libsignal/protocol"
 	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -79,5 +82,25 @@ func TestTheWireLogKeepsTheNode(t *testing.T) {
 	NewWireLogger(slog.New(slog.NewTextHandler(&buf, nil)), "device").Warnf("slow: %s", &waBinary.Node{Tag: "iq", Attrs: waBinary.Attrs{"id": "abc"}})
 	if !strings.Contains(buf.String(), "abc") {
 		t.Error(buf.String())
+	}
+}
+
+// The Signal library's own line, for a message it cannot read, is a record of
+// the log like any other, and its debug lines are none.
+func TestTheSignalLibraryLogsThroughTheLogger(t *testing.T) {
+	before := signallog.Logger
+	t.Cleanup(func() { signallog.Logger = before })
+	var buf bytes.Buffer
+	LogSignal(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+	signallog.Debug("Decrypting ciphertext body: ", "hello")
+	if buf.Len() != 0 {
+		t.Fatalf("a debug line reached the log: %s", buf.String())
+	}
+	if _, err := protocol.NewSignalMessageFromBytes([]byte("\x33not a message"), store.SignalProtobufSerializer.SignalMessage); err == nil {
+		t.Fatal("the library read a message that is none, so this test proves nothing")
+	}
+	if got := buf.String(); !strings.Contains(got, "level=ERROR") || !strings.Contains(got, "signal message: ") || !strings.Contains(got, "module=signal caller=ProtoBufferSerializer.go:") {
+		t.Errorf("the library's line: %q", got)
 	}
 }

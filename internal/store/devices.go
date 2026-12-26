@@ -186,12 +186,14 @@ func (d *Devices) Create(ctx context.Context, tenantID, label string, mode wa.Re
 func (d *Devices) CreateWithID(ctx context.Context, tenantID, id, label string,
 	mode wa.ReceiptMode) (Device, error) {
 	dev := Device{TenantID: tenantID, ArchiveTenantID: tenantID, Label: label, Status: wa.StatusNew, ReceiptMode: mode}
-	var chosen *string
+	var chosen *uuid.UUID
 	if id != "" {
-		if _, err := uuid.Parse(id); err != nil {
-			return Device{}, fmt.Errorf("store: %q is not a device id: %w", id, err)
+		// As in Get; nor does the error say it, since the caller logs that.
+		parsed, err := uuid.Parse(id)
+		if err != nil {
+			return Device{}, errors.New("store: the device id asked for is not one")
 		}
-		chosen = &id
+		chosen = &parsed
 	}
 	err := pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
@@ -262,9 +264,15 @@ func (d *Devices) Resolve(ctx context.Context, tenantID, idOrPrefix string) (Dev
 
 // Get loads one device.
 func (d *Devices) Get(ctx context.Context, tenantID, deviceID string) (Device, error) {
+	// The parsed id goes to Postgres, never the text a client typed: Postgres
+	// logs a value it cannot read, and uuid.Parse takes forms Postgres does not.
+	id, err := uuid.Parse(deviceID)
+	if err != nil {
+		return Device{}, fmt.Errorf("%w: %s", ErrNotFound, deviceID)
+	}
 	var dev Device
-	err := pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, selectDevices+` AND id = $1`, deviceID)
+	err = pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, selectDevices+` AND id = $1`, id)
 		return scanDevice(row, &dev)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {

@@ -67,7 +67,7 @@ logs and retention.
 
 | # | Severity | Finding | Fix | Test |
 |---|---|---|---|---|
-| D1 | High | `WS_LOG_LEVEL=debug` forwarded whatsmeow traces, putting plaintext messages in logs. | whatsmeow debug output is discarded; `WS_LOG_WIRE` explicitly enables it and is refused in `WS_ENV=prod`. | `walog_test.go`, `config_test.go` "rejects the wire log" |
+| D1 | High | `WS_LOG_LEVEL=debug` forwarded whatsmeow traces, putting plaintext messages in logs. | whatsmeow debug output is discarded; `WS_LOG_WIRE` explicitly enables it and is refused unless `WS_ENV=dev` is set. | `walog_test.go`, `config_test.go` "rejects the wire log" |
 | D2 | Medium | Numbers, JIDs and email addresses appeared in INFO/WARN/ERROR output. | `obs.Redact` through `ReplaceAttr` on every string attribute and message: a JID becomes `…1234@server`, an email becomes `f…@domain`. | `redact_test.go` |
 | D3 | Medium | No retention, purging or third-party erasure. | `tenants.retention_days` (migration 0019), `whatserverd retention`, hourly `maintain` job; `whatserverd erase -id` removes one person across all devices. | `TestAPurgeTakesOldRowsAndOnlyTheOrphanedObjects`, `TestErasureRemovesOnePersonAcrossTheArchive` |
 | D4 | Medium | Deleting a device or running `reset-archive` left objects in the bucket. | Orphaned objects (referenced by no tenant `media` row) are removed after deletion; `reset-archive` removes all tenant objects. | covered by D3 tests (orphan calculation) |

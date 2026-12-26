@@ -119,7 +119,8 @@ func (b BundleRelay) MarshalJSON() ([]byte, error) {
 // RefusalError is a reader refusing what it was handed, with its code. It
 // is ErrReaderRefused to errors.Is.
 type RefusalError struct {
-	// Code is the reader's error code, "unspecified" when it gave none.
+	// Code is the reader's error code, "unspecified" when it gave none that
+	// is one.
 	Code string
 	// Status is the reader's answer, 400 or 409; 0 when it was not said.
 	Status int
@@ -259,12 +260,13 @@ func readAnswer(resp *http.Response) (int, []byte, error) {
 }
 
 // readerCode pulls the reader's error code out of a refusal, for the log.
-// Only the code: the message is the reader's business.
+// Only the code, and only what is shaped like one: the message is the
+// reader's business.
 func readerCode(body []byte) string {
 	var e struct {
 		Code string `json:"code"`
 	}
-	if json.Unmarshal(body, &e) != nil || e.Code == "" {
+	if json.Unmarshal(body, &e) != nil || !codePattern.MatchString(e.Code) {
 		return "unspecified"
 	}
 	return e.Code
