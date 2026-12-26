@@ -24,8 +24,7 @@ import (
 )
 
 // The gate on a closing account's numbers (closing_gate.go), their deletion
-// by the closing and their way back. The steps that move a closing on are
-// not written yet, so its confirmation and approval are SQL here.
+// by the closing and their way back.
 
 // closes stores and applies p's closed document.
 func (w *applyWorld) closes(t *testing.T, p applyPerson) {
@@ -35,19 +34,24 @@ func (w *applyWorld) closes(t *testing.T, p applyPerson) {
 	w.apply(t, p)
 }
 
+// confirms confirms p's closing, seen 29 days ago: its date passed.
 func (w *applyWorld) confirms(t *testing.T, p applyPerson) {
 	t.Helper()
-	w.exec(t, `UPDATE contract_closings SET confirmed_at = clock_timestamp(), purge_due_at = clock_timestamp() - interval '1 minute' WHERE sub = $1`, p.sub)
+	w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - interval '29 days' WHERE sub = $1 AND confirmed_at IS NULL`, p.sub)
+	w.answers(t, p)
+	w.clears(t, p)
+	if _, err := w.c.ConfirmClosing(context.Background(), p.sub); err != nil {
+		t.Fatalf("the confirmation: %v", err)
+	}
 }
 
-// approves is an approval whose date passed, with the platform's answer
-// after the closing: every deleted number of p's is due.
+// approves is an approval for now: every deleted number of p's is due.
 func (w *applyWorld) approves(t *testing.T, p applyPerson) {
 	t.Helper()
 	w.confirms(t, p)
-	w.exec(t, `UPDATE contract_closings SET approved_at = clock_timestamp(), approved_by = 'Operador' WHERE sub = $1`, p.sub)
-	w.moveDates(t, p, "-1 minute")
-	w.answers(t, p)
+	if _, _, err := w.c.ApproveClosing(context.Background(), p.sub, store.ClosingApproval{By: "Operador", Numbers: w.deletedNumbers(t, p), Now: true}); err != nil {
+		t.Fatalf("the approval: %v", err)
+	}
 }
 
 // moveDates puts every deleted number of p's at the clock plus offset.
