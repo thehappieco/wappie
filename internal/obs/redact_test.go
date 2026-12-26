@@ -2,9 +2,17 @@ package obs
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestIdentifiersAreMaskedOnTheWayOut(t *testing.T) {
@@ -17,6 +25,20 @@ func TestIdentifiersAreMaskedOnTheWayOut(t *testing.T) {
 		"felipe.restum@example.com":                                  "f…@example.com",
 		"status@broadcast":                                           "status@broadcast",
 		"no identifier here":                                         "no identifier here",
+		// Two numbers with one space between them.
+		"5511999998888 5511777776666": "…8888 …6666",
+		// The Signal library's addresses: a number, and a hidden contact.
+		"no signal session established with 5511999998888:26": "no signal session established with …8888:26",
+		"no session with 123456789012345_1:0 yet":             "no session with …2345_1:0 yet",
+		// URLs: the query, a password, and one that no parser takes.
+		`Get "https://mmg.whatsapp.net/v/t62?ccb=1&oh=abc": EOF`:   `Get "https://mmg.whatsapp.net/v/t62?…": EOF`,
+		"postgres://user:hunter2@db:5432/x?sslmode=disable":        "postgres://user:…@db:5432/x?…",
+		`parse "postgres://user:hun/t@er%2@db:5432/x": bad escape`: `parse "postgres://user:…@db:5432/x": bad escape`,
+		"http://127.0.0.1:18093/healthz":                           "http://127.0.0.1:18093/healthz",
+		// The same secrets outside a URL.
+		"host=db user=u password=hunter2 dbname=x": "host=db user=u password=… dbname=x",
+		`password='two words' dbname=x`:            "password=… dbname=x",
+		"Credential=AKIA/2026, Signature=abc":      "Credential=…, Signature=…",
 	}
 	for in, want := range cases {
 		if got := Redact(in); got != want {
@@ -39,5 +61,86 @@ func TestTheProcessLoggerRedactsEveryStringAttribute(t *testing.T) {
 	}
 	if !strings.Contains(out, "…8888@s.whatsapp.net") || !strings.Contains(out, "a…@example.com") {
 		t.Errorf("the masked forms are missing: %s", out)
+	}
+}
+
+// net/http's own error, not one written here: it is what an upload to
+// WhatsApp that fails puts in the log, with the whole URL in it.
+func TestAnHTTPErrorLosesItsURLsQuery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://media.example/mms/image/x?auth=live-token&token=other", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = http.DefaultClient.Do(req) //nolint:bodyclose // it never answers
+	if err == nil || !strings.Contains(err.Error(), "live-token") {
+		t.Fatalf("the error no longer names the URL, so this test proves nothing: %v", err)
+	}
+	for name, handler := range map[string]func(*bytes.Buffer, *slog.HandlerOptions) slog.Handler{
+		"json": func(b *bytes.Buffer, o *slog.HandlerOptions) slog.Handler { return slog.NewJSONHandler(b, o) },
+		"text": func(b *bytes.Buffer, o *slog.HandlerOptions) slog.Handler { return slog.NewTextHandler(b, o) },
+	} {
+		var buf bytes.Buffer
+		slog.New(handler(&buf, &slog.HandlerOptions{ReplaceAttr: redactAttr})).
+			Error("upload to WhatsApp failed", "error", fmt.Errorf("sending: %w", err))
+		if out := buf.String(); strings.Contains(out, "live-token") || strings.Contains(out, "other") ||
+			!strings.Contains(out, "media.example/mms/image/x?…") || !strings.Contains(out, "context canceled") {
+			t.Errorf("%s: %s", name, out)
+		}
+	}
+}
+
+type stringer struct{ to string }
+
+func (s stringer) MarshalText() ([]byte, error) { return []byte(s.to), nil }
+
+type nilError struct{ text string }
+
+func (e *nilError) Error() string { return e.text }
+
+func TestEveryKindOfAttributeIsRedacted(t *testing.T) {
+	const phone = "5511999998888"
+	for name, v := range map[string]any{
+		"error":       errors.New("no session for " + phone + "@s.whatsapp.net"),
+		"text value":  stringer{phone + "@s.whatsapp.net"},
+		"list":        []string{"a", phone + "@lid"},
+		"struct":      struct{ Chat string }{phone + "@g.us"},
+		"unencodable": map[string]any{phone + "@lid": func() {}},
+	} {
+		var buf bytes.Buffer
+		slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{ReplaceAttr: redactAttr})).Warn("x", "v", v)
+		if out := buf.String(); strings.Contains(out, phone) || !strings.Contains(out, "…8888@") || !json.Valid(buf.Bytes()) {
+			t.Errorf("%s: %s", name, out)
+		}
+	}
+}
+
+// What holds nothing to mask is logged exactly as before.
+func TestOtherAttributesKeepTheirShape(t *testing.T) {
+	var none *nilError
+	attrs := []any{
+		"n", 1234567890123, "d", time.Second, "at", time.Unix(0, 0).UTC(), "b", true, "nil", nil,
+		"list", []int{1, 2}, "map", map[string]int{"a": 1}, "level", slog.LevelWarn,
+		"id", uuid.MustParse("019a0000-0000-7000-8000-000000000001"),
+	}
+	var plain, redacted bytes.Buffer
+	drop := func(_ []string, a slog.Attr) slog.Attr {
+		if a.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return a
+	}
+	slog.New(slog.NewJSONHandler(&plain, &slog.HandlerOptions{ReplaceAttr: drop})).Info("x", attrs...)
+	slog.New(slog.NewJSONHandler(&redacted, &slog.HandlerOptions{ReplaceAttr: func(g []string, a slog.Attr) slog.Attr {
+		return redactAttr(g, drop(g, a))
+	}})).Info("x", attrs...)
+	if plain.String() != redacted.String() {
+		t.Errorf("changed:\n%s%s", plain.String(), redacted.String())
+	}
+	redacted.Reset()
+	slog.New(slog.NewJSONHandler(&redacted, &slog.HandlerOptions{ReplaceAttr: redactAttr})).Info("x", "error", error(none))
+	if !strings.Contains(redacted.String(), "nil") {
+		t.Errorf("a nil error in an interface: %s", redacted.String())
 	}
 }

@@ -279,7 +279,8 @@ func Load() (Config, error) {
 	if cfg.Postgres.DSN == "" {
 		bad("WS_POSTGRES_DSN is required")
 	} else if _, err := url.Parse(cfg.Postgres.DSN); err != nil {
-		bad("WS_POSTGRES_DSN is not a valid URL: %v", err)
+		// Not the reason: url.Parse quotes the whole of it, password and all.
+		bad("WS_POSTGRES_DSN is not a valid URL (a password's special characters must be percent-encoded)")
 	}
 	// Object storage is not required yet: media lands in phase 4 and nothing
 	// reads this until then. Demanding credentials for an unimplemented
@@ -344,8 +345,16 @@ func defaultLogFormat(e Env) string {
 // RedactedDSN returns the Postgres DSN with the password replaced, for logs.
 func (p Postgres) RedactedDSN() string {
 	u, err := url.Parse(p.DSN)
-	if err != nil {
+	if err != nil || u.Scheme == "" {
+		// Without a scheme it is the "host=… password=…" form.
 		return "<unparseable>"
+	}
+	q := u.Query()
+	for name := range q {
+		if strings.Contains(strings.ToLower(name), "password") {
+			q.Set(name, "xxxxx")
+			u.RawQuery = q.Encode()
+		}
 	}
 	if u.User != nil {
 		if _, hasPassword := u.User.Password(); hasPassword {

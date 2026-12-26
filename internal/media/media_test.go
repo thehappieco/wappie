@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -575,6 +576,22 @@ func TestUploadRefusesWhatItShould(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("an upload exactly at the limit got %d, want 200", resp.StatusCode)
+	}
+}
+
+// WhatsApp's upload URL carries a token, and net/http's error names the URL:
+// neither the caller nor the log may read it there.
+func TestAFailedUploadKeepsWhatsAppsTokenToItself(t *testing.T) {
+	f := newFixture(t, []byte("x"))
+	up := &fakeUploader{err: &url.Error{Op: "Post", URL: "https://mmg.whatsapp.net/mms/image/x?auth=live-token", Err: io.ErrUnexpectedEOF}}
+	resp := f.postUpload(t, f.uploadServer(t, up, 100), "device="+f.device.String()+"&type=image", []byte("a"), true)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "unexpected EOF") || strings.Contains(string(body), "live-token") {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
 	}
 }
 

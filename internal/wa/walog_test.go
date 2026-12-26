@@ -5,6 +5,9 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+
+	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/types"
 )
 
 // whatsmeow logs every binary node at debug level, which is every message in
@@ -29,5 +32,39 @@ func TestDebugOutputIsDroppedUnlessTheWireLogWasAskedFor(t *testing.T) {
 	NewWireLogger(lg, "device").Sub("recv").Debugf("node %s", "body")
 	if !strings.Contains(buf.String(), "node body") {
 		t.Fatal("the wire logger should pass debug output through")
+	}
+}
+
+// whatsmeow prints a node whole when it is slow or unknown to it. What says
+// which node it was stays; whom it is about and what it says does not.
+func TestANodeIsLoggedAsItsOutline(t *testing.T) {
+	node := waBinary.Node{
+		Tag: "notification",
+		Attrs: waBinary.Attrs{
+			"type": "w:gp2", "code": 401, "id": "secret-id", "notify": "Ana Push Name", "reason": "Not a plain word",
+			"from": types.NewJID("120363012345678901", types.GroupServer),
+		},
+		Content: []waBinary.Node{
+			{Tag: "subject", Attrs: waBinary.Attrs{"subject": "Family dinner"}},
+			{Tag: "ref", Content: []byte("pairing-secret")},
+		},
+	}
+	const want = `slow: <notification type="w:gp2" code="401"><subject/><ref/></notification>`
+	for name, arg := range map[string]any{"pointer": &node, "value": node} {
+		var buf bytes.Buffer
+		NewWALogger(slog.New(slog.NewTextHandler(&buf, nil)), "device").Warnf("slow: %s", arg)
+		got := strings.ReplaceAll(buf.String(), `\"`, `"`)
+		if !strings.Contains(got, want) {
+			t.Errorf("%s: want %s in %s", name, want, got)
+		}
+		for _, secret := range []string{"Ana", "Family", "secret", "120363", "plain word"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("%s: %q reached the log: %s", name, secret, got)
+			}
+		}
+	}
+	var none *waBinary.Node
+	if got := outlineNodeArgs([]any{none, "text", 3}); got[0] != "<nil>" || got[1] != "text" || got[2] != 3 {
+		t.Errorf("other arguments changed: %v", got)
 	}
 }

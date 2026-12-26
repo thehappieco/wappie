@@ -1019,9 +1019,20 @@ ask. A log level is a knob somebody turns during an incident.
 **Identifiers are masked in every log line.** Numbers and JIDs reached the log
 at INFO on boot and on every error path, and the account's email on every
 line of a session — the social graph, without the row-level security. The
-handler masks on the way out, on every string attribute, so the list of keys
+handler masks on the way out, on every attribute, so the list of keys
 cannot drift. A JID keeps its server and last four digits, enough to match a
 line to a row for somebody with the database.
+
+**An error's text is masked too (2026-12-26).** The handler used to mask only
+strings, so an error went through whole, and an error repeats what we sent:
+net/http's own names the URL, and WhatsApp's upload and delete URLs carry a
+live token in their query. A URL now loses its query and its password, a
+secret written as `key=value` loses its value, and an error, a list or a
+struct is masked like a string. The same goes for what an upload that failed
+answers its caller, and for `media.download_error`. A node that whatsmeow
+prints at WARN or ERROR is cut to its tag, its kind and its children's tags,
+since no pattern can tell a person's name in it. A search of the pilot's whole
+log found that no secret had ever been written this way.
 
 **The account wrap is bound to the address.** Every other seal carries its row
 as additional data; this one did not, so whoever could write the users table
