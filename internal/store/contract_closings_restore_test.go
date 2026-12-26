@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -144,6 +145,96 @@ func TestLeftExcludedInATeamHasAWayOut(t *testing.T) {
 	}
 	if _, err := devices.Recover(ctx, team, mate.user, back); err != nil {
 		t.Fatalf("the owner's recovery: %v", err)
+	}
+}
+
+// The phone of a number held in a team is logged out before its purge, by an
+// operator's -now or an owner's purge now: each makes it due, the janitor's
+// logouts come first, and its purge waits for them.
+func TestHeldInATeamIsLoggedOutFirst(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	sessionStore(t, w.pool)
+	p, mate := w.person(t), w.person(t)
+	team := w.team(t, "Vendas", applyMember{user: mate.user, role: "owner"})
+	at := w.at(t, "-31 days")
+	until := at.Add(30 * 24 * time.Hour)
+	var lines []ledger.Line
+	var numbers []uuid.UUID
+	jids := map[uuid.UUID]string{}
+	for i := range 3 {
+		d := w.number(t, team)
+		numbers, jids[d] = append(numbers, d), w.linked(t, team, d, int64(i+1))
+		lines = append(lines, ledger.Line{V: ledger.Version, EventID: uuid.New(), Type: ledger.TypeMovedOut, WorkspaceID: team, ToWorkspaceID: &p.personal, DeviceID: d,
+			OccurredAt: w.at(t, "-32 days")},
+			ledger.Line{V: ledger.Version, EventID: uuid.New(), Type: ledger.TypeDeleted, WorkspaceID: p.personal, DeviceID: d, DeletedAt: &at, PurgeAfter: &until, OccurredAt: at})
+	}
+	if r, err := store.ReplayLedger(ctx, w.pool, lines, store.ReplayOptions{SnapshotTime: w.at(t, "-40 days"), LeaveExcluded: numbers}); err != nil {
+		t.Fatalf("the replay: %v\n%s", err, r)
+	}
+	devices := store.NewDevices(w.pool)
+	toLogOut := func(want int) {
+		t.Helper()
+		if left, err := devices.LeftoverSessions(ctx, team); err != nil || len(left) != want {
+			t.Fatalf("%d to log out, want %d: %v", len(left), want, err)
+		}
+	}
+	toLogOut(0)
+	acked, failed, byOwner := numbers[0], numbers[1], numbers[2]
+	for _, d := range []uuid.UUID{acked, failed} {
+		// Said again, it still waits.
+		for n := range 2 {
+			res, err := store.PurgeDevice(ctx, w.pool, team, d, nil, store.PurgeOptions{Now: true})
+			if !errors.Is(err, store.ErrLogoutWaits) || res.Dated != (n == 0) || res.SessionRemoved {
+				t.Fatalf("-now, %d: %+v %v", n, res, err)
+			}
+		}
+	}
+	if _, err := devices.PurgeNow(ctx, team, mate.user, byOwner); err != nil {
+		t.Fatal(err)
+	}
+	toLogOut(3)
+	for _, d := range numbers {
+		if res, err := store.PurgeDevice(ctx, w.pool, team, d, nil, store.PurgeOptions{}); !errors.Is(err, store.ErrLogoutWaits) || res.SessionRemoved {
+			t.Fatalf("the janitor's purge before the logout: %+v %v", res, err)
+		}
+	}
+	for _, d := range []uuid.UUID{acked, byOwner} {
+		w.exec(t, `DELETE FROM whatsmeow_device WHERE jid = $1`, jids[d])
+		if r, err := devices.RecordUnlink(ctx, team, d, at, true); err != nil || !r.Unlinked {
+			t.Fatalf("the logout: %+v %v", r, err)
+		}
+	}
+	for range store.MaxUnlinkAttempts {
+		if _, err := devices.RecordUnlink(ctx, team, failed, at, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range numbers {
+		if res, err := store.PurgeDevice(ctx, w.pool, team, d, nil, store.PurgeOptions{}); err != nil || !res.Final || res.SessionRemoved != (d == failed) {
+			t.Fatalf("the janitor's purge: %+v %v", res, err)
+		}
+	}
+}
+
+// A closing's number that the copy has on a date, from an approval taken back
+// since or a purge now, is held back again.
+func TestReplayHoldsADatedClosingNumberBack(t *testing.T) {
+	w := newApplyWorld(t)
+	ctx := context.Background()
+	p := w.person(t)
+	device := w.number(t, p.personal)
+	w.closes(t, p)
+	w.excludes(t, p, device)
+	lines := w.lines(t, p, filepath.Join(t.TempDir(), "deletion-ledger.jsonl"))
+	w.exec(t, `DELETE FROM contract_closings`)
+	w.moveDates(t, p, "-1 hour")
+	r, err := store.ReplayLedger(ctx, w.pool, lines, store.ReplayOptions{SnapshotTime: w.at(t, "-1 day"), LedgerAddsNothing: true})
+	if err != nil || len(r.Changes) != 1 || !r.Changes[0].Held || !strings.Contains(r.String(), "approves the closing") {
+		t.Fatalf("the replay: %v\n%s", err, r)
+	}
+	if at := w.purgeAfter(t, p, device); !at.Equal(store.ClosingHoldDate) {
+		t.Fatalf("it goes on %s", at)
 	}
 }
 

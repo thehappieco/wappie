@@ -904,6 +904,14 @@ const MaxUnlinkAttempts = 3
 var leftoverSQL = `(wa_leftover IS NOT NULL AND status <> 'logged_out'
 	AND coalesce((wa_leftover->>'attempts')::int, 0) < ` + strconv.Itoa(MaxUnlinkAttempts) + `)`
 
+// logoutFirstKey in wa_leftover marks a number an operator or an owner took
+// off the hold date where no closing gates it: no logout was ever tried of
+// one held back, so its purge waits for it as a closing's does (leftoverSQL).
+const logoutFirstKey = "logout_first"
+
+// logoutFirstSQL is wa_leftover with that mark, null for no session.
+const logoutFirstSQL = `wa_leftover || '{"` + logoutFirstKey + `": true}'`
+
 // LeftoverSessions is the excluded numbers of a workspace whose session may
 // have survived the deletion, for the janitor's retry: not logged out, fewer
 // than MaxUnlinkAttempts attempts, and no purge started. None while the

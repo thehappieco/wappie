@@ -239,6 +239,17 @@ func TestFoldByCause(t *testing.T) {
 	}
 }
 
+// A recovery with no deleted line, of an exclusion a replay's -leave-excluded
+// made, is reversed as any other.
+func TestFoldRecoveryWithoutItsDeletion(t *testing.T) {
+	r := recovered(uuid.New(), "2026-10-20T10:00:00Z", "2026-10-21T10:00:00Z")
+	devices, problems := Fold([]Line{r})
+	if len(problems) != 0 || devices[0].State != StateLive || len(devices[0].Reversed) != 1 || devices[0].Reversed[0].EventID != r.EventID ||
+		!devices[0].Reversed[0].DeletedAt.Equal(*r.DeletedAt) {
+		t.Fatalf("%+v %v", devices, problems)
+	}
+}
+
 // A moved number's workspace is its last move's destination; without a
 // move, its lines must agree on one.
 func TestFoldFollowsMoves(t *testing.T) {

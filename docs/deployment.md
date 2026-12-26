@@ -677,7 +677,14 @@ mistyped command never starts a server whose first janitor pass would purge.
   due; `-now` purges it before its date, only with its owner's agreement.
   Its record then says it was purged early. A number of a closing account is
   not purged before an operator approved the closing, not even with `-now`,
-  nor while its WhatsApp logout has attempts left.
+  nor while its WhatsApp logout has attempts left. One that a restore left
+  held back in a team, or anywhere with no closing, has had no logout tried:
+  while its WhatsApp session is there, `-now` makes it due, says so and exits
+  non-zero, and the running server logs it out, once an hour and 3 times at
+  most, and then purges it; with `WS_DELETED_NUMBER_PURGE=hold`, the same
+  command said again after the logout does. A purge that removes a session no
+  logout was confirmed for says that the phone may still list Wappie under
+  Linked devices, where only its person can remove it.
 - `deletions export-ledger` appends every workspace's unexported events.
 - `deletions replay` is the restore's step below.
 
@@ -852,17 +859,32 @@ stopped:
      workspace than its ledger says (a snapshot from before a move to
      Personal) makes it refuse; `-leave-excluded ID` excludes that number
      where it is instead (with the ledger's dates, or now and 30 days on for
-     a number that only moved), or the move can be redone by hand after the
-     replay. One that an account's closing deleted is held back there, with no
+     a number the ledger has as live), or the move can be redone by hand after
+     the replay. A copy that has such a live number deleted, by a deletion the
+     ledger says was recovered or on a date that is over, gives it the new
+     dates too: the old ones would purge it at the first pass. One that an
+     account's closing deleted is held back there, with no
      date: it is in a team, where no closing and no approval reaches it. An
      owner of the team recovers it, or `whatserverd devices purge-deleted
-     -device ID -now` purges it; until then `contract closings` lists it and
-     `contract status --check` counts it.
+     -device ID -now` purges it, once it is logged out of WhatsApp; until then
+     `contract closings` lists it and `contract status --check` counts it.
+   - A number whose purge had started in the snapshot, and whose deletion the
+     ledger says was recovered since, makes it refuse too: part of its archive
+     is gone from this copy, so it is not recovered, and no other number is
+     replayed meanwhile. That comes of a copy taken after an earlier restore.
+     The way out is a snapshot from before that purge, the only place that has
+     the number whole, or, for this copy, `-leave-excluded ID`: what is left
+     is held back under a new deletion, everything else is replayed, and after
+     the replay `whatserverd devices purge-deleted -device ID -now` purges it.
+     Never run that before the replay: the ledger would have the purge as
+     undone, and the next restore would bring the number back. With a closing of
+     its account open in the copy, the purge waits for its approval.
    - Then, per workspace in one transaction, every exclusion and purge
      before any recovery. A number the ledger says is deleted is excluded
      again with the ledger's dates, off every restricted key, its assistant
      connections ended. One an account's [closing](contract.md#closing-an-account)
-     deleted is held back instead, whatever its date: the copy may know nothing
+     deleted is held back instead, whatever its date, also one that the copy
+     has on a date from an approval or a purge at once: the copy may know nothing
      of the closing, and it is purged only once the closing is recorded and
      approved again. Every open closing in the copy loses its confirmation and
      its approval, which the report counts: it may have been cancelled since.
@@ -870,8 +892,13 @@ stopped:
      it, so the first janitor pass purges it. One it says was recovered is
      recovered with no window or capacity check, and a workspace left over
      its plan is reported. A recovery that cannot apply (the phone is
-     linked again as another number, or its purge had started in the
-     snapshot) refuses, and that workspace's transaction rolls back.
+     linked again as another number) refuses, and that workspace's transaction
+     rolls back.
+   - Its report names every number left deleted: the ones it changed, then
+     `stays_excluded`, as the copy already had it, and `kept`, by a deletion the
+     ledger does not have, each with the date of its purge, and `due` for one
+     that the first pass purges. Read that list before the server starts: an
+     owner recovers a number only before its date.
    - It sends no notice. Each change writes its event row with the ledger
      line's own `event_id`, marked ledgered and replayed, so it can run
      again.

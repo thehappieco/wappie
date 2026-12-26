@@ -392,6 +392,64 @@ func TestLedgerReplay(t *testing.T) {
 		}
 	})
 
+	// The copy holds the number deleted, the ledger says that deletion was
+	// recovered and the number moved out then. Left excluded in its team it
+	// gets a deletion of its own: the old one's days are over, and a purge
+	// under it would be one the ledger has as undone.
+	t.Run("a recovery and a move after the snapshot", func(t *testing.T) {
+		ctx := context.Background()
+		w := newDelWorld(t)
+		device, earlier := w.number(t, "Vendas"), w.number(t, "Antes")
+		personal := uuid.MustParse(newTenant(t, w.pool, "personal"))
+		deletedAt, purgeAfter := w.window(t, "-40 days")
+		// earlier was left excluded so by the restore before, ten days ago,
+		// which no line has.
+		leftAt, leftUntil := w.window(t, "-10 days")
+		w.scoped(t, func(tx pgx.Tx) error {
+			for id, at := range map[uuid.UUID][]time.Time{device: {deletedAt, purgeAfter}, earlier: {leftAt, leftUntil}} {
+				if _, err := tx.Exec(ctx, `UPDATE devices SET deleted_at = $2, purge_after = $3, paused = true, pause_cause = 'deletion' WHERE id = $1`, id, at[0], at[1]); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		var lines []ledger.Line
+		for _, id := range []uuid.UUID{device, earlier} {
+			move := w.line(ledger.TypeMovedOut, id, nil, nil, w.dbTime(t, `clock_timestamp() - interval '38 days'`))
+			move.ToWorkspaceID = &personal
+			lines = append(lines, w.line(ledger.TypeDeleted, id, &deletedAt, &purgeAfter, deletedAt),
+				w.line(ledger.TypeRecovered, id, &deletedAt, nil, w.dbTime(t, `clock_timestamp() - interval '39 days'`)), move)
+		}
+		before := w.dbTime(t, `clock_timestamp()`)
+		leave := store.ReplayOptions{LeaveExcluded: []uuid.UUID{device, earlier}}
+		report, err := w.replay(t, lines, leave)
+		if err != nil || len(report.Changes) != 1 || report.Changes[0].DeviceID != device || len(report.Left) != 1 || report.Unchanged != 1 ||
+			!strings.Contains(report.String(), "stays_excluded "+earlier.String()+" in "+w.tenant.String()+
+				" deleted "+leftAt.UTC().Format(time.RFC3339)+" purge after "+leftUntil.UTC().Format(time.RFC3339)) {
+			t.Fatalf("the replay: %v\n%s", err, report)
+		}
+		r, _ := w.row(t, w.tenant, device)
+		if !r.excluded || r.due || r.deletedAt.Before(before) || !r.purgeAfter.Equal(r.deletedAt.Add(30*24*time.Hour)) {
+			t.Fatalf("left excluded: %+v", r)
+		}
+		if res, err := store.PurgeDevice(ctx, w.pool, w.tenant, device, nil, store.PurgeOptions{}); !errors.Is(err, store.ErrNotDue) {
+			t.Fatalf("the janitor's purge: %+v %v", res, err)
+		}
+		// Purged later, it is purged in the ledger too, and in the next
+		// restore, of a copy that has it live in Personal or in the team.
+		if res, err := store.PurgeDevice(ctx, w.pool, w.tenant, device, nil, store.PurgeOptions{Now: true}); err != nil || !res.Final {
+			t.Fatalf("-now: %+v %v", res, err)
+		}
+		path := filepath.Join(t.TempDir(), "ledger.jsonl")
+		if _, err := store.ExportLedger(ctx, w.pool, w.tenant, &ledger.File{Path: path}); err != nil {
+			t.Fatal(err)
+		}
+		devices, problems := ledger.Fold(append(lines[:3:3], readLedger(t, path)...))
+		if len(problems) != 0 || len(devices) != 1 || devices[0].State != ledger.StatePurged {
+			t.Fatalf("the ledger then: %+v %v", devices, problems)
+		}
+	})
+
 	t.Run("lines it refuses", func(t *testing.T) {
 		w := newDelWorld(t)
 		device := w.number(t, "Vendas")
@@ -580,6 +638,60 @@ func TestLedgerReplay(t *testing.T) {
 		}
 	})
 
+	// The way out the refusal names: the rest of the number is held back
+	// under a deletion of its own, the other numbers are replayed, and -now
+	// purges it for good, in the ledger too.
+	t.Run("what a started purge left, held back", func(t *testing.T) {
+		ctx := context.Background()
+		w := newDelWorld(t)
+		device, other := w.number(t, "Vendas"), w.number(t, "Outro")
+		q := w.quarantine(t, device)
+		w.scoped(t, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `UPDATE devices SET purge_started_at = clock_timestamp(), purge_after = clock_timestamp() WHERE id = $1`, device)
+			return err
+		})
+		back := w.dbTime(t, `clock_timestamp()`)
+		otherAt, otherUntil := w.window(t, "-1 hour")
+		lines := []ledger.Line{w.line(ledger.TypeDeleted, device, &q.DeletedAt, &q.PurgeAfter, q.DeletedAt),
+			w.line(ledger.TypePurged, device, &q.DeletedAt, &q.PurgeAfter, back),
+			w.line(ledger.TypeRecovered, device, &q.DeletedAt, nil, back),
+			w.line(ledger.TypeDeleted, other, &otherAt, &otherUntil, otherAt)}
+		report, err := w.replay(t, lines, store.ReplayOptions{})
+		if !errors.Is(err, store.ErrReplayRefused) || len(report.Refusals) != 1 || !strings.Contains(report.Refusals[0], "--leave-excluded "+device.String()) ||
+			!strings.Contains(report.Refusals[0], "purge-deleted -device "+device.String()+" -now") {
+			t.Fatalf("the refusal: %v\n%s", err, report)
+		}
+		report, err = w.replay(t, lines, store.ReplayOptions{LeaveExcluded: []uuid.UUID{device}})
+		if err != nil || len(report.Changes) != 2 || !strings.Contains(report.String(), "purges what is left") {
+			t.Fatalf("the replay: %v\n%s", err, report)
+		}
+		if r, _ := w.row(t, w.tenant, device); !r.excluded || !r.started || r.due || r.deletedAt.Equal(q.DeletedAt) || !r.purgeAfter.Equal(store.ClosingHoldDate) {
+			t.Fatalf("what is left: %+v", r)
+		}
+		if r, _ := w.row(t, w.tenant, other); !r.excluded || !r.deletedAt.Equal(otherAt) {
+			t.Fatalf("the other number: %+v", r)
+		}
+		// Run again, it changes nothing and still names it.
+		report, err = w.replay(t, lines, store.ReplayOptions{})
+		if err != nil || len(report.Changes) != 0 || !strings.Contains(report.String(), "purge-deleted -device "+device.String()+" -now") {
+			t.Fatalf("a second replay: %v\n%s", err, report)
+		}
+		if _, err := w.devices.Recover(ctx, w.tenant, w.owner, device); !errors.Is(err, store.ErrRecoveryClosed) {
+			t.Fatalf("a recovery: %v", err)
+		}
+		if res, err := store.PurgeDevice(ctx, w.pool, w.tenant, device, nil, store.PurgeOptions{Now: true}); err != nil || !res.Final {
+			t.Fatalf("-now: %+v %v", res, err)
+		}
+		path := filepath.Join(t.TempDir(), "ledger.jsonl")
+		if _, err := store.ExportLedger(ctx, w.pool, w.tenant, &ledger.File{Path: path}); err != nil {
+			t.Fatal(err)
+		}
+		devices, problems := ledger.Fold(append(lines[:3:3], readLedger(t, path)...))
+		if len(problems) != 0 || len(devices) != 1 || devices[0].State != ledger.StatePurged {
+			t.Fatalf("the ledger then: %+v %v", devices, problems)
+		}
+	})
+
 	t.Run("a deletion the ledger lacks", func(t *testing.T) {
 		// The restored row is excluded by a deletion the ledger does not
 		// have, while it has a later deleted and recovered pair of the
@@ -591,7 +703,8 @@ func TestLedgerReplay(t *testing.T) {
 		back := w.dbTime(t, `$1::timestamptz + interval '1 minute'`, later)
 		report, err := w.replay(t, []ledger.Line{w.line(ledger.TypeDeleted, device, &later, &laterUntil, later),
 			w.line(ledger.TypeRecovered, device, &later, nil, back)}, store.ReplayOptions{})
-		if err != nil || len(report.Kept) != 1 || report.Kept[0] != device || len(report.Changes) != 0 || !strings.Contains(report.String(), "kept") {
+		if err != nil || len(report.Left) != 1 || report.Left[0].DeviceID != device || report.Left[0].Action != store.ReplayKept || len(report.Changes) != 0 || !strings.Contains(report.String(), "kept") ||
+			!strings.Contains(report.String(), "purge after "+q.PurgeAfter.UTC().Format(time.RFC3339)) {
 			t.Fatalf("the replay: %v\n%s", err, report)
 		}
 		if r, _ := w.row(t, w.tenant, device); !r.excluded || !r.deletedAt.Equal(q.DeletedAt) {

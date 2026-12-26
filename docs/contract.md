@@ -2786,7 +2786,8 @@ needs a new one like any other; `approve` says that only the account is left.
   back, or half purged, that no open closing explains, with the `sub` to
   `cancel`, which gives them back. For one in a team, where only a restore's
   `-leave-excluded` leaves it, it names an owner's recovery and `whatserverd
-  devices purge-deleted -device ID -now`. `no closing` when there is nothing.
+  devices purge-deleted -device ID -now`, which logs it out of WhatsApp
+  first. `no closing` when there is nothing.
 - **`closings show`** adds each time, each number with its dates, who
   deleted it, its WhatsApp logout (`confirmed`, `no session` or `N of 3
   failed`) and whether its purge began; what each team loses with the person

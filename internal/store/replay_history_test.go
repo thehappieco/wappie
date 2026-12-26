@@ -1,0 +1,458 @@
+package store
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"whatserver2/internal/ledger"
+)
+
+// The replay's rule over generated histories of one number: what people and
+// operators did to it, copies of the database at any moment, and one or two
+// restores of them. The generator keeps the truth, the number as it was right
+// before the restore, beside the ledger's lines, and models the store's acts
+// as their own code does them; TestReplayRuleOnTheStore holds the model of the
+// replay to the real one.
+
+// NumberForTest is the number in one database, or in a copy of it.
+type NumberForTest struct {
+	// Gone is purged whole.
+	Gone bool
+	// Team is where it is: in the team, or in its person's own workspace.
+	Team bool
+	// DeletedAt is zero for a live number, and ByPerson is false for a
+	// closing's deletion, or a replay's own (Unledgered: no line has it).
+	DeletedAt, PurgeAfter time.Time
+	ByPerson, Unledgered  bool
+	Started               bool
+	// Closing is an open closing of the person's account in this database.
+	Closing, Approved bool
+	// purges are the purged events this database has, by deletion.
+	purges map[time.Time]time.Time
+}
+
+func (n NumberForTest) copied() NumberForTest {
+	purges := map[time.Time]time.Time{}
+	for at, when := range n.purges {
+		purges[at] = when
+	}
+	n.purges = purges
+	return n
+}
+
+// Live is neither deleted nor gone.
+func (n NumberForTest) Live() bool { return !n.Gone && n.DeletedAt.IsZero() }
+
+// Held is at the hold date.
+func (n NumberForTest) Held() bool { return n.excluded() && n.PurgeAfter.Equal(ClosingHoldDate) }
+
+func (n NumberForTest) excluded() bool { return !n.Gone && !n.DeletedAt.IsZero() }
+
+// gated is that a closing not approved stops its purge.
+func (n NumberForTest) gated() bool { return n.Closing && !n.Approved && !n.Team }
+
+func (n NumberForTest) due(now time.Time) bool { return n.excluded() && !n.PurgeAfter.After(now) }
+
+func (n NumberForTest) workspace() uuid.UUID {
+	if n.Team {
+		return HistoryTeamForTest
+	}
+	return HistoryHomeForTest
+}
+
+// RestoreForTest is one restore of a history: the copy put back at Now, the
+// lines of the ledger then, and the number in truth right before.
+type RestoreForTest struct {
+	Device             uuid.UUID
+	Copy, Truth, After NumberForTest
+	Lines              []ledger.Line
+	Now                time.Time
+	// Leave is -leave-excluded for it, and NeedsLeave that the replay
+	// refuses without.
+	Leave, NeedsLeave   bool
+	Action              string
+	ledgerSays, history string
+}
+
+// The two workspaces and the person of every history.
+var (
+	HistoryTeamForTest   = uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	HistoryHomeForTest   = uuid.MustParse("00000000-0000-4000-8000-000000000002")
+	HistoryPersonForTest = uuid.MustParse("00000000-0000-4000-8000-000000000003")
+)
+
+type numberHistory struct {
+	r      *rand.Rand
+	device uuid.UUID
+	now    time.Time
+	stamps map[time.Time]bool
+	db     NumberForTest
+	copies []struct {
+		db NumberForTest
+		at time.Time
+	}
+	lines    []ledger.Line
+	acts     []string
+	restores []RestoreForTest
+}
+
+func (h *numberHistory) id() uuid.UUID {
+	var id uuid.UUID
+	for i := range id {
+		id[i] = byte(h.r.IntN(256))
+	}
+	id[6], id[8] = id[6]&0x0f|0x40, id[8]&0x3f|0x80
+	return id
+}
+
+const historyDay = 24 * time.Hour
+
+// clock goes on by minutes, days or weeks, and now and then steps back. No
+// two acts have one time: the database's has microseconds.
+func (h *numberHistory) clock() {
+	switch n := h.r.IntN(10); {
+	case n == 0:
+		h.now = h.now.Add(-time.Duration(1+h.r.IntN(3600)) * time.Second)
+	case n < 5:
+		h.now = h.now.Add(time.Duration(1+h.r.IntN(7200)) * time.Second)
+	case n < 8:
+		h.now = h.now.Add(time.Duration(1+h.r.IntN(10)) * historyDay)
+	default:
+		h.now = h.now.Add(time.Duration(25+h.r.IntN(20)) * historyDay)
+	}
+	for h.now = h.now.Add(time.Microsecond); h.stamps[h.now]; h.now = h.now.Add(time.Microsecond) {
+	}
+	h.stamps[h.now] = true
+}
+
+func (h *numberHistory) line(kind string) {
+	l := ledger.Line{V: ledger.Version, EventID: h.id(), Type: kind, WorkspaceID: h.db.workspace(), DeviceID: h.device, OccurredAt: h.now}
+	at, until := h.db.DeletedAt, h.db.PurgeAfter
+	switch kind {
+	case ledger.TypeDeleted:
+		until = at.Add(deletionWindow)
+		if h.db.ByPerson {
+			l.DeletedBy = &HistoryPersonForTest
+		}
+		l.DeletedAt, l.PurgeAfter = &at, &until
+	case ledger.TypePurged:
+		l.DeletedAt, l.PurgeAfter = &at, &until
+	case ledger.TypeRecovered:
+		l.DeletedAt = &at
+	case ledger.TypeMovedOut:
+		l.ToWorkspaceID = &HistoryHomeForTest
+	}
+	h.lines = append(h.lines, l)
+}
+
+func (h *numberHistory) delete(byPerson bool) {
+	h.db.DeletedAt, h.db.PurgeAfter, h.db.ByPerson, h.db.Unledgered = h.now, h.now.Add(deletionWindow), byPerson, false
+	if !byPerson {
+		h.db.PurgeAfter = ClosingHoldDate
+	}
+	h.line(ledger.TypeDeleted)
+}
+
+func (h *numberHistory) recover() {
+	h.line(ledger.TypeRecovered)
+	h.db.DeletedAt, h.db.PurgeAfter, h.db.ByPerson, h.db.Unledgered = time.Time{}, time.Time{}, false, false
+}
+
+// purge is a purge's end: the database writes its line once.
+func (h *numberHistory) purge() {
+	if at, ok := h.db.purges[h.db.DeletedAt]; !ok || h.now.Sub(at) > deletionWindow && !h.db.Closing {
+		h.line(ledger.TypePurged)
+		h.db.purges[h.db.DeletedAt] = h.now
+	}
+	h.db.Gone, h.db.Started = true, false
+}
+
+type historyAct struct {
+	name   string
+	weight int
+	can    bool
+	do     func()
+}
+
+func (h *numberHistory) sooner(at time.Time) {
+	if at.Before(h.db.PurgeAfter) {
+		h.db.PurgeAfter = at
+	}
+}
+
+// acts are what can happen to the number now.
+func (h *numberHistory) possible() []historyAct {
+	n := &h.db
+	return []historyAct{
+		{"copy", 3, true, func() {
+			h.copies = append(h.copies, struct {
+				db NumberForTest
+				at time.Time
+			}{n.copied(), h.now})
+		}},
+		{"delete", 4, n.Live() && !n.Closing, func() { h.delete(true) }},
+		{"recover", 4, n.excluded() && !n.Started && !n.due(h.now) && !n.Closing, h.recover},
+		{"move", 4, n.Live() && n.Team, func() { h.line(ledger.TypeMovedOut); n.Team = false }},
+		{"closing", 3, !n.Gone && !n.Team && !n.Closing, func() {
+			n.Closing = true
+			switch {
+			case n.Live():
+				h.delete(false)
+			case !n.ByPerson && !n.Started:
+				n.PurgeAfter = ClosingHoldDate
+			}
+		}},
+		{"approve", 3, n.excluded() && n.gated(), func() {
+			n.Approved = true
+			h.sooner(h.now.Add(time.Duration(h.r.IntN(3)) * historyDay))
+		}},
+		{"cancel", 4, n.excluded() && n.Closing, func() {
+			n.Closing, n.Approved = false, false
+			switch {
+			case n.Started:
+				n.PurgeAfter = ClosingHoldDate
+			case !n.ByPerson:
+				h.recover()
+			default:
+				for _, at := range []time.Time{n.DeletedAt.Add(deletionWindow), h.now.Add(7 * historyDay)} {
+					if at.After(n.PurgeAfter) {
+						n.PurgeAfter = at
+					}
+				}
+			}
+		}},
+		{"cancel held", 2, n.Held() && !n.Closing && !n.Team && !n.ByPerson && !n.Started, h.recover},
+		{"purge now", 2, n.excluded() && !n.Closing, func() { h.sooner(h.now) }},
+		{"operator's -now", 1, n.excluded() && !n.gated(), func() { h.sooner(h.now); h.purge() }},
+		{"purge begins", 2, n.due(h.now) && !n.gated(), func() { n.Started = true }},
+		{"purge", 4, n.due(h.now) && !n.gated(), h.purge},
+	}
+}
+
+// restore puts a copy back and replays the ledger over it, its lines doubled
+// and in any order, and goes on from there.
+func (h *numberHistory) restore() bool {
+	var young []int
+	for i, c := range h.copies {
+		if !c.db.Gone && h.now.Sub(c.at) < 90*historyDay {
+			young = append(young, i)
+		}
+	}
+	if len(young) == 0 || len(h.lines) == 0 {
+		return false
+	}
+	c := h.copies[young[h.r.IntN(len(young))]]
+	out := RestoreForTest{Device: h.device, Copy: c.db.copied(), Truth: h.db.copied(), Now: h.now, Lines: slices.Clone(h.lines), Leave: h.r.IntN(2) == 0}
+	for range h.r.IntN(3) {
+		out.Lines = append(out.Lines, h.lines[h.r.IntN(len(h.lines))])
+	}
+	h.r.Shuffle(len(out.Lines), func(i, j int) { out.Lines[i], out.Lines[j] = out.Lines[j], out.Lines[i] })
+	h.acts = append(h.acts, fmt.Sprintf("restore the copy of %s", c.at.Format(time.RFC3339)))
+	out.history = strings.Join(h.acts, "\n  ")
+
+	devices, problems := ledger.Fold(out.Lines)
+	if len(devices) != 1 || len(problems) != 0 {
+		out.Action = fmt.Sprintf("the fold: %v", problems)
+		h.restores = append(h.restores, out)
+		return false
+	}
+	d := devices[0]
+	out.ledgerSays = d.State
+	row := replayRow{tenant: out.Copy.workspace(), due: out.Copy.due(h.now), purgeStarted: out.Copy.Started}
+	if !out.Copy.Live() {
+		row.deletedAt, row.purgeAfter = &out.Copy.DeletedAt, &out.Copy.PurgeAfter
+	}
+	team := d.Workspace == HistoryTeamForTest
+	step, refusal := decideReplay(d, row, false, team)
+	if out.NeedsLeave = refusal != ""; out.NeedsLeave || out.Leave {
+		out.Leave = true
+		step, refusal = decideReplay(d, row, true, team)
+	}
+	if refusal != "" {
+		out.Action = "refused: " + refusal
+		h.restores = append(h.restores, out)
+		return false
+	}
+	out.Action = step.action
+	h.db = out.Copy.copied()
+	h.db.Approved = false
+	h.replayed(step)
+	out.After = h.db.copied()
+	h.restores = append(h.restores, out)
+	return true
+}
+
+// replayed is replayStepTx, on the model's number.
+func (h *numberHistory) replayed(step replayStep) {
+	n, d := &h.db, step.device
+	switch step.action {
+	case "", ReplayStaysExcluded, ReplayKept:
+		return
+	case ReplayRecovered:
+		n.DeletedAt, n.PurgeAfter, n.ByPerson, n.Unledgered = time.Time{}, time.Time{}, false, false
+		return
+	}
+	at, until := d.DeletedAt, d.PurgeAfter
+	switch {
+	case step.held:
+		until = ClosingHoldDate
+	case step.fresh:
+		at, until = h.now, h.now.Add(deletionWindow)
+		if n.Started {
+			until = ClosingHoldDate
+		}
+	}
+	if step.held {
+		n.PurgeAfter = until
+	}
+	if !n.DeletedAt.Equal(at) {
+		n.DeletedAt, n.PurgeAfter, n.ByPerson, n.Unledgered = at, until, d.DeletedBy != nil, step.fresh
+	}
+	if d.State == ledger.StatePurged {
+		h.sooner(d.PurgeAfter)
+		h.sooner(h.now)
+		n.purges[at] = h.now
+	}
+}
+
+func (h *numberHistory) act(a historyAct) {
+	h.acts = append(h.acts, h.now.Format(time.RFC3339)+" "+a.name)
+	a.do()
+}
+
+// historyLeads are acts before the first restore and before the second, which
+// a third of the histories do in this order among the others: ways into what
+// chance alone comes to once in ten thousand.
+var historyLeads = [][2][]string{
+	{{"closing", "approve", "purge begins", "copy", "purge"}, {"closing", "cancel"}},
+	{{"delete", "copy", "purge now", "purge begins", "purge"}, {"closing", "cancel", "recover"}},
+	{{"copy", "delete", "copy", "recover", "move"}, {"operator's -now"}},
+	{{"copy", "move", "closing"}, {"recover", "delete"}},
+}
+
+// ReplayHistoryForTest is the restores of one generated history, one or two.
+func ReplayHistoryForTest(seed uint64) []RestoreForTest {
+	h := &numberHistory{r: rand.New(rand.NewPCG(seed, 131)), stamps: map[time.Time]bool{}, //nolint:gosec // a fixed seed is the point
+		now: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), db: NumberForTest{Team: true, purges: map[time.Time]time.Time{}}}
+	h.device = h.id()
+	var leads [2][]string
+	if h.r.IntN(3) == 0 {
+		leads = historyLeads[h.r.IntN(len(historyLeads))]
+	}
+	h.db.Team = h.r.IntN(4) > 0
+	for leg := range 1 + h.r.IntN(2) {
+		for range 3 + h.r.IntN(12) {
+			h.clock()
+			if lead := &leads[leg]; len(*lead) > 0 && h.r.IntN(3) > 0 {
+				if i := slices.IndexFunc(h.possible(), func(a historyAct) bool { return a.can && a.name == (*lead)[0] }); i >= 0 {
+					*lead = (*lead)[1:]
+					h.act(h.possible()[i])
+					continue
+				}
+			}
+			var can []historyAct
+			total := 0
+			for _, a := range h.possible() {
+				if a.can {
+					can, total = append(can, a), total+a.weight
+				}
+			}
+			at := h.r.IntN(total)
+			for _, a := range can {
+				if at -= a.weight; at < 0 {
+					h.act(a)
+					break
+				}
+			}
+		}
+		h.clock()
+		if !h.restore() {
+			break
+		}
+	}
+	return h.restores
+}
+
+// Broken says which part of the replay's rule a restore breaks, or nothing.
+// after is the number then, reported whether the replay's report names it.
+func (r RestoreForTest) Broken(after NumberForTest, reported bool) string {
+	switch {
+	case r.ledgerSays == "" || strings.HasPrefix(r.Action, "refused"):
+		return "the replay cannot finish"
+	case r.Truth.Live() && after.Gone:
+		return "a live number was purged"
+	case r.Truth.Live() && after.due(r.Now):
+		return "a live number is due"
+	case r.Truth.Live() && !after.Live() && !r.NeedsLeave:
+		return "a live number is deleted, and nobody asked for it"
+	case r.Truth.Live() && !after.Live() && after.PurgeAfter.Before(r.Now.Add(deletionWindow)):
+		return "a live number left excluded has less than its 30 days"
+	case r.Truth.Gone && after.Live():
+		return "a purged number is back"
+	case r.Truth.excluded() && !r.Truth.Unledgered && after.Live():
+		return "a deleted number is back"
+	case r.Truth.Held() && !r.Truth.ByPerson && !r.Truth.Unledgered && r.ledgerSays == ledger.StateExcluded && after.due(r.Now) && !after.gated():
+		return "a closing's number held back is due, and nobody approved it"
+	case after.excluded() && !reported:
+		return "a deleted number is not in the report"
+	}
+	return ""
+}
+
+// Kind is what the replay had before it, in a few words: the store's test
+// takes some histories of each.
+func (r RestoreForTest) Kind() string {
+	return fmt.Sprintf("the ledger %s, the copy live %v, half purged %v, held %v, due %v, in another workspace %v",
+		r.ledgerSays, r.Copy.Live(), r.Copy.Started, r.Copy.Held(), r.Copy.due(r.Now), r.NeedsLeave && !r.Copy.Started)
+}
+
+func (r RestoreForTest) String() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "at %s, the ledger says %q, left excluded %v: %s\n  %s\ntruth %+v\ncopy  %+v\nafter %+v\n",
+		r.Now.Format(time.RFC3339), r.ledgerSays, r.Leave, r.Action, r.history, r.Truth, r.Copy, r.After)
+	for _, l := range r.Lines {
+		fmt.Fprintf(&b, "  %-10s %s in %s of %s\n", l.Type, l.OccurredAt.Format(time.RFC3339Nano), l.WorkspaceID.String()[35:], l.DeletedAt)
+	}
+	return b.String()
+}
+
+// Whatever happened to a number, and whichever copy is put back, once or
+// twice: one live in truth is never purged nor due without a new act of a
+// person or an operator, one purged never comes back readable, unless a
+// closing's end gave it back, and every one left deleted is in the report.
+func TestReplayRule(t *testing.T) {
+	broken, first := map[string]int{}, map[string]string{}
+	actions, seconds := map[string]int{}, 0
+	for seed := range uint64(60000) {
+		restores := ReplayHistoryForTest(seed)
+		if len(restores) == 2 {
+			seconds++
+		}
+		for _, r := range restores {
+			actions[r.Action]++
+			if what := r.Broken(r.After, r.Action != ""); what != "" {
+				if broken[what]++; first[what] == "" {
+					first[what] = fmt.Sprintf("seed %d, %s", seed, r)
+				}
+			}
+		}
+	}
+	for what, n := range broken {
+		t.Errorf("%d times: %s\nfirst %s", n, what, first[what])
+	}
+	for _, a := range []string{"", ReplayExcluded, ReplayPurgeDue, ReplayRecovered, ReplayLeftExcluded, ReplayStaysExcluded} {
+		if actions[a] < 500 {
+			t.Errorf("only %d restores came to %q: %v", actions[a], a, actions)
+		}
+	}
+	if seconds < 10000 {
+		t.Errorf("only %d histories have two restores", seconds)
+	}
+	t.Logf("%v, %d with two restores", actions, seconds)
+}
