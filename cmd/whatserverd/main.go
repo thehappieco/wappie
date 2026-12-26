@@ -80,6 +80,7 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
        whatserverd bootstrap | tenants | key | device-key | invite | reset-archive | storage |
                    retention | erase | reproject | mcp-relay-secret | devices | deletions |
                    reader-alert-test ...
+       whatserverd backup-alert -newest STAMP | -none
        whatserverd datacheck [-workspace ID] [-out FILE] [-objects ...] | compare [-expect E] BEFORE AFTER
        whatserverd contract check [--other|--only-current|--only-other] | status [--check] |
                    diff [--tenant T] | mode off|observe |
@@ -170,6 +171,8 @@ func runCommand(args []string, serve func(serveOptions) error) error {
 		return contractSecret(rest, defaultSecretCommand())
 	case "reader-alert-test":
 		return readerAlertTest(rest, os.Stdout)
+	case "backup-alert":
+		return backupAlert(rest, os.Stdout)
 	case "datacheck":
 		return datacheckCommand(rest, os.Stdout, os.Stderr)
 	}
