@@ -72,6 +72,17 @@ var (
 	// first tag to the last: names, subjects and tokens may be anywhere in
 	// it. Neither "<nil>" nor a tag's bare name is one.
 	nodeRE = regexp.MustCompile(`(?s)<([a-z][a-z0-9_:-]*)(?:\s+[A-Za-z0-9_:-]+=".*>|>.*</[a-z][a-z0-9_:-]*>)`)
+	// What follows quotes a value as it was given, which may be anybody's
+	// words, and its own quotes are not escaped: so up to the last one.
+	//
+	// dataRE is Postgres's error about a value (its class 22), as pgx prints
+	// it, and syntaxRE the ones that say what they are without a code.
+	// encodeRE is pgx's own, and idleRE net/http's line about bytes no
+	// request asked for.
+	dataRE   = regexp.MustCompile(`(?s)(ERROR: [^"]*)".*"([^"]*\(SQLSTATE 22)`)
+	syntaxRE = regexp.MustCompile(`(?s)(invalid input syntax for type [^":]*: |(?:error|operand) in tsquery: )".*"`)
+	encodeRE = regexp.MustCompile(`(?s)(unable to encode ).*?( into (?:binary|text) format for [^"]*$|$)`)
+	idleRE   = regexp.MustCompile(`(?s)(on idle HTTP channel starting with )".*"`)
 )
 
 const (
@@ -85,6 +96,10 @@ const (
 
 // Redact masks the identifiers and the secrets in s.
 func Redact(s string) string {
+	s = dataRE.ReplaceAllString(s, `$1"…"$2`)
+	s = syntaxRE.ReplaceAllString(s, `$1"…"`)
+	s = encodeRE.ReplaceAllString(s, "$1…$2")
+	s = idleRE.ReplaceAllString(s, `$1"…"`)
 	s = nodeRE.ReplaceAllString(s, "<$1 …>")
 	s = urlRE.ReplaceAllStringFunc(s, redactURL)
 	s = replaceMatches(secretRE, s, func(m []string) string {
