@@ -172,3 +172,32 @@ func SetApplyLockTimeoutsForTest(t testing.TB, workspace, lock time.Duration) {
 	workspaceLockTimeout, applyLockTimeout = workspace, lock
 	t.Cleanup(func() { workspaceLockTimeout, applyLockTimeout = was[0], was[1] })
 }
+
+// ExcludeByClosingForTest deletes a number as the closing of sub's account
+// will.
+func ExcludeByClosingForTest(ctx context.Context, pool *pgxpool.Pool, tenant, device, sub uuid.UUID) (Quarantined, error) {
+	var out Quarantined
+	err := pg.InTenantTx(ctx, pool, tenant.String(), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenant); err != nil {
+			return err
+		}
+		var err error
+		out, err = quarantineTx(ctx, tx, tenant, device, numberActor{sub: &sub}, nil)
+		return err
+	})
+	return out, err
+}
+
+// TakeBackForTest brings back a number as the end of that closing does.
+func TakeBackForTest(ctx context.Context, pool *pgxpool.Pool, tenant, device, sub uuid.UUID) (Recovered, error) {
+	var out Recovered
+	err := pg.InTenantTx(ctx, pool, tenant.String(), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenant); err != nil {
+			return err
+		}
+		var err error
+		out, err = takeBackTx(ctx, tx, tenant, device, numberActor{sub: &sub})
+		return err
+	})
+	return out, err
+}

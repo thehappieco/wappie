@@ -181,7 +181,7 @@ func TestPurgeNow(t *testing.T) {
 
 	// The janitor's next pass finds it due and purges it with PurgeDevice,
 	// with the app's purged event at the date the owner set.
-	due, _, err := w.devices.DueDeletions(ctx, w.tenant, 5)
+	due, _, _, err := w.devices.DueDeletions(ctx, w.tenant, 5)
 	if err != nil {
 		t.Fatal(err)
 	}

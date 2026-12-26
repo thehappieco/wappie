@@ -607,11 +607,16 @@ mistyped command never starts a server whose first janitor pass would purge.
   one) by id: when it was deleted, when it is purged, its state
   (`recoverable`, `due`, `overdue by …`, `purging`), its status, and whether
   a WhatsApp session is left. Never a name or a phone number. It ends with
-  whether this user can write the ledger.
+  whether this user can write the ledger. A number of a closing account
+  `waits for the closing's approval`, and its date reads `held` when the
+  closing deleted it; one whose purge had begun when its closing ended is
+  `half purged`, and stays so until a `purge-deleted -device ID -now`.
 - `devices purge-deleted` purges the due numbers of every workspace (or
   one), as the janitor does. With `-device` it purges that number if it is
   due; `-now` purges it before its date, only with its owner's agreement.
-  Its record then says it was purged early.
+  Its record then says it was purged early. A number of a closing account is
+  not purged before an operator approved the closing, not even with `-now`,
+  nor while its WhatsApp logout has attempts left.
 - `deletions export-ledger` appends every workspace's unexported events.
 - `deletions replay` is the restore's step below.
 

@@ -179,6 +179,16 @@ func TestPurgeNowRoute(t *testing.T) {
 	if code, got := purgeRequest(t, h, token, live.String()); code != http.StatusConflict || got.Code != "not_deleted" {
 		t.Fatalf("a live number: %d %+v", code, got)
 	}
+	// The account is closing.
+	if _, err := h.pool.Exec(ctx, `INSERT INTO contract_closings (sub, personal_workspace) VALUES ($1, $2)`, uuid.New(), h.tenant); err != nil {
+		t.Fatal(err)
+	}
+	if code, got := purgeRequest(t, h, token, device.String()); code != http.StatusConflict || got.Code != "account_closing" {
+		t.Fatalf("a number of a closing account: %d %+v", code, got)
+	}
+	if _, err := h.pool.Exec(ctx, `DELETE FROM contract_closings`); err != nil {
+		t.Fatal(err)
+	}
 	unchanged("the refusals")
 
 	// The owner: 200 with the date now, the hook asked once before the

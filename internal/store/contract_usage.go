@@ -228,7 +228,7 @@ func measureTx(ctx context.Context, tx pgx.Tx, out *UsageMeasure) error {
 			purgeAt *time.Time
 		}
 		devices := map[uuid.UUID]device{}
-		rows, err := tx.Query(ctx, `SELECT id, status, paused, coalesce(pause_cause, ''), deleted_at IS NOT NULL, purge_after
+		rows, err := tx.Query(ctx, `SELECT id, status, paused, coalesce(pause_cause, ''), deleted_at IS NOT NULL, `+purgeShownSQL("devices")+`
 			FROM devices WHERE tenant_id = $1`, out.Workspace)
 		if err != nil {
 			return err

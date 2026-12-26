@@ -953,7 +953,7 @@ func (c *Contract) Fresh(ctx context.Context, d time.Duration, subs ...uuid.UUID
 func (c *Contract) Vouched(ctx context.Context, d time.Duration, sub uuid.UUID) (bool, error) {
 	var vouched bool
 	err := c.pool.QueryRow(ctx, `SELECT coalesce(bool_or(`+vouchedThroughSQL+` > clock_timestamp() - $2::interval), false)
-		FROM contract_state s LEFT JOIN contract_accounts a ON a.sub = $1`, sub, d, ContractClockSkew).Scan(&vouched)
+		FROM contract_state s LEFT JOIN contract_accounts a ON a.sub = $1`, sub, d).Scan(&vouched)
 	return vouched, err
 }
 

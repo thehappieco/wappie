@@ -66,7 +66,7 @@ type ContractSnapshotItem struct {
 	// State is SnapshotActive, SnapshotSyncPaused or SnapshotDeleted; Reason
 	// is a paused item's, "" for any other.
 	State, Reason string
-	// PurgeAt is a deleted number's purge_after.
+	// PurgeAt is a deleted number's purge_after (purgeShownSQL).
 	PurgeAt *time.Time
 	// OtherBackups counts the key holders without a sub that Wappie's own
 	// rule counts as a backup.
@@ -209,7 +209,7 @@ func snapshotItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, at tim
 	// The numbers. The predicate is exactly what 0051's devices trigger
 	// wakes on, so a number never enters the snapshot unannounced.
 	rows, err := tx.Query(ctx, `SELECT id, label, coalesce(pn, ''), status, paused, coalesce(pause_cause, ''),
-			deleted_at IS NOT NULL, purge_after
+			deleted_at IS NOT NULL, `+purgeShownSQL("devices")+`
 		FROM devices WHERE tenant_id = $1 AND (lid IS NOT NULL OR pn IS NOT NULL OR last_connected_at IS NOT NULL)
 		ORDER BY id`, workspace)
 	if err != nil {

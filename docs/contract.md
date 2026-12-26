@@ -2407,7 +2407,10 @@ operator's command waits 5 seconds for a lock.
   their saved AI keys there, a [held removal's](#held-removals) too, and
   records the closing once (`contract_closings`). Nothing else happens to
   it in this release: their personal workspace, its numbers and saved AI
-  keys, and the person stay. Any other status deletes the record.
+  keys, and the person stay. While the record stands, no number of that
+  workspace is purged, logged out or recovered, one deleted before the
+  closing included, until an operator approves it, which nothing does yet.
+  Any other status deletes the record.
 
 In a workspace the pass had to leave (`workspace_busy`,
 `workspace_moving`), sessions and API keys end all the same, a

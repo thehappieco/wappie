@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"whatserver2/internal/obs"
 	"whatserver2/internal/pg"
 	"whatserver2/internal/wa"
 )
@@ -483,203 +485,228 @@ func (d *Devices) Quarantine(ctx context.Context, tenant, actor, device uuid.UUI
 		if err := requireOwnerTx(ctx, tx, tenant, actor); err != nil {
 			return err
 		}
-		return withQuarantine(ctx, tx, func() error {
-			var deletedAt, purgeAfter *time.Time
-			var noLeftover, pending bool
-			var statusReason string
-			err := tx.QueryRow(ctx, `SELECT deleted_at, purge_after, wa_leftover IS NULL, status_reason,
-				lid IS NULL AND pn IS NULL AND last_connected_at IS NULL
-				FROM devices WHERE id = $1 FOR UPDATE`, device).Scan(&deletedAt, &purgeAfter, &noLeftover, &statusReason, &pending)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
-			if err != nil {
-				return err
-			}
-			if deletedAt != nil {
-				out.Already, out.DeletedAt, out.PurgeAfter = true, *deletedAt, *purgeAfter
-				out.Unlinked, out.NoteCode = noLeftover, noteCode(!noLeftover, statusReason)
-				return nil
-			}
-			if pending {
-				return ErrPendingDevice
-			}
+		var err error
+		out, err = quarantineTx(ctx, tx, tenant, device, numberActor{user: &actor}, acknowledged)
+		return err
+	})
+	return out, err
+}
 
-			// (c) Everyone who reads it now, the owner included for the
-			// event; the others must all have been acknowledged.
-			readers, err := readersTx(ctx, tx, tenant, device)
-			if err != nil {
-				return err
-			}
-			var others []Person
-			var told []uuid.UUID
-			readerSubs, readerUsers := readerIDs(readers)
-			for _, r := range readers {
-				if r.UserID == actor {
-					continue
-				}
-				others = append(others, r.Person)
-				told = append(told, r.UserID)
-			}
-			for _, r := range others {
-				if !slices.Contains(acknowledged, r.UserID) {
-					return &ErrDeviceHasReaders{Readers: others}
-				}
-			}
+// numberActor is who deletes a number or brings it back: an owner, user, or
+// the closing of the account of the person sub, which is nobody's act here.
+type numberActor struct{ user, sub *uuid.UUID }
 
-			// (d) Assistant connections whose key names the number end: a
-			// renewal must name exactly the old key's numbers, so a
-			// narrowed one could never renew again.
-			rows, err := tx.Query(ctx, `SELECT c.id, c.client_name, c.kind, c.api_key_id FROM mcp_connections c
-				JOIN api_key_devices x ON x.api_key_id = c.api_key_id AND x.device_id = $2
-				WHERE c.tenant_id = $1 AND c.status IN ('pending', 'active', 'reseal') ORDER BY c.id`, tenant, device)
-			if err != nil {
-				return err
-			}
-			var endedKeys []uuid.UUID
-			ended, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (EndedAssistant, error) {
-				var a EndedAssistant
-				var key uuid.UUID
-				err := row.Scan(&a.ID, &a.ClientName, &a.Kind, &key)
-				a.Kind = assistantKind(a.Kind)
-				endedKeys = append(endedKeys, key)
-				return a, err
-			})
-			if err != nil {
-				return err
-			}
-			for _, a := range ended {
-				if _, err := endMCPConnectionTx(ctx, tx, tenant, a.ID.String(), statusRevoked, ReasonAccessLost); err != nil {
-					return err
-				}
-			}
-			out.AssistantsEnded = append([]EndedAssistant{}, ended...)
+func (by numberActor) subTx(ctx context.Context, tx pgx.Tx) (*uuid.UUID, error) {
+	if by.user == nil {
+		return by.sub, nil
+	}
+	return actorSubTx(ctx, tx, *by.user)
+}
 
-			// (e) Off every key restricted to it. 0026's trigger keeps them
-			// restricted and bumps each one's access_version; none is
-			// revoked.
-			rows, err = tx.Query(ctx, `WITH gone AS (DELETE FROM api_key_devices WHERE device_id = $1 RETURNING api_key_id)
-				SELECT k.id, k.prefix, k.name FROM gone JOIN api_keys k ON k.id = gone.api_key_id
-				WHERE k.revoked_at IS NULL ORDER BY k.created_at, k.id`, device)
-			if err != nil {
-				return err
-			}
-			type narrowedRow struct {
-				id  uuid.UUID
-				key NarrowedKey
-			}
-			narrowed, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (narrowedRow, error) {
-				var k narrowedRow
-				err := row.Scan(&k.id, &k.key.ID, &k.key.Name)
-				return k, err
-			})
-			if err != nil {
-				return err
-			}
-			// A connection's own key is the connection's, reported as ended.
-			out.KeysNarrowed = []NarrowedKey{}
-			for _, k := range narrowed {
-				if !slices.Contains(endedKeys, k.id) {
-					out.KeysNarrowed = append(out.KeysNarrowed, k.key)
-				}
-			}
-
-			// (f) Its downloads in flight go back to the queue, while the
-			// number can still be written to.
-			if _, err := tx.Exec(ctx, `UPDATE media SET download_status = 'pending', claimed_at = NULL
-				WHERE download_status = 'downloading' AND message_uid IN (SELECT uid FROM messages WHERE device_id = $1)`, device); err != nil {
-				return err
-			}
-
-			// (g) Excluded. One clock for both dates, so the window is
-			// exactly 30 days; a dead status is kept, so a recovered number
-			// is never offered a resume it cannot do; and the session's
-			// fingerprint is in the commit, so it is known even if this
-			// process dies before the logout. With no session there is
-			// nothing to log out, and that outcome is written here, once:
-			// RecordUnlink only reads it back, so a second record of the
-			// same deletion (the janitor's, racing the handler's) cannot
-			// rewrite a confirmed logout as "already disconnected".
-			sessions, err := sessionTableTx(ctx, tx)
-			if err != nil {
-				return err
-			}
-			var jid *string
-			var reg *int64
-			if sessions {
-				err := tx.QueryRow(ctx, `SELECT w.jid, w.registration_id FROM whatsmeow_device w
-					JOIN devices d ON d.pn = w.jid WHERE d.id = $1`, device).Scan(&jid, &reg)
-				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-					return err
-				}
-			}
-			var lbl, pn string
-			if err := tx.QueryRow(ctx, `WITH now AS (SELECT clock_timestamp() AS t)
-				UPDATE devices SET deleted_at = now.t, deleted_by = $2, purge_after = now.t + interval '30 days', paused = true,
-				  pause_cause = 'deletion',
-				  status = CASE WHEN $3::text IS NULL AND status <> 'banned' THEN 'logged_out'
-				                WHEN status IN ('logged_out', 'banned') THEN status ELSE 'offline' END,
-				  status_reason = CASE WHEN $3::text IS NULL THEN '`+reasonNoSession+`'
-				                       WHEN status IN ('logged_out', 'banned') THEN status_reason ELSE '`+reasonDeleted+`' END,
-				  wa_leftover = CASE WHEN $3::text IS NULL THEN NULL
-				                     ELSE jsonb_build_object('jid', $3::text, 'registration_id', $4::bigint) END
-				FROM now WHERE devices.id = $1
-				RETURNING deleted_at, purge_after, label, coalesce(pn, '')`, device, actor, jid, reg).
-				Scan(&out.DeletedAt, &out.PurgeAfter, &lbl, &pn); err != nil {
-				return err
-			}
-			if jid != nil && reg != nil {
-				out.Session = &WASession{JID: *jid, RegistrationID: *reg}
-			}
-			itemName, hint := itemLabel(device, lbl, pn)
-
-			// (h) Its readers, and the workspace's other owners, are told in
-			// Wappie's own pages. A pause notice gives way to the deletion's.
-			if _, err := tx.Exec(ctx, `DELETE FROM device_notices WHERE device_id = $1 AND kind = 'sync_paused'`, device); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO device_notices (tenant_id, device_id, user_id, kind, label, hint, raised_by, raised_by_kind, until)
-				SELECT $1, $2, u, 'number_deleted', $3, $4, $5, 'person', $6
-				FROM (SELECT unnest($7::uuid[]) AS u
-				      UNION SELECT m.user_id FROM workspace_memberships m JOIN users o ON o.id = m.user_id
-				       WHERE m.tenant_id = $1 AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND m.user_id <> $5) people
-				ON CONFLICT (tenant_id, device_id, user_id, kind) WHERE seen_at IS NULL DO UPDATE
-				SET label = excluded.label, hint = excluded.hint, raised_at = excluded.raised_at, raised_by = excluded.raised_by,
-				    raised_by_kind = excluded.raised_by_kind, until = excluded.until, purged_at = NULL`,
-				tenant, device, itemName, hint, actor, out.PurgeAfter, told); err != nil {
-				return err
-			}
-
-			// (i) Everyone else who held a grant or a permission on it
-			// reconnects without it; the owner's socket stays, so the reply
-			// arrives.
-			if _, err := tx.Exec(ctx, `UPDATE workspace_memberships SET access_version = access_version
-				WHERE tenant_id = $1 AND user_id <> $2 AND user_id IN (
-				  SELECT user_id FROM device_key_grants WHERE device_id = $3
-				  UNION SELECT user_id FROM device_permissions WHERE device_id = $3)`, tenant, actor, device); err != nil {
-				return err
-			}
-
-			// (j) The event, with the readers the number had, the owner
-			// among them when they read it.
-			sub, err := actorSubTx(ctx, tx, actor)
-			if err != nil {
-				return err
-			}
-			if err := recordEvent(ctx, tx, tenant, itemEvent{
-				Type: eventDeleted, ItemID: device, DedupeKey: dedupeKey(eventDeleted, device, out.DeletedAt),
-				OccurredAt: out.DeletedAt, ActorKind: "person", ActorSub: sub, ActorUserID: &actor,
-				ReaderSubs: readerSubs, ReaderUserIDs: readerUsers, Label: itemName, Hint: hint,
-				DeletedAt: &out.DeletedAt, PurgeAfter: &out.PurgeAfter,
-			}); err != nil {
-				return err
-			}
-
-			// (k) Every process hears it at the commit, and lets go of the
-			// number before its supervisor's next tick.
-			_, err = tx.Exec(ctx, `SELECT pg_notify($1, $2)`, DeviceExcludedChannel, tenant.String()+":"+device.String())
+// quarantineTx is Quarantine's transaction after its owner check, with the
+// workspace's row locked. For a closing there is nobody to acknowledge the
+// readers and no deleted_by, and the row waits at the hold date, while the
+// event, the notices and the result say the 30 days that the ledger's
+// replay checks.
+func quarantineTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, by numberActor, acknowledged []uuid.UUID) (Quarantined, error) {
+	out := Quarantined{DeviceID: device}
+	err := withQuarantine(ctx, tx, func() error {
+		var deletedAt, purgeAfter *time.Time
+		var noLeftover, pending bool
+		var statusReason string
+		err := tx.QueryRow(ctx, `SELECT deleted_at, `+purgeShownSQL("devices")+`, wa_leftover IS NULL, status_reason,
+			lid IS NULL AND pn IS NULL AND last_connected_at IS NULL
+			FROM devices WHERE id = $1 FOR UPDATE`, device).Scan(&deletedAt, &purgeAfter, &noLeftover, &statusReason, &pending)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
 			return err
+		}
+		if deletedAt != nil {
+			out.Already, out.DeletedAt, out.PurgeAfter = true, *deletedAt, *purgeAfter
+			out.Unlinked, out.NoteCode = noLeftover, noteCode(!noLeftover, statusReason)
+			return nil
+		}
+		if pending {
+			return ErrPendingDevice
+		}
+
+		// (c) Everyone who reads it now, the owner included for the
+		// event; the others must all have been acknowledged.
+		readers, err := readersTx(ctx, tx, tenant, device)
+		if err != nil {
+			return err
+		}
+		var others []Person
+		var told []uuid.UUID
+		readerSubs, readerUsers := readerIDs(readers)
+		for _, r := range readers {
+			if by.user != nil && r.UserID == *by.user {
+				continue
+			}
+			others = append(others, r.Person)
+			told = append(told, r.UserID)
+		}
+		for _, r := range others {
+			if by.user != nil && !slices.Contains(acknowledged, r.UserID) {
+				return &ErrDeviceHasReaders{Readers: others}
+			}
+		}
+
+		// (d) Assistant connections whose key names the number end: a
+		// renewal must name exactly the old key's numbers, so a
+		// narrowed one could never renew again.
+		rows, err := tx.Query(ctx, `SELECT c.id, c.client_name, c.kind, c.api_key_id FROM mcp_connections c
+			JOIN api_key_devices x ON x.api_key_id = c.api_key_id AND x.device_id = $2
+			WHERE c.tenant_id = $1 AND c.status IN ('pending', 'active', 'reseal') ORDER BY c.id`, tenant, device)
+		if err != nil {
+			return err
+		}
+		var endedKeys []uuid.UUID
+		ended, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (EndedAssistant, error) {
+			var a EndedAssistant
+			var key uuid.UUID
+			err := row.Scan(&a.ID, &a.ClientName, &a.Kind, &key)
+			a.Kind = assistantKind(a.Kind)
+			endedKeys = append(endedKeys, key)
+			return a, err
 		})
+		if err != nil {
+			return err
+		}
+		for _, a := range ended {
+			if _, err := endMCPConnectionTx(ctx, tx, tenant, a.ID.String(), statusRevoked, ReasonAccessLost); err != nil {
+				return err
+			}
+		}
+		out.AssistantsEnded = append([]EndedAssistant{}, ended...)
+
+		// (e) Off every key restricted to it. 0026's trigger keeps them
+		// restricted and bumps each one's access_version; none is
+		// revoked.
+		rows, err = tx.Query(ctx, `WITH gone AS (DELETE FROM api_key_devices WHERE device_id = $1 RETURNING api_key_id)
+			SELECT k.id, k.prefix, k.name FROM gone JOIN api_keys k ON k.id = gone.api_key_id
+			WHERE k.revoked_at IS NULL ORDER BY k.created_at, k.id`, device)
+		if err != nil {
+			return err
+		}
+		type narrowedRow struct {
+			id  uuid.UUID
+			key NarrowedKey
+		}
+		narrowed, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (narrowedRow, error) {
+			var k narrowedRow
+			err := row.Scan(&k.id, &k.key.ID, &k.key.Name)
+			return k, err
+		})
+		if err != nil {
+			return err
+		}
+		// A connection's own key is the connection's, reported as ended.
+		out.KeysNarrowed = []NarrowedKey{}
+		for _, k := range narrowed {
+			if !slices.Contains(endedKeys, k.id) {
+				out.KeysNarrowed = append(out.KeysNarrowed, k.key)
+			}
+		}
+
+		// (f) Its downloads in flight go back to the queue, while the
+		// number can still be written to.
+		if _, err := tx.Exec(ctx, `UPDATE media SET download_status = 'pending', claimed_at = NULL
+			WHERE download_status = 'downloading' AND message_uid IN (SELECT uid FROM messages WHERE device_id = $1)`, device); err != nil {
+			return err
+		}
+
+		// (g) Excluded. One clock for both dates, so the window is
+		// exactly 30 days; a dead status is kept, so a recovered number
+		// is never offered a resume it cannot do; and the session's
+		// fingerprint is in the commit, so it is known even if this
+		// process dies before the logout. With no session there is
+		// nothing to log out, and that outcome is written here, once:
+		// RecordUnlink only reads it back, so a second record of the
+		// same deletion (the janitor's, racing the handler's) cannot
+		// rewrite a confirmed logout as "already disconnected".
+		sessions, err := sessionTableTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var jid *string
+		var reg *int64
+		if sessions {
+			err := tx.QueryRow(ctx, `SELECT w.jid, w.registration_id FROM whatsmeow_device w
+				JOIN devices d ON d.pn = w.jid WHERE d.id = $1`, device).Scan(&jid, &reg)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		var lbl, pn string
+		if err := tx.QueryRow(ctx, `WITH now AS (SELECT clock_timestamp() AS t)
+			UPDATE devices SET deleted_at = now.t, deleted_by = $2, paused = true,
+			  purge_after = CASE WHEN $2::uuid IS NULL THEN `+closingHoldSQL+` ELSE now.t + interval '30 days' END,
+			  pause_cause = 'deletion',
+			  status = CASE WHEN $3::text IS NULL AND status <> 'banned' THEN 'logged_out'
+			                WHEN status IN ('logged_out', 'banned') THEN status ELSE 'offline' END,
+			  status_reason = CASE WHEN $3::text IS NULL THEN '`+reasonNoSession+`'
+			                       WHEN status IN ('logged_out', 'banned') THEN status_reason ELSE '`+reasonDeleted+`' END,
+			  wa_leftover = CASE WHEN $3::text IS NULL THEN NULL
+			                     ELSE jsonb_build_object('jid', $3::text, 'registration_id', $4::bigint) END
+			FROM now WHERE devices.id = $1
+			RETURNING deleted_at, `+purgeShownSQL("devices")+`, label, coalesce(pn, '')`, device, by.user, jid, reg).
+			Scan(&out.DeletedAt, &out.PurgeAfter, &lbl, &pn); err != nil {
+			return err
+		}
+		if jid != nil && reg != nil {
+			out.Session = &WASession{JID: *jid, RegistrationID: *reg}
+		}
+		itemName, hint := itemLabel(device, lbl, pn)
+
+		// (h) Its readers, and the workspace's other owners, are told in
+		// Wappie's own pages. A pause notice gives way to the deletion's.
+		if _, err := tx.Exec(ctx, `DELETE FROM device_notices WHERE device_id = $1 AND kind = 'sync_paused'`, device); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO device_notices (tenant_id, device_id, user_id, kind, label, hint, raised_by, raised_by_kind, until)
+			SELECT $1, $2, u, 'number_deleted', $3, $4, $5::uuid, CASE WHEN $5::uuid IS NULL THEN 'app' ELSE 'person' END, $6
+			FROM (SELECT unnest($7::uuid[]) AS u
+			      UNION SELECT m.user_id FROM workspace_memberships m JOIN users o ON o.id = m.user_id
+			       WHERE m.tenant_id = $1 AND m.role = 'owner' AND m.status = 'active' AND o.status = 'active' AND m.user_id IS DISTINCT FROM $5::uuid) people
+			ON CONFLICT (tenant_id, device_id, user_id, kind) WHERE seen_at IS NULL DO UPDATE
+			SET label = excluded.label, hint = excluded.hint, raised_at = excluded.raised_at, raised_by = excluded.raised_by,
+			    raised_by_kind = excluded.raised_by_kind, until = excluded.until, purged_at = NULL`,
+			tenant, device, itemName, hint, by.user, out.PurgeAfter, told); err != nil {
+			return err
+		}
+
+		// (i) Everyone else who held a grant or a permission on it
+		// reconnects without it; the owner's socket stays, so the reply
+		// arrives.
+		if _, err := tx.Exec(ctx, `UPDATE workspace_memberships SET access_version = access_version
+			WHERE tenant_id = $1 AND user_id IS DISTINCT FROM $2::uuid AND user_id IN (
+			  SELECT user_id FROM device_key_grants WHERE device_id = $3
+			  UNION SELECT user_id FROM device_permissions WHERE device_id = $3)`, tenant, by.user, device); err != nil {
+			return err
+		}
+
+		// (j) The event, with the readers the number had, the owner
+		// among them when they read it.
+		sub, err := by.subTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err := recordEvent(ctx, tx, tenant, itemEvent{
+			Type: eventDeleted, ItemID: device, DedupeKey: dedupeKey(eventDeleted, device, out.DeletedAt),
+			OccurredAt: out.DeletedAt, ActorKind: "person", ActorSub: sub, ActorUserID: by.user,
+			ReaderSubs: readerSubs, ReaderUserIDs: readerUsers, Label: itemName, Hint: hint,
+			DeletedAt: &out.DeletedAt, PurgeAfter: &out.PurgeAfter,
+		}); err != nil {
+			return err
+		}
+
+		// (k) Every process hears it at the commit, and lets go of the
+		// number before its supervisor's next tick.
+		_, err = tx.Exec(ctx, `SELECT pg_notify($1, $2)`, DeviceExcludedChannel, tenant.String()+":"+device.String())
+		return err
 	})
 	return out, err
 }
@@ -722,7 +749,7 @@ func (d *Devices) GetExcluded(ctx context.Context, tenant, actor, device uuid.UU
 		return withQuarantine(ctx, tx, func() error {
 			var leftover bool
 			var reason string
-			err := tx.QueryRow(ctx, `SELECT deleted_at, purge_after, wa_leftover IS NOT NULL, status_reason
+			err := tx.QueryRow(ctx, `SELECT deleted_at, `+purgeShownSQL("devices")+`, wa_leftover IS NOT NULL, status_reason
 				FROM devices WHERE id = $1 AND deleted_at IS NOT NULL`, device).Scan(&out.DeletedAt, &out.PurgeAfter, &leftover, &reason)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
@@ -828,14 +855,16 @@ func deletePrivacyTokensTx(ctx context.Context, tx pgx.Tx, jid string) error {
 // deleted again since. With reg set (the janitor's retry), the fingerprint
 // must also still be that registration, and the session store must still
 // hold exactly that session: a phone linked again under the same JID has
-// another registration id and is never logged out.
+// another registration id and is never logged out. Neither is a number that
+// waits for its account's closing (closing_gate.go).
 func (d *Devices) StillExcluded(ctx context.Context, tenant, device uuid.UUID, deletedAt time.Time, reg *int64) (bool, error) {
 	var still bool
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
 		return withQuarantine(ctx, tx, func() error {
 			var jid *string
 			err := tx.QueryRow(ctx, `SELECT wa_leftover->>'jid' FROM devices WHERE id = $1 AND deleted_at = $2
-				AND ($3::bigint IS NULL OR (wa_leftover->>'registration_id')::bigint = $3)`, device, deletedAt, reg).Scan(&jid)
+				AND ($3::bigint IS NULL OR (wa_leftover->>'registration_id')::bigint = $3)
+				AND NOT `+closingWaitsSQL("devices.tenant_id"), device, deletedAt, reg).Scan(&jid)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}
@@ -869,18 +898,24 @@ type Leftover struct {
 // them the purge removes it by its fingerprint.
 const MaxUnlinkAttempts = 3
 
+// leftoverSQL holds for a deleted number, a row of devices, whose session is
+// not known to be logged out and has attempts left.
+var leftoverSQL = `(wa_leftover IS NOT NULL AND status <> 'logged_out'
+	AND coalesce((wa_leftover->>'attempts')::int, 0) < ` + strconv.Itoa(MaxUnlinkAttempts) + `)`
+
 // LeftoverSessions is the excluded numbers of a workspace whose session may
 // have survived the deletion, for the janitor's retry: not logged out, fewer
-// than MaxUnlinkAttempts attempts, and no purge started.
+// than MaxUnlinkAttempts attempts, and no purge started. None while the
+// closing of its person's account does not let its numbers go.
 func (d *Devices) LeftoverSessions(ctx context.Context, tenant uuid.UUID) ([]Leftover, error) {
 	var out []Leftover
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
 		return withQuarantine(ctx, tx, func() error {
 			rows, err := tx.Query(ctx, `SELECT id, deleted_at, wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint,
 				coalesce((wa_leftover->>'attempts')::int, 0)
-				FROM devices WHERE deleted_at IS NOT NULL AND wa_leftover IS NOT NULL AND purge_started_at IS NULL
-				  AND status <> 'logged_out' AND coalesce((wa_leftover->>'attempts')::int, 0) < $1
-				ORDER BY deleted_at, id`, MaxUnlinkAttempts)
+				FROM devices WHERE deleted_at IS NOT NULL AND purge_started_at IS NULL AND `+leftoverSQL+`
+				  AND NOT `+closingWaitsSQL("devices.tenant_id")+`
+				ORDER BY deleted_at, id`)
 			if err != nil {
 				return err
 			}
@@ -913,7 +948,8 @@ type DeletedNumber struct {
 	DeletedByName    string
 	RecoverableUntil time.Time
 	// Recoverable is inside the 30 days with no purge started, on the
-	// database's clock; Purging is a purge under way.
+	// database's clock, and no closing of the account open; Purging is a
+	// purge under way.
 	Recoverable, Purging bool
 	Bytes                int64
 	// Unlinked and NoteCode are what the deletion's reply said about
@@ -956,8 +992,8 @@ func (d *Devices) ListDeleted(ctx context.Context, tenant, actor uuid.UUID) ([]D
 		}
 		return withQuarantine(ctx, tx, func() error {
 			rows, err := tx.Query(ctx, `SELECT d.id, d.label, d.push_name, coalesce(d.pn, ''), d.deleted_at,
-				coalesce(nullif(u.name, ''), u.email, h.email, ''), d.purge_after,
-				d.purge_started_at IS NULL AND d.purge_after > clock_timestamp(), d.purge_started_at IS NOT NULL,
+				coalesce(nullif(u.name, ''), u.email, h.email, ''), `+purgeShownSQL("d")+`,
+				d.purge_started_at IS NULL AND d.purge_after > clock_timestamp() AND NOT `+closingOpenSQL("d.tenant_id")+`, d.purge_started_at IS NOT NULL,
 				d.status, d.status_reason, d.wa_leftover IS NOT NULL, d.wa_leftover->>'jid', (d.wa_leftover->>'registration_id')::bigint
 				FROM devices d
 				LEFT JOIN users u ON u.id = d.deleted_by
@@ -1099,7 +1135,7 @@ func (d *Devices) RecoverCheck(ctx context.Context, tenant, actor, device uuid.U
 			var reason string
 			var jid *string
 			var reg *int64
-			err := tx.QueryRow(ctx, `SELECT purge_started_at IS NULL AND purge_after > clock_timestamp(), status, status_reason,
+			err := tx.QueryRow(ctx, `SELECT purge_started_at IS NULL AND purge_after > clock_timestamp() AND NOT `+closingOpenSQL("devices.tenant_id")+`, status, status_reason,
 				wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint
 				FROM devices WHERE id = $1 AND deleted_at IS NOT NULL`, device).Scan(&out.Recoverable, &status, &reason, &jid, &reg)
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -1150,7 +1186,8 @@ type Recovered struct {
 // Recover brings an excluded number back, paused, for an owner, in one
 // transaction: the live owner check, which locks the workspace; a live row
 // with that id answers Already, so a retry whose reply was lost is never
-// refused; the window, closed past purge_after or once a purge started; the
+// refused; the window, closed past purge_after, once a purge started or
+// while the closing of the account is open; the
 // device lock, held by a running client or a deletion's logout; the plan's
 // capacity, counted with the number still hidden, as check_device_capacity
 // counts it; the row un-deleted, with the status RecordUnlink left and its
@@ -1165,144 +1202,160 @@ func (d *Devices) Recover(ctx context.Context, tenant, actor, device uuid.UUID) 
 		if err := requireOwnerTx(ctx, tx, tenant, actor); err != nil {
 			return err
 		}
-		var deletedAt time.Time
-		var leftJID *string
-		var leftReg *int64
-		if err := withQuarantine(ctx, tx, func() error {
-			var live bool
-			var status wa.Status
-			var reason, pn string
-			var stamp *time.Time
-			var closed bool
-			err := tx.QueryRow(ctx, `SELECT deleted_at IS NULL, deleted_at, status, status_reason, coalesce(pn, ''),
-				coalesce(purge_started_at IS NOT NULL OR purge_after <= clock_timestamp(), false),
-				wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint
-				FROM devices WHERE id = $1 FOR UPDATE`, device).Scan(&live, &stamp, &status, &reason, &pn, &closed, &leftJID, &leftReg)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
-			if err != nil {
-				return err
-			}
-			if live {
-				present, err := sessionExistsTx(ctx, tx, pn, nil)
-				if err != nil {
-					return err
-				}
-				out.Already = true
-				out.RecoveryState, err = recoveryStateTx(ctx, tx, device, status, reason, present)
-				return err
-			}
-			if closed {
-				return ErrRecoveryClosed
-			}
-			acquired, err := pg.TryLockTx(ctx, tx, "device:"+device.String())
-			if err != nil {
-				return err
-			}
-			if !acquired {
-				return ErrDeviceBusy
-			}
-			deletedAt = *stamp
-			return nil
-		}); err != nil || out.Already {
+		var err error
+		out, err = takeBackTx(ctx, tx, tenant, device, numberActor{user: &actor})
+		return err
+	})
+	return out, err
+}
+
+// takeBackTx is Recover's transaction after its owner check, with the
+// workspace's row locked. The end of a closing takes back what the closing
+// deleted, so its window and a full plan do not stop it: only a purge that
+// started does.
+func takeBackTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, by numberActor) (Recovered, error) {
+	var out Recovered
+	var deletedAt time.Time
+	var leftJID *string
+	var leftReg *int64
+	if err := withQuarantine(ctx, tx, func() error {
+		var live bool
+		var status wa.Status
+		var reason, pn string
+		var stamp *time.Time
+		var closed bool
+		err := tx.QueryRow(ctx, `SELECT deleted_at IS NULL, deleted_at, status, status_reason, coalesce(pn, ''),
+			coalesce(purge_started_at IS NOT NULL OR $2 AND (purge_after <= clock_timestamp() OR `+closingOpenSQL("devices.tenant_id")+`), false),
+			wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint
+			FROM devices WHERE id = $1 FOR UPDATE`, device, by.user != nil).Scan(&live, &stamp, &status, &reason, &pn, &closed, &leftJID, &leftReg)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
 			return err
 		}
-
-		// Capacity with the number still hidden, so it counts as the slot it
-		// would take back. A workspace with no capacity row has no limit.
-		var capacity *int64
-		var used int64
-		if err := tx.QueryRow(ctx, `SELECT (SELECT max_devices FROM workspace_capacity WHERE tenant_id = $1), workspace_device_usage($1)`,
-			tenant).Scan(&capacity, &used); err != nil {
-			return err
-		}
-		if capacity != nil && used >= *capacity {
-			return ErrCapacity
-		}
-
-		return withQuarantine(ctx, tx, func() error {
-			// A fingerprinted session that is gone was logged out, and only
-			// its record is missing (a logout that ended between its answer
-			// and RecordUnlink): the device lock is ours, so no logout is
-			// still running, and the number comes back as RecordUnlink's
-			// acknowledged branch leaves it, never offered a resume.
-			gone := false
-			if leftJID != nil {
-				present, err := sessionExistsTx(ctx, tx, *leftJID, leftReg)
-				if err != nil {
-					return err
-				}
-				gone = !present
-			}
-			var status wa.Status
-			var reason, pn, name string
-			err := tx.QueryRow(ctx, `UPDATE devices SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL, wa_leftover = NULL,
-				pause_cause = 'person',
-				status = CASE WHEN $3 AND status <> 'banned' THEN 'logged_out' ELSE status END,
-				status_reason = CASE WHEN $3 THEN '`+reasonUnlinkedWhenGone+`' ELSE status_reason END
-				WHERE id = $1 AND deleted_at = $2 RETURNING status, status_reason, coalesce(pn, ''), label`,
-				device, deletedAt, gone).Scan(&status, &reason, &pn, &name)
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-				return ErrIdentityInUse
-			}
-			if err != nil {
-				return err
-			}
-			if gone {
-				if err := deletePrivacyTokensTx(ctx, tx, *leftJID); err != nil {
-					return err
-				}
-			}
+		if live {
 			present, err := sessionExistsTx(ctx, tx, pn, nil)
 			if err != nil {
 				return err
 			}
-			if out.RecoveryState, err = recoveryStateTx(ctx, tx, device, status, reason, present); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `DELETE FROM device_notices WHERE device_id = $1 AND kind = 'number_deleted'`, device); err != nil {
-				return err
-			}
-			if err := recoveredStrandedTx(ctx, tx, device); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `UPDATE workspace_memberships SET access_version = access_version
-				WHERE tenant_id = $1 AND user_id <> $2 AND user_id IN (
-				  SELECT user_id FROM device_key_grants WHERE device_id = $3
-				  UNION SELECT user_id FROM device_permissions WHERE device_id = $3)`, tenant, actor, device); err != nil {
-				return err
-			}
-			readers, err := readersTx(ctx, tx, tenant, device)
+			out.Already = true
+			out.RecoveryState, err = recoveryStateTx(ctx, tx, device, status, reason, present)
+			return err
+		}
+		if closed {
+			return ErrRecoveryClosed
+		}
+		acquired, err := pg.TryLockTx(ctx, tx, "device:"+device.String())
+		if err != nil {
+			return err
+		}
+		if !acquired {
+			return ErrDeviceBusy
+		}
+		deletedAt = *stamp
+		return nil
+	}); err != nil || out.Already {
+		return out, err
+	}
+
+	// Capacity with the number still hidden, so it counts as the slot it
+	// would take back. A workspace with no capacity row has no limit.
+	var capacity *int64
+	var used int64
+	if err := tx.QueryRow(ctx, `SELECT (SELECT max_devices FROM workspace_capacity WHERE tenant_id = $1), workspace_device_usage($1)`,
+		tenant).Scan(&capacity, &used); err != nil {
+		return out, err
+	}
+	if capacity != nil && used >= *capacity {
+		if by.user != nil {
+			return out, ErrCapacity
+		}
+		obs.LoggerFrom(ctx).Warn("a closing that ended brings a number back over its workspace's capacity",
+			"workspace", tenant, "device", device, "numbers", used, "capacity", *capacity)
+	}
+
+	err := withQuarantine(ctx, tx, func() error {
+		// A fingerprinted session that is gone was logged out, and only
+		// its record is missing (a logout that ended between its answer
+		// and RecordUnlink): the device lock is ours, so no logout is
+		// still running, and the number comes back as RecordUnlink's
+		// acknowledged branch leaves it, never offered a resume.
+		gone := false
+		if leftJID != nil {
+			present, err := sessionExistsTx(ctx, tx, *leftJID, leftReg)
 			if err != nil {
 				return err
 			}
-			subs, users := readerIDs(readers)
-			sub, err := actorSubTx(ctx, tx, actor)
-			if err != nil {
+			gone = !present
+		}
+		var status wa.Status
+		var reason, pn, name string
+		err := tx.QueryRow(ctx, `UPDATE devices SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL, wa_leftover = NULL,
+			pause_cause = 'person',
+			status = CASE WHEN $3 AND status <> 'banned' THEN 'logged_out' ELSE status END,
+			status_reason = CASE WHEN $3 THEN '`+reasonUnlinkedWhenGone+`' ELSE status_reason END
+			WHERE id = $1 AND deleted_at = $2 RETURNING status, status_reason, coalesce(pn, ''), label`,
+			device, deletedAt, gone).Scan(&status, &reason, &pn, &name)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return ErrIdentityInUse
+		}
+		if err != nil {
+			return err
+		}
+		if gone {
+			if err := deletePrivacyTokensTx(ctx, tx, *leftJID); err != nil {
 				return err
 			}
-			var at time.Time
-			if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&at); err != nil {
-				return err
-			}
-			itemName, hint := itemLabel(device, name, pn)
-			if err := recordEvent(ctx, tx, tenant, itemEvent{
-				Type: eventRecovered, ItemID: device, DedupeKey: dedupeKey(eventRecovered, device, deletedAt),
-				OccurredAt: at, ActorKind: "person", ActorSub: sub, ActorUserID: &actor, ReaderSubs: subs, ReaderUserIDs: users,
-				Label: itemName, Hint: hint, DeletedAt: &deletedAt,
-			}); err != nil {
-				return err
-			}
-			// A recovery places the number again (spec 15.5), and is no link
-			// (15.11): placed_at, no item.linked. In a workspace on trial it
-			// asks for codes (15.12, P1).
-			if _, err := tx.Exec(ctx, `UPDATE devices SET placed_at = $2 WHERE id = $1`, device, at); err != nil {
-				return err
-			}
-			return recoveryCodesTx(ctx, tx, tenant, at, actor)
-		})
+		}
+		present, err := sessionExistsTx(ctx, tx, pn, nil)
+		if err != nil {
+			return err
+		}
+		if out.RecoveryState, err = recoveryStateTx(ctx, tx, device, status, reason, present); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM device_notices WHERE device_id = $1 AND kind = 'number_deleted'`, device); err != nil {
+			return err
+		}
+		if err := recoveredStrandedTx(ctx, tx, device); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workspace_memberships SET access_version = access_version
+			WHERE tenant_id = $1 AND user_id IS DISTINCT FROM $2::uuid AND user_id IN (
+			  SELECT user_id FROM device_key_grants WHERE device_id = $3
+			  UNION SELECT user_id FROM device_permissions WHERE device_id = $3)`, tenant, by.user, device); err != nil {
+			return err
+		}
+		readers, err := readersTx(ctx, tx, tenant, device)
+		if err != nil {
+			return err
+		}
+		subs, users := readerIDs(readers)
+		sub, err := by.subTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		var at time.Time
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&at); err != nil {
+			return err
+		}
+		itemName, hint := itemLabel(device, name, pn)
+		if err := recordEvent(ctx, tx, tenant, itemEvent{
+			Type: eventRecovered, ItemID: device, DedupeKey: dedupeKey(eventRecovered, device, deletedAt),
+			OccurredAt: at, ActorKind: "person", ActorSub: sub, ActorUserID: by.user, ReaderSubs: subs, ReaderUserIDs: users,
+			Label: itemName, Hint: hint, DeletedAt: &deletedAt,
+		}); err != nil {
+			return err
+		}
+		// A recovery places the number again (spec 15.5), and is no link
+		// (15.11): placed_at, no item.linked. In a workspace on trial it
+		// asks for codes (15.12, P1).
+		if _, err := tx.Exec(ctx, `UPDATE devices SET placed_at = $2 WHERE id = $1`, device, at); err != nil {
+			return err
+		}
+		return recoveryCodesTx(ctx, tx, tenant, at, by.user)
 	})
 	return out, err
 }

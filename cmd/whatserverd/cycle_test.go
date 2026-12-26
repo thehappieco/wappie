@@ -231,7 +231,7 @@ func TestDeletionCycle(t *testing.T) {
 	// The due path: the documented step makes the number due, and the
 	// command purges what is due, as the janitor does, and nothing else.
 	backdate(t, w, team, number)
-	due, _, err := w.devices.DueDeletions(ctx, team, 5)
+	due, _, _, err := w.devices.DueDeletions(ctx, team, 5)
 	if err != nil || len(due) != 1 || due[0].DeviceID != number {
 		t.Fatalf("due after the documented step: %+v %v", due, err)
 	}

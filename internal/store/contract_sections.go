@@ -222,7 +222,8 @@ func numbersItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, out *Co
 	}
 	rows, err := tx.Query(ctx, `SELECT d.id, d.status, coalesce(d.logout_cause, ''), coalesce(d.pause_cause, ''),
 			d.deleted_at IS NOT NULL, d.paused, d.lid IS NOT NULL OR d.pn IS NOT NULL,
-			coalesce(d.deleted_at IS NOT NULL AND d.purge_after > clock_timestamp() AND d.purge_started_at IS NULL, false),
+			coalesce(d.deleted_at IS NOT NULL AND d.purge_after > clock_timestamp() AND d.purge_started_at IS NULL, false)
+				AND NOT `+closingOpenSQL("d.tenant_id")+`,
 			d.last_connected_at, d.paused_at, coalesce(d.paused_by_kind, ''),
 			CASE WHEN d.paused_by_kind IN ('person', 'key') THEN pi.sub END, d.current_epoch,
 			coalesce(d.pn, ''), coalesce(d.lid, ''),
