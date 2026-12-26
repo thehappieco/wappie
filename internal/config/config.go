@@ -345,11 +345,14 @@ func defaultLogFormat(e Env) string {
 // RedactedDSN returns the Postgres DSN with the password replaced, for logs.
 func (p Postgres) RedactedDSN() string {
 	u, err := url.Parse(p.DSN)
-	if err != nil || u.Scheme == "" {
+	if err != nil || u.Scheme == "" || u.Opaque != "" {
 		// Without a scheme it is the "host=… password=…" form.
 		return "<unparseable>"
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "<unparseable>"
+	}
 	for name := range q {
 		if strings.Contains(strings.ToLower(name), "password") {
 			q.Set(name, "xxxxx")

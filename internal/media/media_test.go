@@ -306,6 +306,27 @@ func TestAGoneAttachmentIsNotRetriedForever(t *testing.T) {
 	}
 }
 
+// A download that fails keeps why in the row, and net/http's reason names the
+// signed URL.
+func TestAFailedDownloadKeepsNoSignedURL(t *testing.T) {
+	f := newFixture(t, []byte("small"))
+	f.exec(t, `UPDATE media SET url = url || '?oh=live-signature', direct_path = NULL`)
+	f.cdn.Close()
+
+	if ref := f.run(t, f.worker(t)); ref.Status != "failed" {
+		t.Fatalf("status = %q, want failed", ref.Status)
+	}
+	var why string
+	if err := pg.InTenantTx(context.Background(), f.pool, f.tenant.String(), func(tx pgx.Tx) error {
+		return tx.QueryRow(context.Background(), `SELECT download_error FROM media WHERE message_uid = $1`, f.msgUID).Scan(&why)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(why, "/blob?…") || !strings.Contains(why, "refused") || strings.Contains(why, "live-signature") {
+		t.Errorf("download_error = %q", why)
+	}
+}
+
 // TestTheMediaEndpointServesCiphertextAndNothingElse.
 //
 // It must not label the bytes, must not let a browser sniff them into being
@@ -580,7 +601,7 @@ func TestUploadRefusesWhatItShould(t *testing.T) {
 }
 
 // WhatsApp's upload URL carries a token, and net/http's error names the URL:
-// neither the caller nor the log may read it there.
+// the caller may not read it there.
 func TestAFailedUploadKeepsWhatsAppsTokenToItself(t *testing.T) {
 	f := newFixture(t, []byte("x"))
 	up := &fakeUploader{err: &url.Error{Op: "Post", URL: "https://mmg.whatsapp.net/mms/image/x?auth=live-token", Err: io.ErrUnexpectedEOF}}

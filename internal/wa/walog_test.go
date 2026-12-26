@@ -49,8 +49,8 @@ func TestANodeIsLoggedAsItsOutline(t *testing.T) {
 			{Tag: "ref", Content: []byte("pairing-secret")},
 		},
 	}
-	const want = `slow: <notification type="w:gp2" code="401"><subject/><ref/></notification>`
-	for name, arg := range map[string]any{"pointer": &node, "value": node} {
+	const want = `[node notification type=w:gp2 code=401 +subject +ref]`
+	for name, arg := range map[string]any{"pointer": &node, "value": node, "list": []waBinary.Node{node}} {
 		var buf bytes.Buffer
 		NewWALogger(slog.New(slog.NewTextHandler(&buf, nil)), "device").Warnf("slow: %s", arg)
 		got := strings.ReplaceAll(buf.String(), `\"`, `"`)
@@ -63,8 +63,21 @@ func TestANodeIsLoggedAsItsOutline(t *testing.T) {
 			}
 		}
 	}
+	many := waBinary.Node{Tag: "list", Content: make([]waBinary.Node, 10)}
+	if got := nodeOutline(many); !strings.HasSuffix(got, "+ and 2 more]") {
+		t.Errorf("a long list: %s", got)
+	}
 	var none *waBinary.Node
 	if got := outlineNodeArgs([]any{none, "text", 3}); got[0] != "<nil>" || got[1] != "text" || got[2] != 3 {
 		t.Errorf("other arguments changed: %v", got)
+	}
+}
+
+// The wire log is asked for to see the nodes themselves.
+func TestTheWireLogKeepsTheNode(t *testing.T) {
+	var buf bytes.Buffer
+	NewWireLogger(slog.New(slog.NewTextHandler(&buf, nil)), "device").Warnf("slow: %s", &waBinary.Node{Tag: "iq", Attrs: waBinary.Attrs{"id": "abc"}})
+	if !strings.Contains(buf.String(), "abc") {
+		t.Error(buf.String())
 	}
 }

@@ -1027,8 +1027,10 @@ line to a row for somebody with the database.
 strings, so an error went through whole, and an error repeats what we sent:
 net/http's own names the URL, and WhatsApp's upload and delete URLs carry a
 live token in their query. A URL now loses its query and its password, a
-secret written as `key=value` loses its value, and an error, a list or a
-struct is masked like a string. The same goes for what an upload that failed
+secret written as `key=value` loses its value, one of our own keys goes by its
+shape, and an error, a list or a struct is masked like a string. A database's
+address keeps its other settings: the deploy compares the start's
+configuration line before and after. The same goes for what an upload that failed
 answers its caller, and for `media.download_error`. A node that whatsmeow
 prints at WARN or ERROR is cut to its tag, its kind and its children's tags,
 since no pattern can tell a person's name in it. What a program writes to

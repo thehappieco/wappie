@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -32,15 +33,39 @@ func TestIdentifiersAreMaskedOnTheWayOut(t *testing.T) {
 		"no session with 123456789012345_1:0 yet":             "no session with …2345_1:0 yet",
 		// URLs: the query, a password, and one that no parser takes.
 		`Get "https://mmg.whatsapp.net/v/t62?ccb=1&oh=abc": EOF`:   `Get "https://mmg.whatsapp.net/v/t62?…": EOF`,
-		"postgres://user:hunter2@db:5432/x?sslmode=disable":        "postgres://user:…@db:5432/x?…",
-		`parse "postgres://user:hun/t@er%2@db:5432/x": bad escape`: `parse "postgres://user:…@db:5432/x": bad escape`,
+		"postgres://user:hunter2@db:5432/x?sslmode=disable":        "postgres://user:xxxxx@db:5432/x?sslmode=disable",
+		`parse "postgres://user:hun/t@er%2@db:5432/x": bad escape`: `parse "postgres://user:xxxxx@db:5432/x": bad escape`,
 		"http://127.0.0.1:18093/healthz":                           "http://127.0.0.1:18093/healthz",
 		// A key of ours keeps the prefix that names it; a digest is no secret.
 		"key 0a1b2c3d.Zm9vYmFyYmF6cXV4MDEyMzQ1Njc4OWFiY2RlZmdoaWo refused":               "key 0a1b2c3d.… refused",
 		"Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln-_bmF0dXJl":                     "Bearer …",
 		"sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855":        "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 		"/opt/wappie/releases/window-pilot-20261226T041756Z-0123456789ab-and-more-of-it": "/opt/wappie/releases/window-pilot-20261226T041756Z-0123456789ab-and-more-of-it",
+		"postgres://user:hunt%65r2@db/x?password=other&sslmode=no":                       "postgres://user:xxxxx@db/x?password=…&sslmode=no",
+		"http://127.0.0.1:9000/b/k?user=bob@x&ticket=LIVE":                               "http://127.0.0.1:9000/b/k?…",
+		"http://127.0.0.1:9000/b%zz?user=bob@x&ticket=LIVE":                              "http://127.0.0.1:xxxxx@x?…",
+		"https://host/path#fragment":                                                     "https://host/path?…",
+		// What a deploy reads on these two lines stays to the letter.
+		"contract: mode=enforce transport=socket secret=loaded":                                              "contract: mode=enforce transport=socket secret=loaded",
+		"postgres=postgres://wappie:xxxxx@db.example.com:5432/w?sslmode=verify-full&pool_max_conns=4 pools=": "postgres=postgres://wappie:xxxxx@db.example.com:5432/w?sslmode=verify-full&pool_max_conns=4 pools=",
+		// Wherever a sentence puts an identifier.
+		"sending to 5511999998888@s.whatsapp.net. Some devices": "sending to …8888@s.whatsapp.net. Some devices",
+		"chat:5511999998888@lid":                                "chat:…8888@lid",
+		"123456789012345.1:26@lid":                              "…2345.1:26@lid",
+		"5511999998888@msgr":                                    "…8888@msgr",
+		"to:ana@example.com.":                                   "to:a…@example.com.",
+		"5511999998888: not found":                              "…8888: not found",
+		"number 5511999998888.":                                 "number …8888.",
+		"phone:5511999998888":                                   "phone:…8888",
+		// Numbers that are nobody's.
+		"2147483648 bytes announced":                   "2147483648 bytes announced",
+		"took 12.1234567890s at 05:12:47.123456789012": "took 12.1234567890s at 05:12:47.123456789012",
+		// A node as an error quotes it, and what only looks like one.
+		`info query returned <iq notify="Ana Push Name" code="0">` + "\n" + `<group subject="Dinner"/></iq>: retry`: "info query returned <iq …>: retry",
+		"unexpected <iq><token>abc</token></iq>":            "unexpected <iq …>",
+		"Failed to parse <meta> node: <nil>, <unparseable>": "Failed to parse <meta> node: <nil>, <unparseable>",
 		// The same secrets outside a URL.
+		"host=db password = hunter2 port=zz":       "host=db password = … port=zz",
 		"host=db user=u password=hunter2 dbname=x": "host=db user=u password=… dbname=x",
 		`password='two words' dbname=x`:            "password=… dbname=x",
 		"Credential=AKIA/2026, Signature=abc":      "Credential=…, Signature=…",
@@ -48,6 +73,9 @@ func TestIdentifiersAreMaskedOnTheWayOut(t *testing.T) {
 	for in, want := range cases {
 		if got := Redact(in); got != want {
 			t.Errorf("Redact(%q) = %q, want %q", in, got, want)
+		}
+		if got := Redact(want); got != want {
+			t.Errorf("a second mask changed %q to %q", want, got)
 		}
 	}
 }
@@ -100,6 +128,10 @@ type stringer struct{ to string }
 
 func (s stringer) MarshalText() ([]byte, error) { return []byte(s.to), nil }
 
+type panics struct{ with string }
+
+func (p panics) MarshalJSON() ([]byte, error) { panic(p.with) }
+
 type nilError struct{ text string }
 
 func (e *nilError) Error() string { return e.text }
@@ -111,7 +143,9 @@ func TestEveryKindOfAttributeIsRedacted(t *testing.T) {
 		"text value":  stringer{phone + "@s.whatsapp.net"},
 		"list":        []string{"a", phone + "@lid"},
 		"struct":      struct{ Chat string }{phone + "@g.us"},
+		"map":         map[string]any{phone + "@lid": 1},
 		"unencodable": map[string]any{phone + "@lid": func() {}},
+		"panics":      panics{phone + "@lid"},
 	} {
 		var buf bytes.Buffer
 		slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{ReplaceAttr: redactAttr})).Warn("x", "v", v)
@@ -126,7 +160,7 @@ func TestOtherAttributesKeepTheirShape(t *testing.T) {
 	var none *nilError
 	attrs := []any{
 		"n", 1234567890123, "d", time.Second, "at", time.Unix(0, 0).UTC(), "b", true, "nil", nil,
-		"list", []int{1, 2}, "map", map[string]int{"a": 1}, "level", slog.LevelWarn,
+		"list", []int64{1766700000123, 2}, "map", map[string]int{"a": 1}, "level", slog.LevelWarn,
 		"id", uuid.MustParse("019a0000-0000-7000-8000-000000000001"),
 	}
 	var plain, redacted bytes.Buffer
@@ -147,5 +181,28 @@ func TestOtherAttributesKeepTheirShape(t *testing.T) {
 	slog.New(slog.NewJSONHandler(&redacted, &slog.HandlerOptions{ReplaceAttr: redactAttr})).Info("x", "error", error(none))
 	if !strings.Contains(redacted.String(), "nil") {
 		t.Errorf("a nil error in an interface: %s", redacted.String())
+	}
+}
+
+// Only what has to be masked in a value changes: a number beside it is still
+// a number.
+func TestAMaskedValueKeepsItsShape(t *testing.T) {
+	var buf bytes.Buffer
+	slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{ReplaceAttr: redactAttr})).
+		Info("x", "v", struct {
+			Chat string  `json:"chat"`
+			At   []int64 `json:"at"`
+		}{"5511999998888@lid", []int64{1766700000123}})
+	if !strings.Contains(buf.String(), `"v":{"at":[1766700000123],"chat":"…8888@lid"}`) {
+		t.Error(buf.String())
+	}
+}
+
+func TestStderrIsMasked(t *testing.T) {
+	var out bytes.Buffer
+	const line = "fatal: 5511999998888@lid password=hunter2\n"
+	n, err := io.WriteString(Stderr(&out), line)
+	if err != nil || n != len(line) || out.String() != "fatal: …8888@lid password=…\n" {
+		t.Errorf("%d %v %q", n, err, out.String())
 	}
 }

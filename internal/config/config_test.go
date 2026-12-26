@@ -249,6 +249,9 @@ func TestRedactedDSNEdgeCases(t *testing.T) {
 		"no user info": {"postgres://db/x", "db", "xxxxx"},
 		"unparseable":  {"://:::", "unparseable", ""},
 		"in the query": {"postgres://db/x?user=u&password=hunter2&sslmode=disable", "sslmode=disable", "hunter2"},
+		"odd escaping": {"postgres://db/x?user=u&password=hun%zz2", "unparseable", "hun"},
+		"semicolon":    {"postgres://db/x?password=hunter2;x", "unparseable", "hunter2"},
+		"no slashes":   {"user:hunter2@db:5432/x", "unparseable", "hunter2"},
 		"as key=value": {"host=db user=u password=hunter2", "unparseable", "hunter2"},
 	} {
 		t.Run(name, func(t *testing.T) {

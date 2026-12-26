@@ -99,6 +99,12 @@ func outlineNodeArgs(args []any) []any {
 			} else {
 				out[i] = nodeOutline(*v)
 			}
+		case []waBinary.Node:
+			each := make([]string, len(v))
+			for i, n := range v {
+				each[i] = nodeOutline(n)
+			}
+			out[i] = each
 		default:
 			out[i] = arg
 		}
@@ -112,30 +118,24 @@ var plainWord = regexp.MustCompile(`^[a-z0-9_:-]{1,32}$`)
 
 // nodeOutline is a node's tag, the few attributes that say what kind it is,
 // and its children's tags: enough to tell a refusal's code, never a content.
+// Not in XML, which the log's own mask cuts wherever it meets it.
 func nodeOutline(n waBinary.Node) string {
-	var b strings.Builder
-	b.WriteString("<" + n.Tag)
+	const most = 8
+	words := []string{n.Tag}
 	for _, name := range []string{"type", "xmlns", "code", "reason", "location"} {
 		if v := fmt.Sprint(n.Attrs[name]); n.Attrs[name] != nil && plainWord.MatchString(v) {
-			fmt.Fprintf(&b, " %s=%q", name, v)
+			words = append(words, name+"="+v)
 		}
 	}
 	children := n.GetChildren()
-	if len(children) == 0 {
-		b.WriteString("/>")
-		return b.String()
-	}
-	b.WriteString(">")
-	const most = 8
 	for i, child := range children {
 		if i == most {
-			fmt.Fprintf(&b, "… %d more", len(children)-most)
+			words = append(words, fmt.Sprintf("and %d more", len(children)-most))
 			break
 		}
-		b.WriteString("<" + child.Tag + "/>")
+		words = append(words, "+"+child.Tag)
 	}
-	b.WriteString("</" + n.Tag + ">")
-	return b.String()
+	return "[node " + strings.Join(words, " ") + "]"
 }
 
 func redactedJID(j types.JID) string {
