@@ -360,6 +360,17 @@ func TestSharedGETOutlivesItsAct(t *testing.T) {
 		t.Fatalf("%d calls", n)
 	}
 
+	// The document counts as fresh as soon as it is stored, so the act that
+	// stayed may end before the GET does, and one still in flight serves the
+	// next act too.
+	w.members.mu.Lock()
+	shared := w.members.flights[w.sub]
+	w.members.mu.Unlock()
+	select {
+	case <-shared.done:
+	case <-time.After(soon):
+		t.Fatal("the shared GET never ended")
+	}
 	w.staleBy(ctx, t, w.sub, "2 hours")
 	w.members.mu.Lock()
 	w.members.calls = &callBudget{perSecond: 100, burst: 100, tenantPerSecond: 0.001, tenantBurst: 0, tenants: map[uuid.UUID]*bucket{}, now: time.Now}
