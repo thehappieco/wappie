@@ -1025,21 +1025,25 @@ func TestConsoleToken(t *testing.T) {
 	long["expires_at"] = time.Now().Add(31 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	expect(t, h.call(t, http.MethodPost, "/v1/mcp/token-requests/"+requestID+"/bundle", long, bearer(h.ownerToken)), http.StatusBadRequest, "bad_request")
 
-	// The reader's refusals: a 400 passes with its code, its own cap with
-	// its, anything else is 502; each undoes the row and its key.
+	// The reader's refusals: a 400 passes with its code, which is
+	// "unspecified" when the reader's is none, its own cap with its, anything
+	// else is 502; each undoes the row and its key.
 	for _, tc := range []struct {
 		status int
 		code   string
 		want   int
-	}{{400, "grant_proof_failed", 400}, {409, "too_many_unknown", 409}, {500, "boom", 502}} {
+	}{{400, "grant_proof_failed", 400}, {400, "Bad Code", 400}, {409, "too_many_unknown", 409}, {500, "boom", 502}} {
 		h.enclave.mu.Lock()
 		h.enclave.onTokenBundle = func(map[string]any) (int, any) { return tc.status, map[string]string{"code": tc.code} }
 		h.enclave.mu.Unlock()
 		requestID, b := textBody(t)
 		r := h.call(t, http.MethodPost, "/v1/mcp/token-requests/"+requestID+"/bundle", b, bearer(h.ownerToken))
 		want := tc.code
-		if tc.want == 502 {
+		switch {
+		case tc.want == 502:
 			want = "reader_unavailable"
+		case tc.code == "Bad Code":
+			want = "unspecified"
 		}
 		expect(t, r, tc.want, want)
 	}
