@@ -681,7 +681,6 @@ func TestForgetLeavesNothingBehind(t *testing.T) {
 	w.only(t, map[string]string{
 		// 13 months.
 		"contract_closings.sub": "sub ", "contract_holds.sub": "sub ",
-		// The next migration trims them.
 		"platform_key_pins.sub": "sub ", "security_events.sub": "sub ", "security_events.user_id": "user ",
 		// The team's events, for their 30 days.
 		"item_events.actor_sub": "sub ", "item_events.reader_subs": "sub ", "item_events.reader_user_ids": "user ", "item_events.to_tenant_id": "workspace ",
@@ -705,6 +704,21 @@ func TestForgetLeavesNothingBehind(t *testing.T) {
 	if c, _ := w.closing(t, p); c.user != nil || c.workspace != nil {
 		t.Errorf("the closing keeps ids: %+v", c)
 	}
+
+	// Over 13 months later the housekeeping leaves only what is the team's
+	// events'.
+	const ago = ` - interval '13 months 1 day'`
+	w.exec(t, `ALTER TABLE platform_key_pins DISABLE TRIGGER USER; ALTER TABLE security_events DISABLE TRIGGER USER;
+		UPDATE platform_key_pins SET pinned_at = pinned_at`+ago+`; UPDATE security_events SET created_at = created_at`+ago+`;
+		ALTER TABLE platform_key_pins ENABLE TRIGGER USER; ALTER TABLE security_events ENABLE TRIGGER USER;
+		UPDATE contract_closings SET seen_at = seen_at`+ago+`, unsubscribed_at = unsubscribed_at`+ago+`;
+		UPDATE contract_holds SET closed_at = closed_at`+ago)
+	if _, _, err := store.Housekeeping(ctx, w.pool, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	w.only(t, map[string]string{
+		"item_events.actor_sub": "sub ", "item_events.reader_subs": "sub ", "item_events.reader_user_ids": "user ", "item_events.to_tenant_id": "workspace ",
+	})
 }
 
 // With an open hold elsewhere, what is left of the person is the account
@@ -927,10 +941,14 @@ func TestForgetWithAHoldElsewhere(t *testing.T) {
 	w.exec(t, `UPDATE contract_closings SET seen_at = seen_at - interval '14 months', confirmed_at = confirmed_at - interval '14 months',
 		purge_due_at = purge_due_at - interval '14 months', approved_at = approved_at - interval '14 months'`)
 	w.exec(t, `UPDATE contract_holds SET opened_at = opened_at - interval '15 months'`)
+	pinAged(t, w.pool, w.p.sub, "wappie:1", "5 years")
 	if _, _, err := store.Housekeeping(context.Background(), w.pool, time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	same("14 months later,")
+	if len(pinsLeft(t, w.pool)) != 1 {
+		t.Fatal("the pin of an account that an open hold keeps is gone")
+	}
 	w.answers(t, w.p)
 	if _, err := w.c.ReleaseHold(context.Background(), h.ID, "ana", 1); err != nil {
 		t.Fatalf("the release: %v", err)
@@ -939,6 +957,12 @@ func TestForgetWithAHoldElsewhere(t *testing.T) {
 	w.settles(t)
 	w.answers(t, w.p)
 	w.forgotten(t, w.p)
+	if _, _, err := store.Housekeeping(context.Background(), w.pool, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if left := pinsLeft(t, w.pool); len(left) != 0 {
+		t.Fatalf("with the hold released and the person forgotten, 14 months after the closing: %v", left)
+	}
 }
 
 // The platform opens the account of a scrubbed person again: they are back

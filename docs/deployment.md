@@ -550,7 +550,7 @@ policy and is not charged Wappie storage. See [storage](storage.md).
 Retain a matching previous private artifact and database/object backups before
 rollout. Database migrations are forward-only, except for the documented
 down-steps, such as the [remote MCP one](#remote-mcp-connector),
-[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056), [0057's](#rolling-back-below-0057) and [0058's](#rolling-back-below-0058); verify old binary compatibility
+[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056), [0057's](#rolling-back-below-0057), [0058's](#rolling-back-below-0058) and [0059's](#rolling-back-below-0059); verify old binary compatibility
 before reverting an executable. Do not restore an older archive over newer
 messages. Restore backups into separate storage when testing rollback. Never
 run two runtimes against the same WhatsApp session. No archive migration or
@@ -1483,6 +1483,28 @@ schema, but its janitor knows no approval: it purges a number on its date, at
 2. In an emergency set `WS_DELETED_NUMBER_PURGE=hold` first, which stops the
    older janitor, and not its `devices purge-deleted`.
 
+### Rolling back below 0059
+
+A binary older than 0059 (the end of the platform's pins and of the security
+events, 13 months on: [the tables](platform-sign-in.md#the-tables-migration-0048))
+refuses a database at version 59, so its down-step comes first. This release's
+`contract` commands refuse a schema at 58. So to go below 58 too, first clear,
+with 0059 still applied, everything 0058's and 0057's down-steps refuse for
+([Rolling back below 0058](#rolling-back-below-0058)). In this order:
+
+1. Stop `wappie-billing`, then the server.
+2. The down-step in the header of `0059_identity_trims.sql`, after checking
+   the file's sha256 against the release's (`migration59_sha256` in a hosted
+   `RELEASE.json`), as the owner of the tables, in its one transaction. It
+   refuses, and a refusal changes nothing, with `a migration after 0059 is
+   applied; run its down-step first`. It comes before 0058's down-step, whose
+   guard refuses while 59 is applied.
+3. Switch back to the older binaries and start them.
+
+It loses no row. A pin or an event already deleted does not come back, and the
+older server deletes none of the rest, whatever its age. 0059 applied again
+goes on where it was, with the first hourly pass.
+
 ### Rolling back below 0058
 
 A binary older than 0058 (the switch of the recovery's notice, and when a
@@ -1494,7 +1516,10 @@ for](#rolling-back-below-0057): the contract at `observe`, no open hold
 (`whatserverd contract holds`), and no account or team suspended by a
 document. If 0057's down-step refuses all the same, run `whatserverd
 tenants` of this release, which applies 0058 again and changes nothing else,
-clear the cause, and begin again here. Start no server for it. In this order:
+clear the cause, and begin again here. Start no server for it. Where 59 is
+applied its down-step comes between steps 2 and 3 ([Rolling back below
+0059](#rolling-back-below-0059)), and that `tenants` applies 0059 again too.
+In this order:
 
 1. `whatserverd contract recovery-notice off`, and wait until `whatserverd
    contract recovery-notice status` says that the platform holds no document

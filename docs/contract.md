@@ -2449,7 +2449,10 @@ operator's command waits 5 seconds for a lock.
   its numbers and saved AI keys, and the person go by
   [a closing's steps](#closing-an-account), and only once an operator
   approved it. The record of a closing that ended is kept for
-  13 months. While the record stands, no number of that
+  13 months. The first key id. gave us for the person (`platform_key_pins`)
+  goes 13 months after the closing was seen, once the account is gone, and a
+  security event 13 months after it was recorded
+  ([how long they stay](platform-sign-in.md#how-long-they-stay)). While the record stands, no number of that
   workspace is purged, logged out or recovered, one deleted before the
   closing included, until an operator approves it.
   The record's time (`seen_at`) is when the document was stored, at
@@ -2767,7 +2770,7 @@ A closing stands at one of these:
 | `held` | approved, and nothing is left but the account a [hold](#held-removals) elsewhere needs: its id and keys, disabled, with no name or address |
 | `cancelled` | an operator undid it, and the platform still says closed |
 | `forgotten` | the account and its personal workspace are gone, and the platform still sends us the `sub` |
-| `done` | unsubscribed: only this record is left |
+| `done` | unsubscribed: only this record is left, and [until their own 13 months](platform-sign-in.md#how-long-they-stay) the key pin and the security events |
 
 An account emptied so (`only the account is left`) goes back to `seen` when its
 approval no longer counts, as after the platform's new generation, and then

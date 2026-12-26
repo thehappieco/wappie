@@ -223,3 +223,11 @@ func UserKeysForTest() map[string]string {
 
 // ContractRowsForTest is contractRows.
 func ContractRowsForTest() []string { return slices.Clone(contractRows) }
+
+// TrimEventsSQLForTest is trimEventsSQL for the package's outside tests.
+const TrimEventsSQLForTest = trimEventsSQL
+
+// TrimIdentityRecordsForTest is a trim with other bounds.
+func TrimIdentityRecordsForTest(ctx context.Context, pool *pgxpool.Pool, batch int64, budget time.Duration) (pins, events int64, err error) {
+	return trimIdentityRecords(ctx, pool, batch, budget)
+}
