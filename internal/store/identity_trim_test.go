@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -355,6 +356,44 @@ func TestSignupWaitsForThePinsTrim(t *testing.T) {
 	var links int
 	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM platform_identities`).Scan(&links); err != nil || links != 0 {
 		t.Fatalf("%d accounts with no pin, %v", links, err)
+	}
+}
+
+// The rights docs/platform-sign-in.md names for a role that does not own the
+// pins are enough for a sign-up and for the trim, and the trigger still
+// refuses the update one of them allows. A table's owner is held to the rights
+// it has left itself, so no second role is needed here.
+func TestPinsRightsForAnotherRole(t *testing.T) {
+	doc, err := os.ReadFile("../../docs/platform-sign-in.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if says := "the server also needs `DELETE`, for the [trim](#how-long-they-stay), and `UPDATE` on one column"; !strings.Contains(strings.Join(strings.Fields(string(doc)), " "), says) {
+		t.Errorf("docs/platform-sign-in.md no longer says %q", says)
+	}
+	f := newPlatformFixture(t)
+	ctx := context.Background()
+	if _, err := f.pool.Exec(ctx, `REVOKE ALL ON platform_key_pins FROM CURRENT_USER;
+		GRANT SELECT, INSERT, DELETE, UPDATE (pinned_at) ON platform_key_pins TO CURRENT_USER`); err != nil {
+		t.Fatal(err)
+	}
+	sub, key := uuid.New(), platformBytes(t, 32)
+	if _, inserted, err := f.pins.InsertPin(ctx, sub.String(), "wappie:1", key); err != nil || !inserted {
+		t.Fatalf("the pin: inserted %v, %v", inserted, err)
+	}
+	ticket, err := f.users.CreatePlatformTicket(ctx, store.PlatformTicket{Kind: store.TicketNew, Sub: sub, ProductKeyID: "wappie:1", ProductKey: key, Email: "ivo@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.users.SignupPlatform(ctx, store.NewPlatformUser{Ticket: ticket, PublicKey: platformBytes(t, 32), Wrap: platformWrap(t)}); err != nil {
+		t.Errorf("a sign-up: %v", err)
+	}
+	pinAged(t, f.pool, uuid.New(), "wappie:1", pastRetention)
+	if pins, _, err := store.TrimIdentityRecords(ctx, f.pool); err != nil || pins != 1 {
+		t.Errorf("%d pins trimmed, %v", pins, err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE platform_key_pins SET pinned_at = now()`); err == nil || !strings.Contains(err.Error(), "insert-only") {
+		t.Errorf("an update: %v", err)
 	}
 }
 

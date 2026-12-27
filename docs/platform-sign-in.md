@@ -149,8 +149,13 @@ Other changes:
   tables; a session with its credentials can still
   `ALTER TABLE … DISABLE TRIGGER` and then delete a pin, and the next sign-in
   would then pin whatever key id. presents. Moving the pins to a role that
-  may only `SELECT` and `INSERT`, as kit `oidcrp` describes, needs a second
-  database role in the deployment and is not done yet.
+  does not own them, and so cannot disable their triggers, needs a second
+  database role in the deployment and is not done yet. `SELECT` and `INSERT`,
+  as kit `oidcrp` describes, are not enough since 0059: the server also needs
+  `DELETE`, for the [trim](#how-long-they-stay), and `UPDATE` on one column,
+  without which PostgreSQL refuses the row locks of the trim and of a sign-in
+  that spends its ticket. The triggers still refuse every update, and every
+  delete before its time.
 
 The migration header holds the down-step, checksum-gated against
 `migration48_sha256` in the release's `RELEASE.json`.

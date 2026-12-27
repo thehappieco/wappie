@@ -430,8 +430,8 @@ type queryRower interface {
 // readTicket reads (or, with spend, consumes) a live ticket of one of kinds,
 // and checks it against the pin it was issued from: pins are insert only,
 // so a mismatch means a tampered row. Spending holds the pin's row to the
-// commit, so the trim of old pins (TrimIdentityRecords) either waits for the
-// account the ticket makes or came first, and then the ticket is not valid.
+// commit, so the trim of old pins (TrimIdentityRecords) leaves that pin; where
+// the trim came first, this waits for it, and the ticket is then not valid.
 func readTicket(ctx context.Context, q queryRower, sum []byte, spend bool, kinds []string) (PlatformTicket, error) {
 	var t PlatformTicket
 	var user *uuid.UUID
