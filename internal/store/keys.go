@@ -643,7 +643,8 @@ type KeyHolder struct {
 	Epoch     uint16
 	GrantedAt time.Time
 	// GrantedBy is the address of whoever sealed it, empty when it was sealed
-	// by a command-line tool or by an account since deleted.
+	// by a command-line tool, by an account since deleted, or by a person who
+	// left the workspace over FormerMemberRetention ago.
 	GrantedBy string
 }
 
@@ -653,11 +654,11 @@ func (k *Keys) Readers(ctx context.Context, tenant, device uuid.UUID) ([]KeyHold
 	err := pg.InTenantTx(ctx, k.pool, tenant.String(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT u.id, u.email, m.role, g.epoch, g.created_at,
-			       coalesce(former.email, b.email, '')
+			       coalesce(b.email, former.email, '')
 			  FROM device_key_grants g
 			  JOIN users u ON u.id = g.user_id
 			  JOIN workspace_memberships m ON m.user_id=g.user_id AND m.tenant_id=g.tenant_id
-			  LEFT JOIN users b ON b.id = g.granted_by
+			  LEFT JOIN users b ON b.id = g.granted_by AND `+memberSQL("g.tenant_id", "g.granted_by")+`
 			  LEFT JOIN workspace_member_history former ON former.tenant_id=g.tenant_id AND former.user_id=g.granted_by
 			 WHERE g.device_id = $1
 			 ORDER BY u.email`, device)

@@ -9294,8 +9294,9 @@ sessions, it has no row-level security: it is looked up by the hash of a
     Go's own copy of the ceilings.
 - **`connectionInfo`** (`listedConnection`) adds `client_kind`,
   `client_id`, `client_host`, `client_local`, `trust`, `claimed_name`,
-  `history_days`, `first_used_at`, `created_by_email` and `seen` (whether
-  the viewer has seen the row).
+  `history_days`, `first_used_at`, `created_by_email` (null 13 months after
+  that person left the workspace: a former member) and `seen` (whether the
+  viewer has seen the row).
 - **`POST /v1/mcp/connections/{id}/seen`**: any row the viewer is listed
   (an owner or an admin any, anyone else their own; another person's is
   404, as an unknown id, and writes nothing); it inserts into

@@ -262,6 +262,70 @@ func TestAnAdminMintsAKeyThatWorks(t *testing.T) {
 	}
 }
 
+// A key whose creator left the workspace says so, with their address while
+// it is kept (13 months) and without it afterwards; a member's key and one
+// from the command line say nothing.
+func TestAFormerMembersKeySaysSo(t *testing.T) {
+	c := newConsole(t)
+	ctx := context.Background()
+	token := c.account(t, "owner@acme.test", "owner")
+	admin := c.account(t, "admin@acme.test", "admin")
+	for tok, name := range map[string]string{token: "the owner's", admin: "the admin's"} {
+		if f := ask(t, c, wsapi.Hello{Session: tok}, wsapi.TypeKeyCreate, wsapi.APIKeyRequest{Name: name, Scope: "read"}); f.Type != wsapi.TypeAPIKeyNew {
+			t.Fatalf("frame = %q: %s", f.Type, f.Payload)
+		}
+	}
+	members, err := c.users.List(ctx, c.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]uuid.UUID{}
+	for _, m := range members {
+		ids[m.Email] = m.ID
+	}
+	if err := c.users.RemoveMember(ctx, c.tenant, ids["owner@acme.test"], ids["admin@acme.test"]); err != nil {
+		t.Fatal(err)
+	}
+	want := func(address string) {
+		t.Helper()
+		f := ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeKeysList, nil)
+		var listed struct {
+			Keys []map[string]any `json:"keys"`
+		}
+		if err := json.Unmarshal(f.Payload, &listed); err != nil || len(listed.Keys) != 3 {
+			t.Fatalf("the list: %s %v", f.Payload, err)
+		}
+		for _, k := range listed.Keys {
+			by, former := k["created_by"], k["created_by_former"]
+			switch k["name"] {
+			case "the owner's":
+				if by != "owner@acme.test" || former != nil {
+					t.Errorf("the owner's key: %v", k)
+				}
+			case "the admin's":
+				if former != true || address != "" && by != address || address == "" && by != nil {
+					t.Errorf("the former member's key: %v", k)
+				}
+			default:
+				if by != nil || former != nil {
+					t.Errorf("the command line's key: %v", k)
+				}
+			}
+		}
+	}
+	want("admin@acme.test")
+	if err := pg.InTenantTx(ctx, c.pool, c.tenant.String(), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE workspace_member_history SET removed_at = now() - interval '14 months'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DeletionHousekeeping(ctx, c.pool, c.tenant); err != nil {
+		t.Fatal(err)
+	}
+	want("")
+}
+
 func TestAKeyNeedsAName(t *testing.T) {
 	c := newConsole(t)
 	token := c.account(t, "owner@acme.test", "owner")

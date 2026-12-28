@@ -413,11 +413,15 @@ type APIKeyInfo struct {
 	DeviceIDs         []string
 	DevicesRestricted bool
 	// CreatedBy is the address of the account that issued it, empty when it
-	// came from the command line.
-	CreatedBy  string
-	CreatedAt  time.Time
-	LastUsedAt time.Time
-	RevokedAt  time.Time
+	// came from the command line, or when that person left the workspace
+	// over FormerMemberRetention ago.
+	CreatedBy string
+	// CreatedByFormer says that person is no longer a member, whether or not
+	// their address is still kept.
+	CreatedByFormer bool
+	CreatedAt       time.Time
+	LastUsedAt      time.Time
+	RevokedAt       time.Time
 	// ExpiresAt is the deadline the key was issued or extended to, nil for a
 	// key that lives until revoked.
 	ExpiresAt *time.Time
@@ -437,16 +441,22 @@ func (a *APIKeys) List(ctx context.Context, tenantID string) ([]APIKeyInfo, erro
 	// transaction anyway: users IS policy-protected, and outside one every
 	// email would come back NULL. A LEFT JOIN turns that into blank authorship
 	// on every row rather than into an error, which is the quiet kind of wrong.
+	//
+	// A creator is named by their account only while they are a member, and
+	// by the history after that (memberSQL). A service account's address is
+	// a name an administrator gave it, not a person's, so it keeps its own.
 	var out []APIKeyInfo
 	err := pg.InTenantTx(ctx, a.pool, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT k.prefix, k.name, k.scope, coalesce(creator.email, u.email, ''), coalesce(service.email, s.email, ''),
+			SELECT k.prefix, k.name, k.scope, coalesce(u.email, creator.email, ''),
+			       k.created_by IS NOT NULL AND NOT `+memberSQL("k.tenant_id", "k.created_by")+`,
+			       coalesce(s.email, service.email, ''),
 			       k.created_at, k.last_used_at, k.revoked_at, k.expires_at, k.acts_as, k.devices_restricted,
 			       ARRAY(SELECT x.device_id::text FROM api_key_devices x JOIN devices d ON d.id=x.device_id
 			             WHERE x.api_key_id=k.id AND d.tenant_id=k.tenant_id ORDER BY x.device_id)
 			  FROM api_keys k
-			  LEFT JOIN users u ON u.id = k.created_by
-			  LEFT JOIN users s ON s.id = k.acts_as
+			  LEFT JOIN users u ON u.id = k.created_by AND `+memberSQL("k.tenant_id", "k.created_by")+`
+			  LEFT JOIN users s ON s.id = k.acts_as AND (s.role = 'service' OR `+memberSQL("k.tenant_id", "k.acts_as")+`)
 			  LEFT JOIN workspace_member_history creator ON creator.tenant_id=k.tenant_id AND creator.user_id=k.created_by
 			  LEFT JOIN workspace_member_history service ON service.tenant_id=k.tenant_id AND service.user_id=k.acts_as
 			 WHERE k.tenant_id = $1
@@ -459,7 +469,7 @@ func (a *APIKeys) List(ctx context.Context, tenantID string) ([]APIKeyInfo, erro
 			var k APIKeyInfo
 			var used, revoked *time.Time
 			var actsAs string
-			if err := rows.Scan(&k.Prefix, &k.Name, &k.Scope, &k.CreatedBy, &actsAs,
+			if err := rows.Scan(&k.Prefix, &k.Name, &k.Scope, &k.CreatedBy, &k.CreatedByFormer, &actsAs,
 				&k.CreatedAt, &used, &revoked, &k.ExpiresAt, &k.ActsAsID, &k.DevicesRestricted, &k.DeviceIDs); err != nil {
 				return err
 			}
