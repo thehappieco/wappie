@@ -138,6 +138,12 @@ export interface DeviceInfo {
   /** When it last reached "online" — not when it went offline. */
   last_connected_at?: string
   paused?: boolean
+  /**
+   * Only on a recovered number that waits for a place in the plan: 'waiting'
+   * while there is none for it (device.start answers capacity_reached),
+   * 'free' once there is one, until a person resumes it or links it again.
+   */
+  place?: 'waiting' | 'free'
   can_manage?: boolean
   /**
    * Whether this caller may pause and resume the number's capture

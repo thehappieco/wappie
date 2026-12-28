@@ -157,6 +157,13 @@ export interface DeviceInfo {
   /** When it last reached "online" — not when it went offline. */
   last_connected_at?: string
   paused?: boolean
+  /**
+   * Only on a recovered number that waits for a place in the plan: 'waiting'
+   * while there is none for it (device.start and a relink answer
+   * capacity_reached), 'free' once there is one, until a person resumes it or
+   * links it again.
+   */
+  place?: NumberPlace
   can_manage?: boolean
   /**
    * Whether this caller may pause and resume the number's capture
@@ -413,13 +420,23 @@ export interface DeviceDeleted {
   media?: number
 }
 
+/** Whether there is a place in the plan now for a recovered number that waits for one. */
+export type NumberPlace = 'waiting' | 'free'
+
 /** How a number comes back from a recovery. */
 export interface RecoveryStatus {
   status: string
   status_reason: string
   /** WhatsApp confirmed the logout: it comes back read-only. */
   logged_out: boolean
+  /** Also false while place is 'waiting'. */
   can_resume: boolean
+  /**
+   * 'waiting' when the plan has no place for the number: it comes back, or
+   * came back, waiting for one. 'free' only from a retry of a recovery whose
+   * number has a place by now.
+   */
+  place?: NumberPlace
   key_holders: number
 }
 
