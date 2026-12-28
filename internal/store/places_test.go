@@ -663,6 +663,40 @@ func TestMoveOfAWaitingNumber(t *testing.T) {
 	}
 }
 
+// TestMoveUndoAfterARecovery: a number deleted and recovered while its move
+// ran is paused as the recovery left it, and the failed move's undo leaves
+// that pause: the count of pauses is still the move's.
+func TestMoveUndoAfterARecovery(t *testing.T) {
+	w := newDelWorld(t)
+	ctx := context.Background()
+	w.number(t, "Vendas")
+	device := w.number(t, "Suporte")
+	for _, c := range []struct {
+		name  string
+		max   int
+		cause string
+	}{
+		{"a full plan", 1, store.PauseForNoPlace},
+		{"a free place", 2, store.PauseByPerson},
+	} {
+		p, err := w.devices.PauseForMove(ctx, w.tenant, device)
+		if err != nil || !p.Changed {
+			t.Fatalf("%s: the move's pause: %+v %v", c.name, p, err)
+		}
+		w.recovers(t, device, c.max)
+		if undone, err := w.devices.UndoMovePause(ctx, w.tenant, device, p); err != nil || undone {
+			t.Errorf("%s: the undo after a recovery: %v %v", c.name, undone, err)
+		}
+		if r := w.pauseRow(t, device); !r.Paused || r.Cause != c.cause || r.Seq != p.Seq {
+			t.Errorf("%s: after the undo: %+v, want the pause %q at %d", c.name, r, c.cause, p.Seq)
+		}
+		w.capacity(t, 2)
+		if err := w.lift(device); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestPlacesDoNotDeadlock: the acts that lock the workspace and its numbers,
 // all at once, on one workspace.
 func TestPlacesDoNotDeadlock(t *testing.T) {
