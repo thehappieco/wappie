@@ -3868,3 +3868,34 @@ for the port.
 
 Tests: `start_names_test.go` in `cmd/whatserverd`, `groupsync_test.go` in
 `internal/ingest`.
+
+## A recovery with no place in the plan (2026-12-26)
+
+**DS66. A recovery is never refused for want of a place.** The number comes
+back paused, with a cause of its own (`no_place`, migration 0060), and [waits
+for a place](devices.md#a-number-that-waits-for-a-place). Before, the only way
+to keep a deleted number was to delete another or change the plan within its
+30 days.
+
+*The place is asked, never stored.* The one cause says why the number is
+paused. Whether there is a place now is counted each time, under the
+workspace's row when an act depends on it, the lock every act that takes a
+place holds. So a freed place needs no job, and two acts never take one.
+
+*It keeps its number in the count.* Else a new number could be linked into the
+place it waits for, and it would wait for ever.
+
+*A person ends it.* Nothing connects by itself, as after any recovery: the
+usual one is logged out, and needs a scan.
+
+*A closing's end and a replay of the ledger keep `person`.* The plan never
+stood in their way, and the person of a cancelled closing gets back what they
+had.
+
+*The contract has no word for it.* The snapshot says `by_person`, before
+`quota`, and the row says `can_resume` and `can_relink` `false`. That is
+certain only while the session is left ([a number that waits for a
+place](contract.md#a-number-that-waits-for-a-place)).
+
+Tests: `places_test.go` in `internal/store`, `no_place_test.go` in
+`internal/membership`, `internal/migrate` and `cmd/whatserverd`.

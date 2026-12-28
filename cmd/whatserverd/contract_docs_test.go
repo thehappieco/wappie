@@ -1214,6 +1214,27 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		says("platform-sign-in.md", "[Rolling back below 0059](deployment.md#rolling-back-below-0059)")
 	})
 
+	t.Run("the 0060 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0060_no_place.sql")
+		const msg = "a migration after 0060 is applied; run its down-step first"
+		if !strings.Contains(sql, msg) || !strings.Contains(sql, "numbers waiting for a place become a person''s pause") {
+			t.Errorf("0060's down-step no longer says %q, or how many numbers it changes", msg)
+		}
+		says("deployment.md", msg)
+		says("deployment.md", "numbers waiting for a place become a person's pause")
+		if !strings.Contains(sql, "It runs first: 0060 down, then 0059 down") {
+			t.Error("0060's header no longer says it comes down before 0059")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0060"); !strings.Contains(section, "It comes before 0059's down-step, whose guard refuses while 60 is applied") {
+			t.Error("the way back below 0060 no longer says what comes after it")
+		}
+		says("deployment.md", "`migration60_sha256`")
+		says("deployment.md", "`0060_no_place.sql`")
+		says("deployment.md", "[Rolling back below 0060](#rolling-back-below-0060)")
+		says("contract.md", "#### A number that waits for a place")
+		says("contract.md", "[waiting](devices.md#a-number-that-waits-for-a-place)")
+	})
+
 	t.Run("the recovery notice", func(t *testing.T) {
 		for _, line := range []string{"done: the platform holds no document with the notice",
 			"not yet: the platform must not go back below its release that reads the notice",

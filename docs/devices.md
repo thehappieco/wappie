@@ -14,11 +14,11 @@ A number's **readers** are the people with an active membership, Read permission
 
 `device.stop` with `{ "device_id": "UUID" }` pauses synchronization and sending through Wappie. The pause is durable and survives automatic supervision and server restarts. The linked session remains on WhatsApp, and existing encrypted history can still be read.
 
-Every paused number records why (`devices.pause_cause`, migration 0051): `person` for a person's or an API key's stop, and for an owner's recovery, which leaves the number paused; `move` for Wappie's own pause around a move to Personal (a person's stop during a move makes it `person`, and the move keeps a person's pause); `deletion` for a deleted number; `no_reader` for a live number Wappie stopped because nobody can read it any more (an operator released the [held removal](contract.md#held-removals) that kept its last key). A number stopped for `no_reader` starts again only once a person of the workspace holds its key, and a stop meanwhile leaves the cause as it is. A failed resume puts back the cause it found. The platform's access snapshot reports a paused number by it ([the contract](contract.md#access-snapshots)): `by_person` only for `person`.
+Every paused number records why (`devices.pause_cause`, migration 0051): `person` for a person's or an API key's stop, and for an owner's recovery, which leaves the number paused; `move` for Wappie's own pause around a move to Personal (a person's stop during a move makes it `person`, and the move keeps a person's pause); `deletion` for a deleted number; `no_reader` for a live number Wappie stopped because nobody can read it any more (an operator released the [held removal](contract.md#held-removals) that kept its last key). A number stopped for `no_reader` starts again only once a person of the workspace holds its key, and a stop meanwhile leaves the cause as it is. `no_place` (migration 0060) is a recovered number that [waits for a place](#a-number-that-waits-for-a-place) in the plan. A failed resume puts back the cause it found. The platform's access snapshot reports a paused number by it ([the contract](contract.md#access-snapshots)): `by_person` only for `person` and `no_place`.
 
 Turning a live number's sync off tells its readers, in Wappie's own pages, until the platform's mails start (decision 0039). Every reader but the one who paused it gets a `sync_paused` notice: in `devices.list`, and pushed as `device.notice` to their open sessions on the same server. A person has at most one unseen notice per number: a later pause folds into it (`pauses`, `last_raised_at`, `several_actors` when someone else paused it before). An API key's pause is its creator's act: the creator is told nothing and is named in the others' notice (`raised_by_kind: "key"`). Only a key with no creator tells every reader. A repeated `device.stop` tells nobody, and so does a pause of a number nobody else reads, which in a personal workspace is every pause by its owner or the owner's key. The pauses Wappie makes on its own (before a move, at a deletion, after a failed resume, at a storage stop) tell nobody. Each pause that tells someone is also an [item event](item-events.md).
 
-`device.start` with the same payload resumes an existing stored WhatsApp session. On a number that is not paused it is Wappie's sync now: it connects the number now, lifts no pause, and a failure leaves the number unpaused, since there was no pause to put back. Both commands return `device.status`. A number that has never paired cannot be resumed this way. A logged-out or banned session cannot be resumed. A stop keeps a logged-out or banned status (it answers and broadcasts that status); a paused, logged-out number is [linked again](#linking-a-number-again), not resumed, and its relink lifts the pause. A resume marks the open pause notices resumed (`resumed_at`); they stay until each reader sees them.
+`device.start` with the same payload resumes an existing stored WhatsApp session. On a number that is not paused it is Wappie's sync now: it connects the number now, lifts no pause, and a failure leaves the number unpaused, since there was no pause to put back. Both commands return `device.status`. A number that has never paired cannot be resumed this way. A logged-out or banned session cannot be resumed. A number with no place in the plan yet is refused `capacity_reached`. A stop keeps a logged-out or banned status (it answers and broadcasts that status); a paused, logged-out number is [linked again](#linking-a-number-again), not resumed, and its relink lifts the pause. A resume marks the open pause notices resumed (`resumed_at`); they stay until each reader sees them.
 
 ### Who pauses and resumes
 
@@ -105,7 +105,9 @@ this order:
 - `no_reader`: nobody holds the number's key at its current epoch (a
   suspended person still does);
 - `number_held`: another live number of this workspace, not logged out and
-  not banned, holds the same account.
+  not banned, holds the same account;
+- `capacity_reached`: the number [waits for a
+  place](#a-number-that-waits-for-a-place) in the plan, and there is none.
 
 After the QR: `other_account` (the scan came from another WhatsApp account,
 or from the number's own account under another phone number; nothing was
@@ -117,8 +119,9 @@ started as the pairing began, which paused it and still runs; another
 number's move ends no pairing) and `state_changed`
 (the number was paused, deleted or moved meanwhile, or its workspace stopped
 being active). A move of a number a relink pairs is refused `item_busy`,
-before its pause, and the relink runs on (DS56). `capacity_reached` is
-named but never answered today: the logged-out number keeps its place.
+before its pause, and the relink runs on (DS56). `capacity_reached` is a
+waiting number whose place went while it paired. Any other logged-out number
+keeps the place it has, over the plan too.
 
 **The same account, before anything is stored.** Wappie compares the user
 parts of the scanned link's phone number and LID with the number's, never
@@ -197,6 +200,33 @@ A relink is not a retry: `resume` together with `relink` is refused ([linking a 
 
 `pair.cancel` cancels the caller's pending attempt. Deleting a number also cancels a pending attempt from another browser in the same workspace.
 
+## A number that waits for a place
+
+A recovery is never refused because the plan is full. The number comes back
+readable, as any recovered one, and paused with the cause `no_place`,
+Wappie's own pause. While the plan has no place for it, it does not connect,
+is not resumed and is not linked again: `device.start` and the relink answer
+`capacity_reached`. A stop of it changes nothing and tells nobody.
+
+A number waits while the numbers in use, less itself and every number that
+waits after it, are at the plan's limit or over it. So the numbers that sync
+go first, over the limit too, and of those that wait the one recovered first.
+It is asked each time and stored nowhere: a number deleted, moved out or
+released, or a larger plan, frees the place at once.
+
+`place` says it, on that number only: in `devices.list`, `GET /v1/devices`,
+`devices.deleted`, `device.recover.check` and `device.recover`'s answer.
+
+- `waiting`: there is no place for it now. In the deleted list and the
+  preflight, that the number would wait if it were recovered now.
+- `free`: there is one, and the number is still paused. An owner or an admin
+  resumes it, or links it again when it is logged out. Nothing connects by
+  itself.
+
+A resume or a relink ends the wait. After that it is as any other number: no
+later change of the plan stops it. A number that a move takes to Personal
+needs a place there, and its pause is then the move's.
+
 ## Deletion and recovery
 
 `device.delete` requires `{ "device_id": "UUID", "confirm": "UUID", "acknowledged_readers": ["UUID", ...] }`, repeating the exact full identifier. Ask `device.delete.check` first: it lists who reads the number now, the standing service accounts, the assistant connections and API keys that lose it, and the keys for every number that stop reaching it. Every reader in that list must be acknowledged, or the deletion is refused with `device_has_readers` and the current list in the error's `readers`. The deletion asks for a recent sign-in (`step_up_required`). An API key cannot delete a number, and anyone but an owner gets `owner_only` for a live number and `not_found` for a deleted one, so nobody learns by probing an id that a number is deleted.
@@ -205,7 +235,7 @@ A deletion always asks WhatsApp to log the session out, which cannot be undone: 
 
 A deleted number is kept 30 days with its data, readable by nobody, then purged. `deleted_at` and `recoverable_until` are the database's clock. Its plan slot is freed at once; its bytes stay counted until the purge ([storage](storage.md#consistent-totals-by-number)). Assistant connections and AI authorizations whose key names it end with `access_lost`. No API key is revoked: a key restricted to chosen numbers loses this one and keeps working for the others (one left with none reaches nothing), and a key for every number reaches it again after a recovery.
 
-Owners list deleted numbers with `devices.deleted` (replying `devices.deleted.list`: each one's dates, who deleted it, its bytes, `recoverable`, `purging`, the stored WhatsApp note and how it would come back) and recover one with `device.recover` (`{ "device_id", "confirm" }`, after a recent sign-in; `device.recover.check` lists who regains access). A recovered number comes back paused, and read-only when WhatsApp confirmed its logout, the normal case (`logged_out: true`, `can_resume: false`): an owner or an admin then [links it again](#linking-a-number-again). Only a logout WhatsApp did not confirm leaves a session that can sync again. People who left or were disabled meanwhile get nothing back, assistant connections do not return, and restricted keys need the number given again. Refusals: `recovery_closed` after the 30 days or once the purge has started, `capacity_reached`, `identity_in_use` when the phone was linked again as another number, and `device_busy` while the logout is still running.
+Owners list deleted numbers with `devices.deleted` (replying `devices.deleted.list`: each one's dates, who deleted it, its bytes, `recoverable`, `purging`, the stored WhatsApp note and how it would come back) and recover one with `device.recover` (`{ "device_id", "confirm" }`, after a recent sign-in; `device.recover.check` lists who regains access). A recovered number comes back paused, [waiting for a place](#a-number-that-waits-for-a-place) when the plan is full, and read-only when WhatsApp confirmed its logout, the normal case (`logged_out: true`, `can_resume: false`): an owner or an admin then [links it again](#linking-a-number-again). Only a logout WhatsApp did not confirm leaves a session that can sync again. People who left or were disabled meanwhile get nothing back, assistant connections do not return, and restricted keys need the number given again. Refusals: `recovery_closed` after the 30 days or once the purge has started, `identity_in_use` when the phone was linked again as another number, and `device_busy` while the logout is still running.
 
 Removing or disabling the last key holder of a deleted number is refused with `last_reader_of_deleted` until its purge: recover it and share its key first ([workspaces](workspaces.md)). An owner may do it anyway with `strand_deleted` and a recent sign-in, only where the platform mails the other owners: in a team the platform names that is not closed, while the contract is at `observe` ([the strand override](workspaces.md#the-strand-override)); the number then keeps its purge date with nobody able to read it. At `enforce` people in such a team are removed at the platform, and [a removal there](contract.md#held-removals) is held rather than refused. A live number's last key holder is never removable. Disabling a person also revokes the API keys they created, as a removal does.
 
