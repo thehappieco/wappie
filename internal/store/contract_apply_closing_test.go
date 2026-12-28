@@ -296,14 +296,22 @@ func documentEndsAHalfPurge(t *testing.T, status string) {
 	if _, err := devices.Recover(ctx, p.personal, p.user, begun); !errors.Is(err, store.ErrRecoveryClosed) {
 		t.Fatalf("its recovery: %v", err)
 	}
-	if mine, err := devices.ListDeleted(ctx, p.personal, p.user); err != nil || len(mine) != 1 || mine[0].Purging || mine[0].Recoverable {
+	if mine, err := devices.ListDeleted(ctx, p.personal, p.user); err != nil || len(mine) != 1 || mine[0].Purging || mine[0].Recoverable || !mine[0].PurgeStarted {
 		t.Fatalf("the owner's list: %+v %v", mine, err)
 	}
-	now, err := devices.PurgeNow(ctx, p.personal, p.user, begun)
+	if check, err := devices.RecoverCheck(ctx, p.personal, p.user, begun); err != nil || check.Recoverable || !check.PurgeStarted {
+		t.Fatalf("its preflight: %+v %v", check, err)
+	}
+	seen := store.DeletedSeen{DeletedAt: listed[0].DeletedAt, Recoverable: true}
+	if _, err := devices.PurgeNow(ctx, p.personal, p.user, begun, &seen); !errors.Is(err, store.ErrDeletedChanged) {
+		t.Fatalf("a purge now of it seen whole: %v", err)
+	}
+	seen.Recoverable = false
+	now, err := devices.PurgeNow(ctx, p.personal, p.user, begun, &seen)
 	if err != nil || now.Already || now.PurgeAfter.After(w.at(t, "0 seconds")) {
 		t.Fatalf("the owner's purge now: %+v %v", now, err)
 	}
-	if now, err = devices.PurgeNow(ctx, p.personal, p.user, begun); err != nil || !now.Already {
+	if now, err = devices.PurgeNow(ctx, p.personal, p.user, begun, nil); err != nil || !now.Already {
 		t.Fatalf("again: %+v %v", now, err)
 	}
 	if mine, err := devices.ListDeleted(ctx, p.personal, p.user); err != nil || len(mine) != 1 || !mine[0].Purging {

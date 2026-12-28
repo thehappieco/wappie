@@ -482,17 +482,28 @@ type DeletedNumber struct {
 	DeletedByName    string    `json:"deleted_by_name,omitempty"`
 	RecoverableUntil time.Time `json:"recoverable_until"`
 	// Recoverable is inside the 30 days with no purge started; Purging is a
-	// purge under way. The database's clock decides both. Neither: the end
-	// of an account's closing left it half purged, until a purge at once.
-	Recoverable bool  `json:"recoverable"`
-	Purging     bool  `json:"purging"`
-	Bytes       int64 `json:"bytes"`
+	// purge under way. The database's clock decides both. Neither, with
+	// PurgeStarted: the end of an account's closing left it half purged, until
+	// a purge at once. Neither, without it: it is whole, past its date or in
+	// an account that is closing.
+	Recoverable bool `json:"recoverable"`
+	Purging     bool `json:"purging"`
+	// PurgeStarted is a purge that began, going on or left half done: part of
+	// the number may be gone, and it is never recovered.
+	PurgeStarted bool  `json:"purge_started"`
+	Bytes        int64 `json:"bytes"`
 	// Unlinked and NoteCode are the deletion's word on WhatsApp, as an
 	// already:true reply to device.delete carries them, from what the server
 	// stored.
 	Unlinked bool   `json:"unlinked"`
 	NoteCode string `json:"note_code"`
 	RecoveryStatus
+	// Relink is what a relink of the number would answer once it is
+	// recovered, if WhatsApp has unlinked it: DeviceDetail's, with read_only,
+	// no_reader, number_held, capacity_reached (Place is waiting) or "" only.
+	// Absent for a banned number, for one whose purge started, and when the
+	// server cannot say.
+	Relink *RelinkLook `json:"relink,omitempty"`
 }
 
 // RecoveryStatus is how a number comes back. LoggedOut: WhatsApp confirmed
@@ -533,7 +544,10 @@ type DeviceRecoverChecked struct {
 	Others          []store.OtherAccess       `json:"others"`
 	AllNumberKeys   []store.AllNumberKey      `json:"all_number_keys"`
 	Recoverable     bool                      `json:"recoverable"`
+	// PurgeStarted and Relink are DeletedNumber's.
+	PurgeStarted bool `json:"purge_started"`
 	RecoveryStatus
+	Relink *RelinkLook `json:"relink,omitempty"`
 }
 
 // DeviceRecovered is the recovered number, paused. Already: it was live.

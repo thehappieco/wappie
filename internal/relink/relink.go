@@ -204,6 +204,25 @@ func (s *Service) Look(ctx context.Context, tenant, device uuid.UUID) (*Refusal,
 	return r, err
 }
 
+// LookBack is Look's answer about a deleted number, had it been recovered now
+// and logged out: read_only, no_reader, number_held, capacity_reached with
+// noPlace, or nil. n is the row's (store.ListDeleted, store.RecoverCheck),
+// for a deleted number is hidden from Look. What passes by itself is left
+// out: a pairing, a hold and a move that runs.
+func (s *Service) LookBack(ctx context.Context, tenant, device uuid.UUID, n store.RelinkFacts, noPlace bool) (*Refusal, error) {
+	f := Facts{Status: wa.StatusLoggedOut, Epoch: n.Epoch, KeyHeld: n.KeyHeld}
+	f.PN, f.LID, _ = FillIdentity(ctx, s.LIDs, n.Identity.PN, n.Identity.LID)
+	if r := Judge(f); r != nil {
+		return r, nil
+	}
+	var err error
+	if f.HeldElsewhere, err = s.Devices.HeldElsewhere(ctx, tenant, device, wa.Identity{PN: f.PN, LID: f.LID}); err != nil {
+		return nil, err
+	}
+	f.NoPlace = noPlace
+	return Judge(f), nil
+}
+
 // judge is Judge's answer on a number, its facts read in the table's order.
 // A read that a check before it refuses is never made, held's among them:
 // it is asked only of a logged-out number nothing pairs, in a workspace no

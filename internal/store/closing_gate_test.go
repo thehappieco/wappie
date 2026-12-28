@@ -159,7 +159,7 @@ func TestClosingGateShutsEveryPurge(t *testing.T) {
 		w.moveDates(t, p, "3 days")
 		w.enabled(t, p, true)
 		sum := w.checksum(t)
-		if _, err := devices.PurgeNow(ctx, p.personal, p.user, own); !errors.Is(err, store.ErrClosingWaits) {
+		if _, err := devices.PurgeNow(ctx, p.personal, p.user, own, nil); !errors.Is(err, store.ErrClosingWaits) {
 			t.Fatalf("%s: the owner's purge now: %v", state, err)
 		}
 		if _, err := devices.Recover(ctx, p.personal, p.user, own); !errors.Is(err, store.ErrRecoveryClosed) {
@@ -417,7 +417,7 @@ func TestClosingGateLeavesOthersAlone(t *testing.T) {
 	if res, err := w.purge(due, p, store.PurgeOptions{Batch: 1}); err != nil || !res.Final || res.Rows["messages"] != 2 {
 		t.Fatalf("the due purge: %+v %v", res, err)
 	}
-	if _, err := devices.PurgeNow(ctx, p.personal, p.user, now); err != nil {
+	if _, err := devices.PurgeNow(ctx, p.personal, p.user, now, nil); err != nil {
 		t.Fatalf("the purge now: %v", err)
 	}
 	if res, err := w.purge(now, p, store.PurgeOptions{}); err != nil || !res.Final {

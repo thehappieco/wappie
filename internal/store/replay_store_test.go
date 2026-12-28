@@ -289,7 +289,7 @@ func TestReplayRuleOnTheStore(t *testing.T) {
 		case "recover":
 			_, err = w.devices.Recover(ctx, n.tenant, owner, n.id)
 		case "purge now":
-			_, err = w.devices.PurgeNow(ctx, n.tenant, owner, n.id)
+			_, err = w.devices.PurgeNow(ctx, n.tenant, owner, n.id, nil)
 		case "-now":
 			_, err = store.PurgeDevice(ctx, w.pool, n.tenant, n.id, nil, store.PurgeOptions{Now: true})
 		}

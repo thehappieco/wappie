@@ -478,8 +478,8 @@ func ReplayLedger(ctx context.Context, pool *pgxpool.Pool, lines []ledger.Line, 
 			if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenant); err != nil {
 				return err
 			}
+			recovered := false
 			err := withQuarantine(ctx, tx, func() error {
-				recovered := false
 				for _, s := range steps {
 					c, err := replayStepTx(ctx, tx, tenant, s)
 					if err != nil {
@@ -488,18 +488,15 @@ func ReplayLedger(ctx context.Context, pool *pgxpool.Pool, lines []ledger.Line, 
 					changes = append(changes, c)
 					recovered = recovered || s.action == ReplayRecovered
 				}
-				if !recovered {
-					return nil
-				}
-				var capacity *int64
-				var used int64
-				if err := tx.QueryRow(ctx, `SELECT (SELECT max_devices FROM workspace_capacity WHERE tenant_id = $1), workspace_device_usage($1)`,
-					tenant).Scan(&capacity, &used); err != nil {
-					return err
-				}
-				over = capacity != nil && used > *capacity
 				return nil
 			})
+			if err == nil && recovered {
+				// With deleted numbers hidden again: they take no place.
+				var used int64
+				var capacity *int64
+				_, used, capacity, err = nextPlaceTx(ctx, tx, tenant)
+				over = capacity != nil && used > *capacity
+			}
 			if err == nil && opts.DryRun {
 				return errReplayDryRun
 			}

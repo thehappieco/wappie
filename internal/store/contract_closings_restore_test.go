@@ -191,7 +191,7 @@ func TestHeldInATeamIsLoggedOutFirst(t *testing.T) {
 			}
 		}
 	}
-	if _, err := devices.PurgeNow(ctx, team, mate.user, byOwner); err != nil {
+	if _, err := devices.PurgeNow(ctx, team, mate.user, byOwner, nil); err != nil {
 		t.Fatal(err)
 	}
 	toLogOut(3)

@@ -196,10 +196,13 @@ func TestSignUpHomeRefusals(t *testing.T) {
 			t.Fatalf("%s: the account was created", name)
 		}
 	}
-	// Check refuses the request's own faults before anything is asked.
+	// Check refuses the request's own faults before anything is asked. A
+	// random first byte would be the right header once in 256 runs.
+	badWrap := platformWrap(t)
+	badWrap[0]--
 	for name, in := range map[string]store.NewPlatformUser{
 		"key":  {PublicKey: platformBytes(t, 31), Wrap: platformWrap(t)},
-		"wrap": {PublicKey: platformBytes(t, 32), Wrap: platformBytes(t, 61)},
+		"wrap": {PublicKey: platformBytes(t, 32), Wrap: badWrap},
 		"name": {PublicKey: platformBytes(t, 32), Wrap: platformWrap(t), Name: string(make([]byte, 81))},
 	} {
 		if err := in.Check(); err == nil {

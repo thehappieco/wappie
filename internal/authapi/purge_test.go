@@ -61,6 +61,72 @@ func excludedPurgeAfter(t *testing.T, h *harness, tenant, device uuid.UUID) time
 	return at
 }
 
+// The body, which may be left out, says what the page showed: a number that is
+// not that any more is state_changed, and keeps its date. A body that is not
+// whole is refused, never read as none.
+func TestPurgeNowRouteSeen(t *testing.T) {
+	h := newHarness(t)
+	h.srv.Close()
+	mux := http.NewServeMux()
+	(&authapi.Handler{Users: h.users, Keys: h.keys, Devices: store.NewDevices(h.pool), Storage: store.NewStorage(h.pool)}).Mount(mux)
+	h.srv = httptest.NewServer(mux)
+	t.Cleanup(h.srv.Close)
+	owner, token := memberAccount(t, h, "owner@purge.test", "owner")
+	reader, _ := memberAccount(t, h, "reader@purge.test", "member")
+	device := deletedNumberOf(t, h, owner, reader, "5511912349001")
+	was := excludedPurgeAfter(t, h, h.tenant, device)
+	listed, err := store.NewDevices(h.pool).ListDeleted(context.Background(), h.tenant, owner.ID)
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("the list: %+v %v", listed, err)
+	}
+	at := listed[0].DeletedAt
+	ask := func(body any) (int, purgeAnswer) {
+		t.Helper()
+		var out purgeAnswer
+		code := methodRequest(t, h, http.MethodPost, "/v1/devices/"+device.String()+"/purge", body, token, &out)
+		return code, out
+	}
+	seen := func(at any, recoverable bool) map[string]any {
+		return map[string]any{"seen": map[string]any{"deleted_at": at, "recoverable": recoverable}}
+	}
+	for name, body := range map[string]any{
+		"half of it": map[string]any{"seen": map[string]any{"deleted_at": at}}, "nothing in it": map[string]any{"seen": map[string]any{}},
+		"another name": map[string]any{"saw": map[string]any{}}, "no date": seen("yesterday", true), "no object": "seen",
+	} {
+		if code, got := ask(body); code != http.StatusBadRequest || got.Code != "bad_request" {
+			t.Fatalf("%s: %d %+v", name, code, got)
+		}
+	}
+	for name, body := range map[string]any{"another deletion": seen(at.Add(-time.Hour), true), "one past recovering": seen(at, false)} {
+		if code, got := ask(body); code != http.StatusConflict || got.Code != "state_changed" {
+			t.Fatalf("%s: %d %+v", name, code, got)
+		}
+	}
+	if got := excludedPurgeAfter(t, h, h.tenant, device); !got.Equal(was) {
+		t.Fatalf("a refusal moved the date to %v, was %v", got, was)
+	}
+	for _, already := range []bool{false, true} {
+		if code, got := ask(seen(at, true)); code != http.StatusOK || got.Already != already {
+			t.Fatalf("as seen, already %v: %d %+v", already, code, got)
+		}
+	}
+	// With nothing seen, and no body at all, as before.
+	for _, body := range []any{map[string]any{}, map[string]any{"seen": nil}} {
+		if code, got := ask(body); code != http.StatusOK || !got.Already {
+			t.Fatalf("nothing seen: %d %+v", code, got)
+		}
+	}
+	r, err := http.NewRequest(http.MethodPost, h.srv.URL+"/v1/devices/"+device.String()+"/purge", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Authorization", "Bearer "+token)
+	var none purgeAnswer
+	if code := h.do(t, r, &none); code != http.StatusOK || !none.Already {
+		t.Fatalf("no body: %d %+v", code, none)
+	}
+}
+
 func TestPurgeNowRoute(t *testing.T) {
 	h := newHarness(t)
 	h.srv.Close()

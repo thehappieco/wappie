@@ -842,5 +842,15 @@ func TestLedgerReplay(t *testing.T) {
 		if err != nil || len(report.Changes) != 1 || len(report.OverCapacity) != 0 {
 			t.Fatalf("a recovery within the plan: %v\n%s", err, report)
 		}
+		// Nor for a deleted number, which takes no place: three live ones
+		// fill the plan, and a fourth waits for its purge.
+		qc = w.quarantine(t, c)
+		w.quarantine(t, w.number2(t))
+		back = w.dbTime(t, `clock_timestamp()`)
+		report, err = w.replay(t, []ledger.Line{w.line(ledger.TypeDeleted, c, &qc.DeletedAt, &qc.PurgeAfter, qc.DeletedAt),
+			w.line(ledger.TypeRecovered, c, &qc.DeletedAt, nil, back)}, store.ReplayOptions{})
+		if err != nil || len(report.Changes) != 1 || len(report.OverCapacity) != 0 {
+			t.Fatalf("a recovery beside a deleted number: %v\n%s", err, report)
+		}
 	})
 }

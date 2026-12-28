@@ -42,6 +42,32 @@ func untilWaiters(t *testing.T, f *platformFixture, n int) {
 	}
 }
 
+// untilHalfDeadlockTimeout waits until one of the pool's backends has waited
+// on a lock for half the server's deadlock_timeout. A backend looks for a
+// deadlock once, that long after its wait began, and the one that finds it is
+// the victim: two waits begun a few milliseconds apart look at almost the same
+// moment, and either may lose. Half is as far from the first one's check as
+// from the second's.
+func untilHalfDeadlockTimeout(t *testing.T, f *platformFixture) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var half bool
+		if err := f.pool.QueryRow(context.Background(), `SELECT coalesce(bool_or(clock_timestamp() - waitstart
+				>= current_setting('deadlock_timeout')::interval / 2), false)
+			FROM pg_locks WHERE NOT granted AND pid = ANY ($1)`, f.backends.PIDs()).Scan(&half); err != nil {
+			t.Fatal(err)
+		}
+		if half {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no backend waited half the deadlock timeout")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // A document whose sub left team A while staying in team B and in its
 // personal workspace P (A < B < P by id) is stored while another
 // transaction holds P: the store holds what it locked and waits on P. The
@@ -139,9 +165,9 @@ func TestSignUpRetriesADeadlock(t *testing.T) {
 		_, _, err := f.users.SignupPlatform(obs.WithLogger(ctx, slog.New(slog.NewTextHandler(&logged, nil))), in)
 		done <- err
 	}()
-	// The sign-up waits on contract_state first, so its deadlock check
-	// runs first: it is the victim.
-	untilWaiters(t, f, 1)
+	// The sign-up waits on contract_state well before the other insert
+	// waits on it, so its deadlock check runs first: it is the victim.
+	untilHalfDeadlockTimeout(t, f)
 	inserted := make(chan error, 1)
 	go func() {
 		_, err := holder.Exec(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'elsewhere')`, home)

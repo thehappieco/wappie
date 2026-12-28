@@ -1,7 +1,9 @@
 package authapi
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"time"
 
@@ -23,7 +25,8 @@ import (
 //
 // In this order, as a deletion's on the socket:
 //
-//  1. A person's session (never an API key), and a UUID.
+//  1. A person's session (never an API key), a UUID, and a body that is
+//     empty or a purgeNowRequest.
 //  2. An owner, by the session's role, as the fast path: anyone else gets
 //     owner_only before any step-up prompt and learns nothing of the
 //     number. The store checks the live role again under the workspace's
@@ -39,7 +42,7 @@ import (
 //     purge, which cannot be undone, is not the one act refused at observe.
 //  5. The store: a number the workspace does not have is not_found, a live
 //     one not_deleted, one of an account that is closing account_closing,
-//     and one already due, whose purge is under way, or
+//     one that is not what the request saw state_changed, and one already due, whose purge is under way, or
 //     already purged here (its purged event kept), answers as the first
 //     call did, with already true.
 func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +53,10 @@ func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {
 	device, err := uuid.Parse(r.PathValue("id"))
 	if err != nil || device == uuid.Nil {
 		fail(w, http.StatusBadRequest, "bad_request", "the device id must be a UUID")
+		return
+	}
+	seen, ok := decodePurgeSeen(w, r)
+	if !ok {
 		return
 	}
 	if user.Role != "owner" {
@@ -70,7 +77,7 @@ func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	purged, err := h.Devices.PurgeNow(r.Context(), user.TenantID, user.ID, device)
+	purged, err := h.Devices.PurgeNow(r.Context(), user.TenantID, user.ID, device, seen)
 	switch {
 	case errors.Is(err, store.ErrOwnerOnly):
 		fail(w, http.StatusForbidden, "owner_only", purgeOwnerOnly)
@@ -83,6 +90,9 @@ func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, store.ErrClosingWaits):
 		fail(w, http.StatusConflict, "account_closing", "this account is closing; its numbers go with it")
+		return
+	case errors.Is(err, store.ErrDeletedChanged):
+		fail(w, http.StatusConflict, "state_changed", "this number changed since it was read; nothing was deleted, read it again")
 		return
 	case err != nil:
 		h.log().Error("purging a deleted number now failed", "device", device, "error", err)
@@ -97,6 +107,38 @@ func (h *Handler) purgeNow(w http.ResponseWriter, r *http.Request) {
 	}
 	send(w, http.StatusOK, purgeNowReply{DeviceID: device.String(), DeletedAt: purged.DeletedAt.UTC(),
 		PurgeAfter: purged.PurgeAfter.UTC(), Already: purged.Already})
+}
+
+// purgeNowRequest is a purge now's body, which may be left out. Seen is the
+// number as the page showed it when the person confirmed, both members as
+// devices.deleted gave them: a purge cannot be undone, so one asked of a
+// number that changed meanwhile is refused, state_changed. Without it nothing
+// is compared.
+type purgeNowRequest struct {
+	Seen *struct {
+		DeletedAt   *time.Time `json:"deleted_at"`
+		Recoverable *bool      `json:"recoverable"`
+	} `json:"seen"`
+}
+
+// decodePurgeSeen reads the body; nil for none, or for one with no seen.
+func decodePurgeSeen(w http.ResponseWriter, r *http.Request) (*store.DeletedSeen, bool) {
+	var req purgeNowRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	dec.DisallowUnknownFields()
+	switch err := dec.Decode(&req); {
+	case errors.Is(err, io.EOF):
+		return nil, true
+	case err != nil:
+		fail(w, http.StatusBadRequest, "bad_request", "malformed request: "+err.Error())
+		return nil, false
+	case req.Seen == nil:
+		return nil, true
+	case req.Seen.DeletedAt == nil || req.Seen.Recoverable == nil:
+		fail(w, http.StatusBadRequest, "bad_request", "seen needs deleted_at and recoverable")
+		return nil, false
+	}
+	return &store.DeletedSeen{DeletedAt: *req.Seen.DeletedAt, Recoverable: *req.Seen.Recoverable}, true
 }
 
 // purgeNowReply is a purge now's answer: the number's dates as they stand

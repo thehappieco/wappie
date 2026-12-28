@@ -120,6 +120,26 @@ func (s *session) relinkLook(ctx context.Context, tenant, device uuid.UUID, stat
 	return &RelinkLook{Code: r.Code, RetryAfter: retrySeconds(r)}
 }
 
+// relinkBack is relinkLook of a deleted number: what a relink would answer
+// once the number is back, had WhatsApp logged it out. Nil for a number that
+// is never linked again (banned) or never comes back (its purge began), and
+// when this server cannot say. Only for the owner who may see the number.
+func (s *session) relinkBack(ctx context.Context, tenant, device uuid.UUID, purgeStarted bool, n store.RelinkFacts, back store.RecoveryState) *RelinkLook {
+	svc := s.srv.cfg.Relink
+	if svc == nil || purgeStarted || back.Status == wa.StatusBanned {
+		return nil
+	}
+	r, err := svc.LookBack(ctx, tenant, device, n, back.Place == store.PlaceWaiting)
+	switch {
+	case err != nil:
+		s.log.Warn("could not tell whether a deleted number may be linked again", "device", device, "error", err)
+		return nil
+	case r == nil:
+		return &RelinkLook{}
+	}
+	return &RelinkLook{Code: r.Code}
+}
+
 // retrySeconds is a refusal's wait on the wire, in whole seconds rounded up;
 // 0 for none.
 func retrySeconds(r *relink.Refusal) int {

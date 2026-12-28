@@ -416,7 +416,8 @@ func (s *session) handleDevicesDeleted(ctx context.Context, f Frame) {
 	if !ok {
 		return
 	}
-	numbers, err := s.srv.cfg.Devices.ListDeleted(ctx, uuid.MustParse(who.tenant), who.userID)
+	tenant := uuid.MustParse(who.tenant)
+	numbers, err := s.srv.cfg.Devices.ListDeleted(ctx, tenant, who.userID)
 	if err != nil {
 		s.ownerError(f.ReqID, err, "list the deleted numbers")
 		return
@@ -426,8 +427,9 @@ func (s *session) handleDevicesDeleted(ctx context.Context, f Frame) {
 		out.Numbers = append(out.Numbers, DeletedNumber{
 			DeviceID: n.DeviceID.String(), Label: n.Label, PushName: n.PushName, PN: n.PN,
 			DeletedAt: n.DeletedAt, DeletedByName: n.DeletedByName, RecoverableUntil: n.RecoverableUntil,
-			Recoverable: n.Recoverable, Purging: n.Purging, Bytes: n.Bytes, Unlinked: n.Unlinked, NoteCode: n.NoteCode,
-			RecoveryStatus: recoveryStatus(n.RecoveryState),
+			Recoverable: n.Recoverable, Purging: n.Purging, PurgeStarted: n.PurgeStarted, Bytes: n.Bytes,
+			Unlinked: n.Unlinked, NoteCode: n.NoteCode, RecoveryStatus: recoveryStatus(n.RecoveryState),
+			Relink: s.relinkBack(ctx, tenant, n.DeviceID, n.PurgeStarted, n.Relink, n.RecoveryState),
 		})
 	}
 	s.reply(TypeDeletedNumbers, f.ReqID, out)
@@ -449,14 +451,17 @@ func (s *session) handleDeviceRecoverCheck(ctx context.Context, f Frame) {
 	if !ok {
 		return
 	}
-	check, err := s.srv.cfg.Devices.RecoverCheck(ctx, uuid.MustParse(who.tenant), who.userID, device)
+	tenant := uuid.MustParse(who.tenant)
+	check, err := s.srv.cfg.Devices.RecoverCheck(ctx, tenant, who.userID, device)
 	if err != nil {
 		s.ownerError(f.ReqID, err, "check the recovery")
 		return
 	}
 	s.reply(TypeDeviceRecoverChecked, f.ReqID, DeviceRecoverChecked{
 		DeviceID: device.String(), Readers: check.Readers, ServiceAccounts: nonNil(check.ServiceAccounts), Others: nonNil(check.Others),
-		AllNumberKeys: nonNil(check.AllNumberKeys), Recoverable: check.Recoverable, RecoveryStatus: recoveryStatus(check.RecoveryState),
+		AllNumberKeys: nonNil(check.AllNumberKeys), Recoverable: check.Recoverable, PurgeStarted: check.PurgeStarted,
+		RecoveryStatus: recoveryStatus(check.RecoveryState),
+		Relink:         s.relinkBack(ctx, tenant, device, check.PurgeStarted, check.Relink, check.RecoveryState),
 	})
 }
 
