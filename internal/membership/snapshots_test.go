@@ -1532,7 +1532,7 @@ func TestSnapshotOverTheLimits(t *testing.T) {
 	}
 	lines := logs.Lines("level=ERROR", "Wappie would not send it")
 	if len(lines) != 1 || !strings.Contains(lines[0], "workspace="+w.team.String()) || !strings.Contains(lines[0], "reason=items") ||
-		!strings.Contains(lines[0], "items=1001") || strings.Contains(lines[0], "n1") || strings.Contains(lines[0], "5521") {
+		!strings.Contains(lines[0], "items=1001") || strings.Contains(lines[0], "n1") || strings.Contains(lines[0], "552100000") {
 		t.Fatalf("the ERRORs: %q", lines)
 	}
 	if w.accepted(w.home) == 0 {

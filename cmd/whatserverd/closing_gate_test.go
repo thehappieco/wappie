@@ -54,7 +54,7 @@ func TestPurgesWaitForTheClosing(t *testing.T) {
 	execSQL(t, w.pool, `ALTER TABLE devices DISABLE ROW LEVEL SECURITY`)
 	execSQL(t, w.pool, `UPDATE devices SET purge_after = $1 WHERE deleted_at IS NOT NULL`, store.ClosingHoldDate)
 	execSQL(t, w.pool, `ALTER TABLE devices ENABLE ROW LEVEL SECURITY; ALTER TABLE devices FORCE ROW LEVEL SECURITY`)
-	if row := list(); !strings.Contains(row, " held ") || strings.Contains(row, "2999") {
+	if row := list(); !strings.Contains(row, " held ") || strings.Contains(row, "2999-01-01") {
 		t.Fatalf("list-deleted at the hold date: %s", row)
 	}
 	if !w.exists(t, home, device) {

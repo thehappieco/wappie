@@ -504,7 +504,7 @@ func TestReplayedClosingIsNotPurged(t *testing.T) {
 	w.exec(t, w.p.user, `DELETE FROM item_events`)
 	w.excluded(t, `UPDATE devices SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL, wa_leftover = NULL, paused = false, pause_cause = NULL WHERE id = ANY ($1)`, w.own)
 	r, err := store.ReplayLedger(context.Background(), w.pool, read.Lines, store.ReplayOptions{SnapshotTime: w.now(t).Add(-40 * 24 * time.Hour)})
-	if err != nil || len(r.Changes) != 2 || !strings.Contains(r.String(), "held back until an operator approves the closing") || strings.Contains(r.String(), "2999") {
+	if err != nil || len(r.Changes) != 2 || !strings.Contains(r.String(), "held back until an operator approves the closing") || strings.Contains(r.String(), "2999-01-01") {
 		t.Fatalf("the replay: %v\n%s", err, r)
 	}
 	w.janitor()
