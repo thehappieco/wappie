@@ -49,10 +49,14 @@ type Device struct {
 	ReceiptMode     wa.ReceiptMode
 	Paused          bool
 	// PauseCause is why a paused number is paused (PauseByPerson,
-	// PauseForMove, PauseForDeletion or PauseForNoReader), and empty for a
-	// live one.
+	// PauseForMove, PauseForDeletion, PauseForNoReader or
+	// PauseForNoPlace), and empty for a live one.
 	PauseCause string
-	CreatedAt  time.Time
+	// Place is whether there is a place in the plan now for a number paused
+	// for want of one (PlaceWaiting or PlaceFree), and empty for any other.
+	// Resolve, Get and List read it.
+	Place     string
+	CreatedAt time.Time
 	// LastConnectedAt is when this device last reached "online", not when it
 	// went offline. Zero for a device that has never connected.
 	LastConnectedAt time.Time
@@ -234,15 +238,17 @@ func (d *Devices) Resolve(ctx context.Context, tenantID, idOrPrefix string) (Dev
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
+		if err := forEachRow(rows, func(row pgx.Rows) error {
 			var dev Device
-			if err := scanDevice(rows, &dev); err != nil {
+			if err := scanDevice(row, &dev); err != nil {
 				return err
 			}
 			matches = append(matches, dev)
+			return nil
+		}); err != nil {
+			return err
 		}
-		return rows.Err()
+		return fillPlacesTx(ctx, tx, tenantID, matches)
 	})
 	if err != nil {
 		return Device{}, fmt.Errorf("store: resolve device: %w", err)
@@ -273,7 +279,13 @@ func (d *Devices) Get(ctx context.Context, tenantID, deviceID string) (Device, e
 	var dev Device
 	err = pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx, selectDevices+` AND id = $1`, id)
-		return scanDevice(row, &dev)
+		if err := scanDevice(row, &dev); err != nil {
+			return err
+		}
+		one := []Device{dev}
+		err := fillPlacesTx(ctx, tx, tenantID, one)
+		dev = one[0]
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Device{}, fmt.Errorf("%w: %s", ErrNotFound, deviceID)
@@ -292,15 +304,17 @@ func (d *Devices) List(ctx context.Context, tenantID string) ([]Device, error) {
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
+		if err := forEachRow(rows, func(row pgx.Rows) error {
 			var dev Device
-			if err := scanDevice(rows, &dev); err != nil {
+			if err := scanDevice(row, &dev); err != nil {
 				return err
 			}
 			out = append(out, dev)
+			return nil
+		}); err != nil {
+			return err
 		}
-		return rows.Err()
+		return fillPlacesTx(ctx, tx, tenantID, out)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("store: list devices: %w", err)
@@ -374,7 +388,8 @@ func (d *Devices) Rename(ctx context.Context, tenantID, deviceID, label string) 
 // Why a number is paused (devices.pause_cause, 0051).
 const (
 	// PauseByPerson is a person's or an API key's stop, and an owner's
-	// recovery, which leaves the number paused until someone resumes it.
+	// recovery with a free place, which leaves the number paused until
+	// someone resumes it.
 	PauseByPerson = "person"
 	// PauseForMove is Wappie's own pause around a move to Personal.
 	PauseForMove = "move"
@@ -384,7 +399,15 @@ const (
 	// any more (0057): the release of a held removal writes it. A stop
 	// keeps it, and only a number whose key a person holds is resumed.
 	PauseForNoReader = "no_reader"
+	// PauseForNoPlace is an owner's recovery with no free place in the plan
+	// (0060): Wappie's own pause. A stop keeps it, and the number is resumed
+	// or linked again only while there is a place for it (places.go).
+	PauseForNoPlace = "no_place"
 )
+
+// keepsCause reports whether a stop leaves a number paused with cause as it
+// is, the pause Wappie's still: stoppedCauseSQL's rule.
+func keepsCause(cause string) bool { return cause == PauseForNoReader || cause == PauseForNoPlace }
 
 // ErrNoReader is a resume of a number Wappie paused because nobody could
 // read it, while no person holds its key.
@@ -404,18 +427,19 @@ func noReaderTx(ctx context.Context, tx pgx.Tx, device, cause string) (bool, err
 }
 
 // stoppedCauseSQL is the pause_cause a stop leaves on a number that is
-// paused already: cause, an SQL expression, but for a pause for no reader,
-// which stays, so a stop then a start still asks for a key holder.
+// paused already: cause, an SQL expression, but for a pause for no reader or
+// for no place, which stays, so a stop then a start still asks for a key
+// holder or a place.
 func stoppedCauseSQL(cause string) string {
-	return `CASE WHEN paused AND pause_cause = '` + PauseForNoReader + `' THEN pause_cause ELSE ` + cause + ` END`
+	return `CASE WHEN paused AND pause_cause IN ('` + PauseForNoReader + `', '` + PauseForNoPlace + `') THEN pause_cause ELSE ` + cause + ` END`
 }
 
 // SetPaused is durable: automatic supervision and restart both respect it.
 // A pause counts in pause_seq, as every pause does, so a transfer's undo
 // leaves it standing. A pause here is a person's (PauseByPerson), but one
-// for no reader keeps its cause; a resume clears the cause, and is
-// ErrNoReader for a number paused for no reader while no person holds its
-// key.
+// for no reader or no place keeps its cause; a resume clears the cause, and
+// is ErrNoReader for a number paused for no reader while no person holds its
+// key, and ErrCapacity for one that waits for a place.
 func (d *Devices) SetPaused(ctx context.Context, tenantID, deviceID string, paused bool) error {
 	cause := ""
 	if paused {
@@ -435,8 +459,28 @@ func (d *Devices) RestorePause(ctx context.Context, tenantID, deviceID, cause st
 	return d.setPaused(ctx, tenantID, deviceID, true, cause)
 }
 
+// errWorkspaceFirst is a resume that found a pause for no place without the
+// workspace's row, which goes before the number's: it starts over with it.
+var errWorkspaceFirst = errors.New("store: this resume takes the workspace's row first")
+
 func (d *Devices) setPaused(ctx context.Context, tenantID, deviceID string, paused bool, cause string) error {
+	err := d.setPausedLocking(ctx, tenantID, deviceID, paused, cause, false)
+	if errors.Is(err, errWorkspaceFirst) {
+		err = d.setPausedLocking(ctx, tenantID, deviceID, paused, cause, true)
+	}
+	return err
+}
+
+// setPausedLocking is setPaused's transaction. Only a resume of a number
+// paused for no place takes the workspace's row (workspace): every other
+// waits for another pause alone, as before.
+func (d *Devices) setPausedLocking(ctx context.Context, tenantID, deviceID string, paused bool, cause string, workspace bool) error {
 	return pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
+		if workspace {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id=$1 FOR UPDATE`, tenantID); err != nil {
+				return err
+			}
+		}
 		if !paused {
 			// The lock the update below takes, no stronger: a resume waits
 			// for another pause, not for a message being stored.
@@ -452,6 +496,24 @@ func (d *Devices) setPaused(ctx context.Context, tenantID, deviceID string, paus
 				return err
 			} else if none {
 				return ErrNoReader
+			}
+			if was == PauseForNoPlace {
+				if !workspace {
+					return errWorkspaceFirst
+				}
+				tenant, err := uuid.Parse(tenantID)
+				if err != nil {
+					return err
+				}
+				device, err := uuid.Parse(deviceID)
+				if err != nil {
+					return err
+				}
+				if none, err := noPlaceTx(ctx, tx, tenant, device, was); err != nil {
+					return err
+				} else if none {
+					return ErrCapacity
+				}
 			}
 		}
 		tag, err := tx.Exec(ctx, `UPDATE devices SET paused=$2, pause_cause=CASE WHEN $2 THEN `+stoppedCauseSQL("$3")+` END,

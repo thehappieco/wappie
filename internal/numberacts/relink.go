@@ -40,7 +40,7 @@ const PairingAheadMax = kc.MaxPairingAhead - 5*time.Second
 // 10 minutes old), expired past the command's expires_at (state_seq
 // null), then the relink's own table (relink.Service.Check: item_busy,
 // workspace_busy, state_changed, item_busy for a hold, read_only,
-// no_reader, number_held), and last a move since, then a pause later than
+// no_reader, number_held, capacity_reached), and last a move since, then a pause later than
 // based_on or since the Check (workspace_busy, then state_changed). Then in_progress is written in the transaction that
 // starts the act, at the act's seq, so the workspace's next command runs
 // while the person scans, and the pairing starts; the act returns at once.
@@ -52,7 +52,7 @@ const PairingAheadMax = kc.MaxPairingAhead - 5*time.Second
 // writes the final result when
 // the pairing ends: ran in the attach's own transaction, else the end's
 // code (other_account, link_timeout, connect_failed, number_held,
-// storage_paused, state_changed for a stop, a deletion or a number moved
+// storage_paused, capacity_reached, state_changed for a stop, a deletion or a number moved
 // away meanwhile, workspace_busy for a move that still runs)
 // over the in_progress (store.Contract.FinishInProgress). A QR is never
 // logged.
@@ -270,14 +270,15 @@ func (r *Runner) qrOf(seq int64, evt wa.PairEvent, window time.Time) (kc.Pairing
 }
 
 // stillRelinkable reads the number again at a QR's rotation: false when it
-// is no longer one to link (paused, deleted, moved or its storage stopped
-// meanwhile), whichever process made the change. A read that fails passes:
+// is no longer one to link (paused, deleted, moved, its storage stopped or
+// its place gone meanwhile), whichever process made the change. A read that fails passes:
 // the attach's compare-and-set still judges the scan.
 func (r *Runner) stillRelinkable(ctx context.Context, run Run, recheck func(context.Context) error) bool {
 	rctx, cancel := detached(ctx)
 	defer cancel()
 	err := recheck(rctx)
-	if errors.Is(err, store.ErrRelinkStateChanged) || errors.Is(err, store.ErrRelinkWorkspaceBusy) || errors.Is(err, store.ErrStoragePaused) {
+	if errors.Is(err, store.ErrRelinkStateChanged) || errors.Is(err, store.ErrRelinkWorkspaceBusy) ||
+		errors.Is(err, store.ErrStoragePaused) || errors.Is(err, store.ErrCapacity) {
 		r.log().Info("relink: the number changed while it paired; the pairing ends", "id", run.Command)
 		return false
 	}

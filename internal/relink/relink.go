@@ -31,9 +31,9 @@ const (
 	CodeNumberHeld    = "number_held"
 	CodeReadOnly      = "read_only"
 	CodeNoReader      = "no_reader"
-	// CodeCapacityReached is never answered today: the logged-out number
-	// keeps its place, and the attach is an UPDATE, which the capacity
-	// triggers do not check. It is named so a caller can map it.
+	// CodeCapacityReached is a recovered number that waits for a place in
+	// the plan, with none for it. Every other logged-out number keeps the
+	// place it has: a relink never asks for a new one.
 	CodeCapacityReached = "capacity_reached"
 	CodeStoragePaused   = "storage_paused"
 	CodeItemBusy        = "item_busy"
@@ -174,8 +174,9 @@ func (s *Service) log() *slog.Logger {
 
 // Check makes the checks of the number before any QR, in the order of spec
 // 14.13: item_busy, then workspace_busy, before state_changed, then
-// read_only, no_reader and number_held. A number with no live row is store.ErrNotFound, the caller's
-// not_found. A refusal is a *Refusal.
+// read_only, no_reader, number_held and capacity_reached. A number with no
+// live row is store.ErrNotFound, the caller's not_found. A refusal is a
+// *Refusal.
 func (s *Service) Check(ctx context.Context, tenant, device uuid.UUID) (Target, error) {
 	row, err := s.Devices.RelinkRow(ctx, tenant, device)
 	if err != nil {
@@ -220,7 +221,7 @@ func (s *Service) Check(ctx context.Context, tenant, device uuid.UUID) (Target, 
 	if err != nil {
 		return Target{}, err
 	}
-	f.HeldElsewhere = elsewhere
+	f.HeldElsewhere, f.NoPlace = elsewhere, row.NoPlace
 	if r := Judge(f); r != nil {
 		return refused(r)
 	}
@@ -386,7 +387,8 @@ func (s *Session) run(ctx context.Context) {
 
 // classify names a pairing's end. A window that closed, or a link that
 // failed, is first set against the number as it is now: a cancel by a
-// pause, a deletion, a move or a storage stop is its cause. A move that
+// pause, a deletion, a move, a storage stop or a place gone (a plan lowered,
+// an earlier waiting number) is its cause. A move that
 // still runs is workspace_busy (ErrRelinkWorkspaceBusy, DS56), a number
 // the move has moved away state_changed.
 func (s *Service) classify(ctx context.Context, t Target, err error) *Refusal {
@@ -406,6 +408,8 @@ func (s *Service) classify(ctx context.Context, t Target, err error) *Refusal {
 		return refuse(CodeStateChanged, "attach")
 	case errors.Is(err, store.ErrStoragePaused):
 		return refuse(CodeStoragePaused, "attach")
+	case errors.Is(err, store.ErrCapacity):
+		return refuse(CodeCapacityReached, "attach")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -419,6 +423,8 @@ func (s *Service) classify(ctx context.Context, t Target, err error) *Refusal {
 		return refuse(CodeStateChanged, "end")
 	case errors.Is(now, store.ErrStoragePaused):
 		return refuse(CodeStoragePaused, "end")
+	case errors.Is(now, store.ErrCapacity):
+		return refuse(CodeCapacityReached, "end")
 	}
 	if errors.Is(err, wa.ErrLinkTimeout) {
 		return refuse(CodeLinkTimeout, "end")

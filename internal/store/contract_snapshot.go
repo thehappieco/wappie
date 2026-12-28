@@ -360,7 +360,9 @@ func forEachRow(rows pgx.Rows, fn func(pgx.Rows) error) error {
 // is not active), with the first reason that holds of needs_reauth (logged
 // out), error (banned, or the workspace not active, which the caller names
 // team_closed for a team the platform closed), no_reader (Wappie's own
-// pause of a number nobody can read), quota, by_person (a
+// pause of a number nobody can read), by_person for a recovered number that
+// waits for a place, whether there is one now or not (a recovery's pause goes
+// before quota, and only a person ends it), quota, by_person (a
 // person's or a key's stop), and error for anything else (a move's pause
 // left over, an exclusion's on a live number): a paused number always has
 // a reason, and is never active. A number nobody can read is active until
@@ -375,6 +377,8 @@ func snapshotState(deleted, paused bool, cause, status string, active, quota boo
 		return SnapshotSyncPaused, SnapshotError
 	case paused && cause == PauseForNoReader:
 		return SnapshotSyncPaused, SnapshotNoReader
+	case paused && cause == PauseForNoPlace:
+		return SnapshotSyncPaused, SnapshotByPerson
 	case quota:
 		return SnapshotSyncPaused, SnapshotQuota
 	case !paused:

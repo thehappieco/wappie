@@ -649,7 +649,9 @@ func TestWireV012Vectors(t *testing.T) {
 	}
 
 	// E0 never answers capacity_reached: no source that answers a command
-	// names the code.
+	// names the code, but the resume of a number that waits for a place in
+	// Wappie's own plan (a relink's comes from the relink's own table).
+	named := 0
 	for _, dir := range []string{".", "../numberacts", "../store"} {
 		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
 		if err != nil {
@@ -663,10 +665,15 @@ func TestWireV012Vectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if bytes.Contains(src, []byte("CodeCapacityReached")) || bytes.Contains(src, []byte(`"capacity_reached"`)) {
+			n := bytes.Count(src, []byte("CodeCapacityReached")) + bytes.Count(src, []byte(`"capacity_reached"`))
+			if n > 0 && f != "../store/contract_command_acts.go" {
 				t.Errorf("%s names capacity_reached: E0 never answers it", f)
 			}
+			named += n
 		}
+	}
+	if named != 1 {
+		t.Errorf("capacity_reached is named %d times, want once, in the resume", named)
 	}
 }
 

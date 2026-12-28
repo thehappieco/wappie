@@ -121,6 +121,13 @@ func (w *world) exec(t *testing.T, query string, args ...any) {
 	}
 }
 
+// limit sets the plan's number of places.
+func (w *world) limit(t *testing.T, max int) {
+	t.Helper()
+	w.exec(t, `INSERT INTO workspace_capacity (tenant_id, max_devices) VALUES ($1, $2)
+		ON CONFLICT (tenant_id) DO UPDATE SET max_devices = excluded.max_devices`, w.tenant, max)
+}
+
 // fakePairer is a registry whose pairings a test ends by hand.
 type fakePairer struct {
 	mu       sync.Mutex
@@ -289,6 +296,23 @@ func TestCheckTable(t *testing.T) {
 	if r := code(t, func() error { _, err := svc.Check(ctx, w.tenant, twin); return err }()); r.Code != relink.CodeNumberHeld {
 		t.Fatalf("the account linked as another number = %+v", r)
 	}
+
+	// A recovered number that waits for a place is not linked again until
+	// there is one; any other keeps the place it has over the plan.
+	waiting := w.number(t, "155501000905", "100000000000905")
+	w.limit(t, 0)
+	if _, err := svc.Check(ctx, w.tenant, waiting); err != nil {
+		t.Fatalf("a number that keeps its place, over the plan = %v", err)
+	}
+	w.exec(t, `UPDATE devices SET paused = true, pause_cause = 'no_place' WHERE id = $1`, waiting)
+	if r := code(t, func() error { _, err := svc.Check(ctx, w.tenant, waiting); return err }()); r.Code != relink.CodeCapacityReached ||
+		r.RetryAfter != 0 || r.Message == "" {
+		t.Fatalf("a number with no place = %+v", r)
+	}
+	w.limit(t, 50)
+	if _, err := svc.Check(ctx, w.tenant, waiting); err != nil {
+		t.Fatalf("a waiting number with a place = %v", err)
+	}
 }
 
 type phoneBook struct{ pn, lid types.JID }
@@ -304,7 +328,13 @@ func (b phoneBook) LIDFor(context.Context, types.JID) (types.JID, bool) {
 // a deletion or a storage stop that cancelled it is the reason.
 func TestEndNamesTheCause(t *testing.T) {
 	ctx := context.Background()
+	waits := func(t *testing.T, w *world, device uuid.UUID) {
+		w.limit(t, 1)
+		w.exec(t, `UPDATE devices SET paused = true, pause_cause = 'no_place' WHERE id = $1`, device)
+	}
 	for name, tc := range map[string]struct {
+		// before runs ahead of the Check, change once it pairs.
+		before func(t *testing.T, w *world, device uuid.UUID)
 		change func(t *testing.T, w *world, device uuid.UUID)
 		end    error
 		want   string
@@ -327,7 +357,15 @@ func TestEndNamesTheCause(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, end: wa.ErrLinkFailed, want: relink.CodeStoragePaused},
-		"the attach found it held": {end: wstore.ErrRelinkNumberHeld, want: relink.CodeNumberHeld},
+		// The place of a waiting number went while it paired, and the plan
+		// lowered under a number that waits for none.
+		"the place gone": {before: waits, change: func(t *testing.T, w *world, _ uuid.UUID) { w.limit(t, 0) },
+			end: wa.ErrLinkFailed, want: relink.CodeCapacityReached},
+		"the place gone, the window closed": {before: waits, change: func(t *testing.T, w *world, _ uuid.UUID) { w.limit(t, 0) },
+			end: wa.ErrLinkTimeout, want: relink.CodeCapacityReached},
+		"the attach found no place": {end: wstore.ErrCapacity, want: relink.CodeCapacityReached},
+		"the plan lowered":          {change: func(t *testing.T, w *world, _ uuid.UUID) { w.limit(t, 0) }, end: wa.ErrLinkFailed, want: relink.CodeConnectFailed},
+		"the attach found it held":  {end: wstore.ErrRelinkNumberHeld, want: relink.CodeNumberHeld},
 		// A move another process started as the pairing began: while it
 		// runs, workspace_busy (DS56), never state_changed or item_busy.
 		"a move that still runs": {change: func(t *testing.T, w *world, device uuid.UUID) {
@@ -362,6 +400,9 @@ func TestEndNamesTheCause(t *testing.T) {
 			pairer := &fakePairer{}
 			svc := &relink.Service{Devices: w.devices, Pairer: pairer, Log: slog.New(slog.DiscardHandler)}
 			device := w.number(t, ownPN, ownLID)
+			if tc.before != nil {
+				tc.before(t, w, device)
+			}
 			target, err := svc.Check(ctx, w.tenant, device)
 			if err != nil {
 				t.Fatal(err)

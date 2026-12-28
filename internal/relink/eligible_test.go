@@ -44,6 +44,7 @@ func TestJudgeTable(t *testing.T) {
 		{"no epoch", func(f *relink.Facts) { f.Epoch = 0 }, relink.CodeNoReader, 0},
 		{"nobody holds the key", func(f *relink.Facts) { f.KeyHeld = false }, relink.CodeNoReader, 0},
 		{"the account is another number", func(f *relink.Facts) { f.HeldElsewhere = true }, relink.CodeNumberHeld, 0},
+		{"no place for it", func(f *relink.Facts) { f.NoPlace = true }, relink.CodeCapacityReached, 0},
 		// The order: each check before the next.
 		{"a pairing before a move", func(f *relink.Facts) {
 			f.Pairing, f.PairingSince, f.MoveRunning = true, now, true
@@ -54,6 +55,7 @@ func TestJudgeTable(t *testing.T) {
 		{"a hold before read_only", func(f *relink.Facts) { f.Held, f.LID = true, types.JID{} }, relink.CodeItemBusy, wa.PairWindow},
 		{"read_only before no_reader", func(f *relink.Facts) { f.LID, f.KeyHeld = types.JID{}, false }, relink.CodeReadOnly, 0},
 		{"no_reader before number_held", func(f *relink.Facts) { f.KeyHeld, f.HeldElsewhere = false, true }, relink.CodeNoReader, 0},
+		{"number_held before capacity_reached", func(f *relink.Facts) { f.HeldElsewhere, f.NoPlace = true, true }, relink.CodeNumberHeld, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := pass

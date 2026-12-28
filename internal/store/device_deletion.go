@@ -44,7 +44,8 @@ var (
 	// ErrDeviceBusy is a number whose device lock is held: a client is
 	// still running, or a deletion's logout is in flight.
 	ErrDeviceBusy = errors.New("store: this number is busy; try again in a few seconds")
-	// ErrCapacity is a workspace with no free slot for a recovered number.
+	// ErrCapacity is a resume or a relink of a recovered number that waits
+	// for a place in the plan (PauseForNoPlace).
 	ErrCapacity = errors.New("store: workspace device capacity reached")
 	// ErrIdentityInUse is a recovery of a number whose phone was linked
 	// again, as another number, while it was excluded.
@@ -976,14 +977,26 @@ type RecoveryState struct {
 	StatusReason string
 	// LoggedOut is a number WhatsApp logged out: read-only once recovered.
 	LoggedOut bool
-	// CanResume is a status that can sync again with a session to do it.
+	// CanResume is a status that can sync again with a session to do it, and
+	// a place for it.
 	CanResume bool
 	// KeyHolders counts who can still open its current archive.
 	KeyHolders int
+	// Place of a live number is Device.Place. Of a deleted one it is
+	// PlaceWaiting when the next number to come back finds no place, else
+	// empty.
+	Place string
+}
+
+// setPlace sets the place, once deleted numbers are hidden again. A number
+// that waits for one cannot be resumed.
+func (r *RecoveryState) setPlace(place string) {
+	r.Place = place
+	r.CanResume = r.CanResume && place != PlaceWaiting
 }
 
 // recoveryStateTx fills a number's recovery state. sessionPresent is whether
-// a session it could sync with is left.
+// a session it could sync with is left. Its place is setPlace's.
 func recoveryStateTx(ctx context.Context, tx pgx.Tx, device uuid.UUID, status wa.Status, reason string, sessionPresent bool) (RecoveryState, error) {
 	out := RecoveryState{Status: status, StatusReason: reason, LoggedOut: status == wa.StatusLoggedOut}
 	out.CanResume = !status.Terminal() && sessionPresent
@@ -993,14 +1006,15 @@ func recoveryStateTx(ctx context.Context, tx pgx.Tx, device uuid.UUID, status wa
 }
 
 // ListDeleted is the workspace's excluded numbers, for an owner, newest
-// deletion first.
+// deletion first. Each one's Place is asked as if it were the next to come
+// back.
 func (d *Devices) ListDeleted(ctx context.Context, tenant, actor uuid.UUID) ([]DeletedNumber, error) {
 	out := []DeletedNumber{}
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
 		if err := ownerNowTx(ctx, tx, tenant, actor); err != nil {
 			return err
 		}
-		return withQuarantine(ctx, tx, func() error {
+		if err := withQuarantine(ctx, tx, func() error {
 			rows, err := tx.Query(ctx, `SELECT d.id, d.label, d.push_name, coalesce(d.pn, ''), d.deleted_at,
 				coalesce(nullif(u.name, ''), u.email, h.email, ''), `+purgeShownSQL("d")+`,
 				d.purge_started_at IS NULL AND d.purge_after > clock_timestamp() AND NOT `+closingOpenSQL("d.tenant_id")+`, `+purgingSQL("d")+`,
@@ -1048,7 +1062,14 @@ func (d *Devices) ListDeleted(ctx context.Context, tenant, actor uuid.UUID) ([]D
 				out = append(out, n.DeletedNumber)
 			}
 			return nil
-		})
+		}); err != nil || len(out) == 0 {
+			return err
+		}
+		place, _, _, err := nextPlaceTx(ctx, tx, tenant)
+		for i := range out {
+			out[i].setPlace(place)
+		}
+		return err
 	})
 	return out, err
 }
@@ -1133,14 +1154,15 @@ func recoveryOthersTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid
 // number: the people whose grants and permissions come back (D10, the owner
 // left out), the standing service accounts that read it again, everyone
 // else who sends through it or manages it again, and the keys for every
-// number that reach it again. It changes nothing.
+// number that reach it again; and whether there is a place for it. It changes
+// nothing.
 func (d *Devices) RecoverCheck(ctx context.Context, tenant, actor, device uuid.UUID) (RecoveryCheck, error) {
 	var out RecoveryCheck
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
 		if err := ownerNowTx(ctx, tx, tenant, actor); err != nil {
 			return err
 		}
-		return withQuarantine(ctx, tx, func() error {
+		if err := withQuarantine(ctx, tx, func() error {
 			var status wa.Status
 			var reason string
 			var jid *string
@@ -1181,7 +1203,12 @@ func (d *Devices) RecoverCheck(ctx context.Context, tenant, actor, device uuid.U
 			}
 			out.RecoveryState, err = recoveryStateTx(ctx, tx, device, status, reason, present)
 			return err
-		})
+		}); err != nil {
+			return err
+		}
+		place, _, _, err := nextPlaceTx(ctx, tx, tenant)
+		out.setPlace(place)
+		return err
 	})
 	return out, err
 }
@@ -1198,11 +1225,12 @@ type Recovered struct {
 // with that id answers Already, so a retry whose reply was lost is never
 // refused; the window, closed past purge_after, once a purge started or
 // while the closing of the account is open; the
-// device lock, held by a running client or a deletion's logout; the plan's
-// capacity, counted with the number still hidden, as check_device_capacity
-// counts it; the row un-deleted, with the status RecordUnlink left and its
-// pause now the owner's (pause_cause person), which only an explicit resume
-// ends; its deletion notices gone; everyone else's access bumped, so their
+// device lock, held by a running client or a deletion's logout; the row
+// un-deleted, with the status RecordUnlink left and its pause now the
+// owner's (pause_cause person), which only an explicit resume ends, or with
+// no free place in the plan, counted with the number still hidden, as
+// check_device_capacity counts it, a wait for one (PauseForNoPlace: the
+// recovery is never refused for it); its deletion notices gone; everyone else's access bumped, so their
 // consoles list it again; and the recovered event. What does not come back: the
 // assistant connections, the number's place in restricted keys, and anything
 // of a person who left or was disabled meanwhile.
@@ -1221,13 +1249,15 @@ func (d *Devices) Recover(ctx context.Context, tenant, actor, device uuid.UUID) 
 
 // takeBackTx is Recover's transaction after its owner check, with the
 // workspace's row locked. The end of a closing takes back what the closing
-// deleted, so its window and a full plan do not stop it: only a purge that
-// started does.
+// deleted, so its window does not stop it, only a purge that started does,
+// and a full plan leaves the number a person's pause, as it left it before:
+// it held its place until the closing.
 func takeBackTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, by numberActor) (Recovered, error) {
 	var out Recovered
 	var deletedAt time.Time
 	var leftJID *string
 	var leftReg *int64
+	var was string
 	if err := withQuarantine(ctx, tx, func() error {
 		var live bool
 		var status wa.Status
@@ -1236,8 +1266,8 @@ func takeBackTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, by num
 		var closed bool
 		err := tx.QueryRow(ctx, `SELECT deleted_at IS NULL, deleted_at, status, status_reason, coalesce(pn, ''),
 			coalesce(purge_started_at IS NOT NULL OR $2 AND (purge_after <= clock_timestamp() OR `+closingOpenSQL("devices.tenant_id")+`), false),
-			wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint
-			FROM devices WHERE id = $1 FOR UPDATE`, device, by.user != nil).Scan(&live, &stamp, &status, &reason, &pn, &closed, &leftJID, &leftReg)
+			wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint, coalesce(pause_cause, '')
+			FROM devices WHERE id = $1 FOR UPDATE`, device, by.user != nil).Scan(&live, &stamp, &status, &reason, &pn, &closed, &leftJID, &leftReg, &was)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -1265,27 +1295,36 @@ func takeBackTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, by num
 		}
 		deletedAt = *stamp
 		return nil
-	}); err != nil || out.Already {
+	}); err != nil {
+		return out, err
+	}
+	if out.Already {
+		if was != PauseForNoPlace {
+			return out, nil
+		}
+		places, err := placesTx(ctx, tx, tenant)
+		out.setPlace(places[device])
 		return out, err
 	}
 
-	// Capacity with the number still hidden, so it counts as the slot it
+	// The places with the number still hidden, so it counts as the one it
 	// would take back. A workspace with no capacity row has no limit.
-	var capacity *int64
-	var used int64
-	if err := tx.QueryRow(ctx, `SELECT (SELECT max_devices FROM workspace_capacity WHERE tenant_id = $1), workspace_device_usage($1)`,
-		tenant).Scan(&capacity, &used); err != nil {
+	place, used, capacity, err := nextPlaceTx(ctx, tx, tenant)
+	if err != nil {
 		return out, err
 	}
-	if capacity != nil && used >= *capacity {
-		if by.user != nil {
-			return out, ErrCapacity
-		}
+	cause := PauseByPerson
+	switch {
+	case place != PlaceWaiting:
+	case by.user != nil:
+		cause = PauseForNoPlace
+	default:
+		place = ""
 		obs.LoggerFrom(ctx).Warn("a closing that ended brings a number back over its workspace's capacity",
 			"workspace", tenant, "device", device, "numbers", used, "capacity", *capacity)
 	}
 
-	err := withQuarantine(ctx, tx, func() error {
+	err = withQuarantine(ctx, tx, func() error {
 		// A fingerprinted session that is gone was logged out, and only
 		// its record is missing (a logout that ended between its answer
 		// and RecordUnlink): the device lock is ours, so no logout is
@@ -1302,11 +1341,11 @@ func takeBackTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, by num
 		var status wa.Status
 		var reason, pn, name string
 		err := tx.QueryRow(ctx, `UPDATE devices SET deleted_at = NULL, deleted_by = NULL, purge_after = NULL, wa_leftover = NULL,
-			pause_cause = 'person',
+			pause_cause = $4,
 			status = CASE WHEN $3 AND status <> 'banned' THEN 'logged_out' ELSE status END,
 			status_reason = CASE WHEN $3 THEN '`+reasonUnlinkedWhenGone+`' ELSE status_reason END
 			WHERE id = $1 AND deleted_at = $2 RETURNING status, status_reason, coalesce(pn, ''), label`,
-			device, deletedAt, gone).Scan(&status, &reason, &pn, &name)
+			device, deletedAt, gone, cause).Scan(&status, &reason, &pn, &name)
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			return ErrIdentityInUse
@@ -1367,5 +1406,6 @@ func takeBackTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, by num
 		}
 		return recoveryCodesTx(ctx, tx, tenant, at, by.user)
 	})
+	out.setPlace(place)
 	return out, err
 }

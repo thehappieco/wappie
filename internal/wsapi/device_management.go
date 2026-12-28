@@ -93,6 +93,9 @@ func (s *session) handleDeviceStart(ctx context.Context, f Frame) {
 		if err = s.srv.cfg.Devices.SetPaused(ctx, tenant, ref.DeviceID, false); errors.Is(err, store.ErrNoReader) {
 			s.replyError(f.ReqID, ErrCodeConflict, "nobody holds this number's key, so it cannot be resumed; give a person access first")
 			return
+		} else if errors.Is(err, store.ErrCapacity) {
+			s.replyError(f.ReqID, ErrCodeCapacityReached, "the plan has no free place for this number to sync; delete another number or change the plan")
+			return
 		} else if err != nil {
 			s.replyError(f.ReqID, ErrCodeInternal, "could not resume the device")
 			return

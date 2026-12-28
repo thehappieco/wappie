@@ -339,6 +339,9 @@
           "paused": {
             "type": "boolean"
           },
+          "place": {
+            "type": "string"
+          },
           "pn": {
             "type": "string"
           },

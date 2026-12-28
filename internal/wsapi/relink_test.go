@@ -11,10 +11,12 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"go.mau.fi/whatsmeow/types"
 
 	"whatserver2/internal/crypto/seal"
 	"whatserver2/internal/migrate"
+	"whatserver2/internal/pg"
 	"whatserver2/internal/pgtest"
 	"whatserver2/internal/relink"
 	"whatserver2/internal/store"
@@ -351,5 +353,50 @@ func TestRelinkDuringAMove(t *testing.T) {
 		close(p.events)
 	case <-time.After(10 * time.Second):
 		t.Fatal("a relink after the move did not start")
+	}
+}
+
+// A recovered number that waits for a place is not linked again over the
+// socket while there is none, and pairs nothing; any other logged-out number
+// is, over the plan too.
+func TestRelinkWithNoPlace(t *testing.T) {
+	ctx := context.Background()
+	c := newRelinkConsole(t)
+	token := c.account(t, "owner@acme.test", "owner")
+	owner, err := c.users.Session(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := c.loggedOut(t, owner.UserID)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if err := pg.InTenantTx(ctx, c.pool, c.tenant.String(), func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, query, args...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO workspace_capacity (tenant_id, max_devices) VALUES ($1, 0)`, c.tenant)
+	exec(`UPDATE devices SET paused = true, pause_cause = 'no_place' WHERE id = $1`, device)
+	e := wantError(t, ask(t, c.console, wsapi.Hello{Session: token}, wsapi.TypePair, relinkOf(device)), wsapi.ErrCodeCapacityReached)
+	if e.Message == "" || e.RetryAfter != 0 {
+		t.Fatalf("the refusal: %+v", e)
+	}
+	select {
+	case <-c.pairer.started:
+		t.Fatal("a number with no place pairs")
+	default:
+	}
+	exec(`UPDATE devices SET pause_cause = 'person' WHERE id = $1`, device)
+	conn := c.open(t, wsapi.Hello{Session: token})
+	send(t, conn, wsapi.TypePair, relinkOf(device))
+	select {
+	case p := <-c.pairer.started:
+		p.events <- wa.PairEvent{Kind: wa.PairEventError, Err: wa.ErrLinkFailed}
+		close(p.events)
+		wantError(t, read(t, conn), wsapi.ErrCodeConnectFailed)
+	case <-time.After(20 * time.Second):
+		t.Fatal("a number that waits for nothing does not pair over the plan")
 	}
 }
