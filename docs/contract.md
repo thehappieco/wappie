@@ -911,7 +911,8 @@ these, after leaving out the rows the snapshot calls `deleted`:
    (nobody holds its key, half an identity, its account linked as another
    number, a pairing or a move that runs) in a full workspace. So does a
    waiting number that has a place by now and is held back by one of those.
-   The reason itself is on Wappie's pages.
+   The reason itself is on Wappie's pages, from `device.info`'s
+   [`relink`](devices.md#linking-a-number-again).
 
 Once there is a place, `can_resume` (or `can_relink`) turns `true` within the
 cadence below, and the snapshot stays as it was until a person resumes the

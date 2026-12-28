@@ -178,54 +178,67 @@ func (s *Service) log() *slog.Logger {
 // live row is store.ErrNotFound, the caller's not_found. A refusal is a
 // *Refusal.
 func (s *Service) Check(ctx context.Context, tenant, device uuid.UUID) (Target, error) {
-	row, err := s.Devices.RelinkRow(ctx, tenant, device)
+	t, r, err := s.judge(ctx, tenant, device, func(id string) bool {
+		// A number logged out while this process held it keeps a stopped
+		// entry and its lock until something releases them. Any other hold
+		// of a logged-out number (a deletion's logout, a start) is busy.
+		return s.Pairer.Holds(id) && !s.Pairer.ReleaseStale(ctx, id)
+	})
 	if err != nil {
 		return Target{}, err
+	}
+	if r != nil {
+		s.logRefused(t, Actor{}, r)
+		return Target{}, r
+	}
+	return t, nil
+}
+
+// Look is Check's answer to somebody who only asks: the refusal a relink of
+// the number would meet now, nil for none. It reads and nothing else: it
+// starts nothing, releases no hold and logs no refusal. So a hold of the
+// process reads as passing, as in the numbers section's can_relink (Facts),
+// and the two agree. A number with no live row is store.ErrNotFound.
+func (s *Service) Look(ctx context.Context, tenant, device uuid.UUID) (*Refusal, error) {
+	_, r, err := s.judge(ctx, tenant, device, func(string) bool { return false })
+	return r, err
+}
+
+// judge is Judge's answer on a number, its facts read in the table's order.
+// A read that a check before it refuses is never made, held's among them:
+// it is asked only of a logged-out number nothing pairs, in a workspace no
+// move holds. A fact not read yet is the passing one, so a refusal at a
+// stage is the whole table's.
+func (s *Service) judge(ctx context.Context, tenant, device uuid.UUID, held func(id string) bool) (Target, *Refusal, error) {
+	row, err := s.Devices.RelinkRow(ctx, tenant, device)
+	if err != nil {
+		return Target{}, nil, err
 	}
 	id := device.String()
 	t := Target{Tenant: tenant, Device: device, Seen: store.RelinkSeen{PauseSeq: row.PauseSeq},
 		Paused: row.Paused, ReceiptMode: row.ReceiptMode}
-	refused := func(r *Refusal) (Target, error) {
-		s.logRefused(t, Actor{}, r)
-		return Target{}, r
-	}
-
-	// Judge's table, its facts read in its order: a stale hold is
-	// released only for a logged-out number nothing pairs and in a
-	// workspace no move holds, and a
-	// read a check before it refuses is never made. A fact not read yet is
-	// the passing one, so a refusal at a stage is the whole table's.
 	f := Facts{Status: row.Status, MoveRunning: row.MoveRunning, Epoch: row.Epoch, KeyHeld: true}
 	f.PairingSince, f.Pairing = s.Pairer.PairingSince(id)
 	if r := judgeEntry(f); r != nil {
-		return refused(r)
+		return t, r, nil
 	}
-	// A number logged out while this process held it keeps a stopped
-	// entry and its lock until something releases them. Any other hold of
-	// a logged-out number (a deletion's logout, a start) is busy.
-	f.Held = s.Pairer.Holds(id) && !s.Pairer.ReleaseStale(ctx, id)
+	f.Held = held(id)
 	f.PN, f.LID, t.FromMap = FillIdentity(ctx, s.LIDs, row.Identity.PN, row.Identity.LID)
 	if r := Judge(f); r != nil {
-		return refused(r)
+		return t, r, nil
 	}
 	t.Expect = wa.Identity{PN: f.PN, LID: f.LID}
-
-	held, err := s.Devices.KeyHeld(ctx, tenant, device)
-	if err != nil {
-		return Target{}, err
+	if f.KeyHeld, err = s.Devices.KeyHeld(ctx, tenant, device); err != nil {
+		return Target{}, nil, err
 	}
-	if f.KeyHeld = held; !held {
-		return refused(Judge(f))
-	}
-	elsewhere, err := s.Devices.HeldElsewhere(ctx, tenant, device, t.Expect)
-	if err != nil {
-		return Target{}, err
-	}
-	f.HeldElsewhere, f.NoPlace = elsewhere, row.NoPlace
 	if r := Judge(f); r != nil {
-		return refused(r)
+		return t, r, nil
 	}
-	return t, nil
+	if f.HeldElsewhere, err = s.Devices.HeldElsewhere(ctx, tenant, device, t.Expect); err != nil {
+		return Target{}, nil, err
+	}
+	f.NoPlace = row.NoPlace
+	return t, Judge(f), nil
 }
 
 // Session is a relink in progress.

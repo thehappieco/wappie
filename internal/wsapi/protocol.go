@@ -375,6 +375,26 @@ type DeviceDetail struct {
 	// Epoch is the archive key generation this device seals under. Zero means
 	// it has no key, which stops ingest rather than storing plaintext.
 	Epoch int `json:"epoch"`
+	// Relink is whether a logged-out number may be linked again now, and
+	// why not, to an owner or an admin (device.info and device.rename).
+	// Absent for anyone else, for a number that is not logged out, and when
+	// the server cannot say.
+	Relink *RelinkLook `json:"relink,omitempty"`
+}
+
+// RelinkLook is what a relink of the number would answer now, by the
+// relink's own checks of the number (relink.Judge; the contract's
+// can_relink). A read: the relink judges again. What it cannot see, only the
+// relink answers: storage_paused, memberships_unconfirmed, and a hold of the
+// number that is not a pairing (item_busy).
+type RelinkLook struct {
+	// Code is why it may not be: item_busy, workspace_busy, read_only,
+	// no_reader, number_held or capacity_reached. Always sent, "" when it
+	// may be.
+	Code string `json:"code"`
+	// RetryAfter is the seconds to wait, only with item_busy and
+	// workspace_busy, which pass by themselves.
+	RetryAfter int `json:"retry_after,omitempty"`
 }
 
 // DeleteRequest asks for a number to be deleted (decision 0038): an owner's

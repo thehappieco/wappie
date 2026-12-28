@@ -3,6 +3,7 @@ package membership
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	kc "github.com/thehappieco/kit/contract"
 	"github.com/thehappieco/kit/contract/contracttest"
+	"go.mau.fi/whatsmeow/types"
 
 	"whatserver2/internal/membership/membershiptest"
 	"whatserver2/internal/relink"
@@ -284,5 +286,91 @@ func TestCapacityReachedIsTheKits(t *testing.T) {
 			StateSeq: &seq, At: time.Now()}); why != "" {
 			t.Errorf("%s: %s", kind, why)
 		}
+	}
+}
+
+// TestLookAgreesWithCanRelink: what a number's detail says of its relink
+// (relink.Service.Look) is what the section's can_relink says, over every
+// status, identity, key and pause cause, a twin, a number that pairs, one the
+// process holds, a move that runs and a half the map fills.
+func TestLookAgreesWithCanRelink(t *testing.T) {
+	w := newSnapshotWorld(t)
+	p := newScriptPairer()
+	book := &learningBook{}
+	svc := &relink.Service{Devices: store.NewDevices(w.pool), Pairer: p, LIDs: book, Log: slog.New(slog.DiscardHandler)}
+	n := 0
+	number := func(status, identity, cause string, held bool) uuid.UUID {
+		t.Helper()
+		n++
+		readers := []uuid.UUID{w.owner}
+		if !held {
+			readers = nil
+		}
+		id, _ := w.loggedOut(t, w.team, "Loja", n, readers...)
+		w.inWorkspace(t, w.team, func(tx pgx.Tx) error {
+			_, err := tx.Exec(context.Background(), `UPDATE devices SET status = $2, paused = $3 <> '', pause_cause = nullif($3, ''),
+				lid = CASE WHEN $4 = 'both' THEN lid END, pn = CASE WHEN $4 <> 'none' THEN pn END WHERE id = $1`, id, status, cause, identity)
+			return err
+		})
+		return id
+	}
+	for _, status := range []string{"online", "logged_out", "banned"} {
+		for _, identity := range []string{"none", "phone", "both"} {
+			for _, cause := range []string{"", store.PauseByPerson, store.PauseForNoReader, store.PauseForNoPlace} {
+				for _, held := range []bool{false, true} {
+					number(status, identity, cause, held)
+				}
+			}
+		}
+	}
+	twin := number("logged_out", "both", "", true)
+	w.inWorkspace(t, w.team, func(tx pgx.Tx) error {
+		_, err := tx.Exec(context.Background(), `INSERT INTO devices (tenant_id, label, pn, status) SELECT tenant_id, 'Loja', replace(pn, ':3@', ':7@'), 'offline' FROM devices WHERE id = $1`, twin)
+		return err
+	})
+	p.since[number("logged_out", "both", "", true).String()] = time.Now()
+	p.held[number("logged_out", "both", "", true).String()] = true
+
+	codes := map[string]bool{}
+	agree := func(name string) {
+		t.Helper()
+		read := w.numbersOf(t, w.team)
+		fillIdentities(context.Background(), &read, book)
+		yes := 0
+		for _, item := range read.Items {
+			row := numberRow(item, read.Items, p)
+			r, err := svc.Look(context.Background(), w.team, item.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (r == nil) != *row.CanRelink {
+				t.Errorf("%s, %+v: can_relink %v, the look %+v", name, item, *row.CanRelink, r)
+			}
+			if r == nil {
+				yes++
+			} else {
+				codes[r.Code] = true
+			}
+		}
+		if want := name != "a move runs"; len(read.Items) < n || (yes > 0) != want {
+			t.Fatalf("%s: %d of %d may be linked again", name, yes, len(read.Items))
+		}
+	}
+	w.limit(t, w.team, 0)
+	agree("no place")
+	w.limit(t, w.team, 500)
+	agree("a place for all")
+	book.learn(types.JID{User: "100000000099999", Server: types.HiddenUserServer})
+	agree("the map fills a half")
+	release, err := svc.Devices.HoldMove(context.Background(), w.team, uuid.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	agree("a move runs")
+	want := []string{relink.CodeCapacityReached, relink.CodeItemBusy, relink.CodeNoReader, relink.CodeNumberHeld, relink.CodeReadOnly,
+		relink.CodeStateChanged, relink.CodeWorkspaceBusy}
+	if got := slices.Sorted(maps.Keys(codes)); !slices.Equal(got, want) {
+		t.Errorf("the looks answered %q, want every one of %q", got, want)
 	}
 }

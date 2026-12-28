@@ -3897,5 +3897,12 @@ had.
 certain only while the session is left ([a number that waits for a
 place](contract.md#a-number-that-waits-for-a-place)).
 
+*The reason is one read away.* The platform sends an owner or an admin of a
+logged-out number to Wappie's page for it, and `device.info` says it there
+([`relink`](devices.md#linking-a-number-again)): what the relink's checks
+answer now, with no recent sign-in, no pairing and no hold released. The page
+does not work it out from what else it reads: only the core knows a half of an
+identity it can fill, or whose key counts.
+
 Tests: `places_test.go` in `internal/store`, `no_place_test.go` in
 `internal/membership`, `internal/migrate` and `cmd/whatserverd`.

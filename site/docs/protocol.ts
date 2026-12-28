@@ -213,6 +213,15 @@ export interface DeviceDetail {
   stats: DeviceStat
   readers: KeyHolder[]
   epoch: number
+  /**
+   * Whether a logged-out number may be linked again now, to an owner or an
+   * admin: code '' when it may, else why not, with the seconds to wait for
+   * item_busy and workspace_busy. Absent otherwise.
+   */
+  relink?: {
+    code: '' | 'item_busy' | 'workspace_busy' | 'read_only' | 'no_reader' | 'number_held' | 'capacity_reached'
+    retry_after?: number
+  }
 }
 
 /**

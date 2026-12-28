@@ -12,8 +12,8 @@ import (
 // Facts are what a relink's checks before any QR judge a number on: its
 // row, what the process sees of it, and the reads of its key and its
 // account. Check reads them, with the side effect of releasing a stale
-// hold; the numbers section reads them with none (its can_relink), so the
-// two give one answer from one table (Judge).
+// hold; Look (a number's detail) and the numbers section (its can_relink)
+// read them with none, so all give one answer from one table (Judge).
 type Facts struct {
 	Status wa.Status
 	// MoveRunning: a move out of the number's workspace runs now

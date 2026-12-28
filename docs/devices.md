@@ -109,6 +109,27 @@ this order:
 - `capacity_reached`: the number [waits for a
   place](#a-number-that-waits-for-a-place) in the plan, and there is none.
 
+**Before anybody asks for a QR**, `device.info` says whether a logged-out
+number may be linked again now, in the detail's `relink`:
+
+```json
+{ "relink": { "code": "item_busy", "retry_after": 42 } }
+```
+
+`code` is always there: `""` when it may, else one of `item_busy`,
+`workspace_busy`, `read_only`, `no_reader`, `number_held` and
+`capacity_reached`, the first that holds in the order above. `retry_after`
+comes only with the two that pass by themselves. Only a signed-in owner or
+admin gets it, with no recent sign-in asked; it is absent for anyone else, for
+a number that is not logged out, and when the server cannot say.
+`device.rename` answers the same detail.
+
+It comes from the relink's own checks (`relink.Judge`), and agrees with the
+contract's [`can_relink`](contract.md). Asking changes nothing: it starts no
+pairing and releases no hold, so a hold that is not a pairing reads as
+passing. The relink checks again. Only the relink answers `storage_paused`,
+`memberships_unconfirmed` and an `item_busy` for such a hold.
+
 After the QR: `other_account` (the scan came from another WhatsApp account,
 or from the number's own account under another phone number; nothing was
 stored), `link_timeout` (WhatsApp's window, about 160 seconds from the first QR,

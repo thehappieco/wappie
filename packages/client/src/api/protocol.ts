@@ -309,6 +309,25 @@ export interface DeviceDetail {
   stats: DeviceStat
   readers: KeyHolder[]
   epoch: number
+  /**
+   * Whether a logged-out number may be linked again now, and why not, to an
+   * owner or an admin (device.info and device.rename). Absent for anyone
+   * else, for a number that is not logged out, and when the server does not
+   * say, as an older one.
+   */
+  relink?: RelinkLook
+}
+
+/**
+ * RelinkLook is what a relink of the number would answer now. The relink
+ * judges again, and only it answers storage_paused, memberships_unconfirmed
+ * and a hold of the number that is not a pairing.
+ */
+export interface RelinkLook {
+  /** Why it may not be linked again; '' when it may. */
+  code: '' | 'item_busy' | 'workspace_busy' | 'read_only' | 'no_reader' | 'number_held' | 'capacity_reached'
+  /** The seconds to wait, only with item_busy and workspace_busy. */
+  retry_after?: number
 }
 
 /**
