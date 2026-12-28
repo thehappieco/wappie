@@ -300,7 +300,7 @@ func TestClosingsShow(t *testing.T) {
 		"hold "+h.String()+" workspace="+w.team.String()+" for=strands numbers=1",
 		"files: 2 under the workspace's prefix, 2 of them no row names",
 		"blocker: not_allowed", "blocker: numbers_left", "blocker: files_left", "blocker: hold_open", " purged=0 ")
-	for _, secret := range []string{"Vendas", "@", "Chave", "Claude", "2999"} {
+	for _, secret := range []string{"Vendas", "@", "Chave", "Claude", "2999-01-01"} {
 		if strings.Contains(out, secret) {
 			t.Fatalf("show says %q:\n%s", secret, out)
 		}

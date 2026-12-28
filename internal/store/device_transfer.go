@@ -231,17 +231,19 @@ func (d *Devices) PauseForMove(ctx context.Context, tenant, device uuid.UUID) (M
 // UndoMovePause takes back a transfer's own pause after a move that did not
 // happen, unless the number was paused again since: a person's or a key's
 // stop (which finds it paused and makes the pause a person's) or another of
-// Wappie's own pauses then stands, and so does a resume. It reports whether
-// it unpaused the number, and ErrNotFound when the number is no longer in
-// the workspace (the move committed and only its answer was lost, or it was
-// deleted).
+// Wappie's own pauses then stands, and so does a resume. So does the pause a
+// recovery left, which counts nothing in pause_seq: the cause tells it. It
+// reports whether it unpaused the number, and ErrNotFound when the number is
+// no longer in the workspace (the move committed and only its answer was
+// lost, or it was deleted).
 func (d *Devices) UndoMovePause(ctx context.Context, tenant, device uuid.UUID, p MovePause) (bool, error) {
 	if !p.Changed {
 		return false, nil
 	}
 	var undone bool
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE devices SET paused = false, pause_cause = NULL WHERE id = $1 AND paused AND pause_seq = $2`, device, p.Seq)
+		tag, err := tx.Exec(ctx, `UPDATE devices SET paused = false, pause_cause = NULL
+			WHERE id = $1 AND paused AND pause_cause = 'move' AND pause_seq = $2`, device, p.Seq)
 		if err != nil {
 			return err
 		}
