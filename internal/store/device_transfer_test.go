@@ -132,11 +132,12 @@ func TestMovePersonalPreservesArchiveAndRevokesSourceAccess(t *testing.T) {
 }
 
 // A number WhatsApp logged out stays logged out in Personal: its phone can be
-// linked again there at once, without a resume that can only fail.
+// linked again there at once, without a resume that can only fail. A banned one
+// kept its session, so it arrives offline, to be resumed once the ban lifts.
 func TestMovePersonalKeepsALoggedOutNumberLoggedOut(t *testing.T) {
 	for _, tc := range []struct{ status, reason, wantStatus, wantReason string }{
 		{"logged_out", "logged out from the phone", "logged_out", "logged out from the phone"},
-		{"banned", "banned by WhatsApp", "banned", "banned by WhatsApp"},
+		{"banned", "banned by WhatsApp", "offline", "moved to Personal"},
 		{"online", "", "offline", "moved to Personal"},
 	} {
 		t.Run(tc.status, func(t *testing.T) {
