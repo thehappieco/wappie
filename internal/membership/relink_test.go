@@ -970,9 +970,10 @@ func TestRelinkFirstQRAfterInProgress(t *testing.T) {
 }
 
 // TestRelinkPumpRechecks: a change no process's cancel reached (a stop
-// another process ran, a storage stop) ends the pairing at the next QR,
-// which is never sent, and the end names it: state_changed for a pause,
-// storage_paused for the storage.
+// another process ran, a storage stop, a plan lowered under a number that
+// waited for a place) ends the pairing at the next QR, which is never sent,
+// and the end names it: state_changed for a pause, storage_paused for the
+// storage, capacity_reached for the place.
 func TestRelinkPumpRechecks(t *testing.T) {
 	w := newEventWorld(t)
 	ctx := context.Background()
@@ -982,20 +983,29 @@ func TestRelinkPumpRechecks(t *testing.T) {
 	run(t, w.settingsLeader(w.members, logs, rig.cfg))
 	for i, c := range []struct {
 		what   string
+		before func(device uuid.UUID)
 		change func(device uuid.UUID)
 		undo   func()
 		code   string
 	}{
-		{"a pause no cancel reached", func(device uuid.UUID) {
+		{"a pause no cancel reached", nil, func(device uuid.UUID) {
 			if _, err := store.NewDevices(w.pool).Pause(ctx, w.team, device, store.PauseActor{User: w.owner}); err != nil {
 				t.Fatal(err)
 			}
 		}, nil, kc.CodeStateChanged},
-		{"the storage stopped", func(uuid.UUID) {
+		{"the storage stopped", nil, func(uuid.UUID) {
 			w.exec(ctx, t, `UPDATE tenants SET storage_paused_at = clock_timestamp() WHERE id = $1`, w.team)
 		}, func() { w.exec(ctx, t, `UPDATE tenants SET storage_paused_at = NULL WHERE id = $1`, w.team) }, kc.CodeStoragePaused},
+		{"the place gone", func(device uuid.UUID) {
+			w.recoveredWithNoPlace(t, w.team, w.owner, device, 0)
+			w.canRelinkSent(t, w.team, device, false)
+			w.limit(t, w.team, 50)
+		}, func(uuid.UUID) { w.limit(t, w.team, 0) }, nil, kc.CodeCapacityReached},
 	} {
 		device, _ := w.loggedOut(t, w.team, "Loja", 80+i, w.owner)
+		if c.before != nil {
+			c.before(device)
+		}
 		w.canRelinkSent(t, w.team, device, true)
 		id := w.issueRelink(t, w.team, device, w.sub)
 		sp := rig.p.next(t)
