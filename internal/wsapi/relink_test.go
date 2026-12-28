@@ -14,6 +14,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.mau.fi/whatsmeow/types"
 
 	"whatserver2/internal/crypto/seal"
@@ -93,6 +94,13 @@ func (w lockedWriter) Write(p []byte) (int, error) {
 
 func newRelinkConsole(t *testing.T) *relinkConsole {
 	t.Helper()
+	return newRelinkConsoleOver(t, nil)
+}
+
+// newRelinkConsoleOver is newRelinkConsole with the relink service reading
+// its numbers from over, the server's own when nil.
+func newRelinkConsoleOver(t *testing.T, over *store.Devices) *relinkConsole {
+	t.Helper()
 	pool := pgtest.Fresh(t, migrate.Run)
 	ctx := context.Background()
 	var tenantID string
@@ -105,12 +113,15 @@ func newRelinkConsole(t *testing.T) *relinkConsole {
 		t.Fatal(err)
 	}
 	users, devices := store.NewUsers(pool), store.NewDevices(pool)
+	if over == nil {
+		over = devices
+	}
 	rc := &relinkConsole{pairer: &scriptedPairer{started: make(chan *scriptedPairing, 4)}, log: &strings.Builder{}, logMu: &sync.Mutex{}}
 	lg := slog.New(slog.NewTextHandler(lockedWriter{rc.logMu, rc.log}, nil))
 	srv := httptest.NewServer(wsapi.NewServer(wsapi.Config{
 		Keys: keys, Sessions: users, Accounts: users,
 		Devices: devices, Messages: store.NewMessages(pool), Keys2: store.NewKeys(pool), Storage: store.NewStorage(pool),
-		Relink: &relink.Service{Devices: devices, Pairer: rc.pairer, Log: lg},
+		Relink: &relink.Service{Devices: over, Pairer: rc.pairer, Log: lg},
 		Log:    lg,
 	}))
 	t.Cleanup(srv.Close)
@@ -666,5 +677,59 @@ func TestDeviceInfoRelinkOnlyReads(t *testing.T) {
 	defer c.logMu.Unlock()
 	if strings.Contains(c.log.String(), "relink refused") {
 		t.Fatalf("asking logged a refusal: %s", c.log.String())
+	}
+}
+
+// When the server cannot tell, the detail says nothing of the relink, never
+// that the number may be linked, and the rest of it is answered: the read
+// fails (with a warning in the log), or the number is gone or linked again
+// since the detail read its row.
+func TestDeviceInfoRelinkCannotTell(t *testing.T) {
+	const warning = "could not tell whether a number may be linked again"
+	for _, tc := range []struct {
+		name string
+		// later is what the relink's own read finds, in a database of its own.
+		later func(t *testing.T, pool *pgxpool.Pool, tenant uuid.UUID, device string)
+		warns bool
+	}{
+		{"the read fails", func(_ *testing.T, pool *pgxpool.Pool, _ uuid.UUID, _ string) { pool.Close() }, true},
+		{"the number is gone", func(*testing.T, *pgxpool.Pool, uuid.UUID, string) {}, false},
+		{"the number is linked again", func(t *testing.T, pool *pgxpool.Pool, tenant uuid.UUID, device string) {
+			ctx := context.Background()
+			if _, err := pool.Exec(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'acme')`, tenant); err != nil {
+				t.Fatal(err)
+			}
+			if err := pg.InTenantTx(ctx, pool, tenant.String(), func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `INSERT INTO devices (id, tenant_id, label, status) VALUES ($1, $2, 'Loja', 'online')`, device, tenant)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := pgtest.Fresh(t, migrate.Run)
+			c := newRelinkConsoleOver(t, store.NewDevices(pool))
+			token := c.account(t, "owner@acme.test", "owner")
+			owner, err := c.users.Session(context.Background(), token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			device := c.loggedOut(t, owner.UserID)
+			tc.later(t, pool, c.tenant, device)
+
+			got, wire := c.detailOf(t, wsapi.Hello{Session: token}, device)
+			if wire != "" {
+				t.Fatalf("relink %s, want none", wire)
+			}
+			if got.Device.ID != device || got.Device.Status != string(wa.StatusLoggedOut) || got.Epoch != 1 || len(got.Readers) != 1 {
+				t.Fatalf("the rest of the detail: %+v", got)
+			}
+			c.logMu.Lock()
+			defer c.logMu.Unlock()
+			if warned := strings.Contains(c.log.String(), warning); warned != tc.warns {
+				t.Fatalf("warned %v, want %v: %s", warned, tc.warns, c.log.String())
+			}
+		})
 	}
 }
