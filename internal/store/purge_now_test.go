@@ -92,7 +92,7 @@ func TestPurgeNow(t *testing.T) {
 	// Anyone but an owner: owner_only, an admin and a member alike, and a
 	// stranger to the workspace; nothing moves.
 	for name, actor := range map[string]uuid.UUID{"an admin": admin, "a member": member, "a stranger": uuid.New()} {
-		if _, err := w.devices.PurgeNow(ctx, w.tenant, actor, device); !errors.Is(err, store.ErrOwnerOnly) {
+		if _, err := w.devices.PurgeNow(ctx, w.tenant, actor, device, nil); !errors.Is(err, store.ErrOwnerOnly) {
 			t.Fatalf("%s: %v, want ErrOwnerOnly", name, err)
 		}
 	}
@@ -100,16 +100,16 @@ func TestPurgeNow(t *testing.T) {
 	// another workspace's deleted number: not found, and that one keeps its
 	// date.
 	live := w.number(t, "live")
-	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, live); !errors.Is(err, store.ErrNotDeleted) {
+	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, live, nil); !errors.Is(err, store.ErrNotDeleted) {
 		t.Fatalf("a live number: %v, want ErrNotDeleted", err)
 	}
-	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, uuid.New()); !errors.Is(err, store.ErrNotFound) {
+	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, uuid.New(), nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("an unknown id: %v, want ErrNotFound", err)
 	}
 	other := uuid.MustParse(newTenant(t, w.pool, "other"))
 	foreign := linkedNumber(t, w.pool, other, "Outro", "5521987650001", "200000000000001")
 	excludeNumber(t, w.pool, other, foreign)
-	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, foreign); !errors.Is(err, store.ErrNotFound) {
+	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, foreign, nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("another workspace's number: %v, want ErrNotFound", err)
 	}
 	var foreignDue bool
@@ -136,7 +136,7 @@ func TestPurgeNow(t *testing.T) {
 	var purged store.PurgedNow
 	heard := settingsHeard(t, w.pool, func() {
 		var err error
-		if purged, err = w.devices.PurgeNow(ctx, w.tenant, w.owner, device); err != nil {
+		if purged, err = w.devices.PurgeNow(ctx, w.tenant, w.owner, device, nil); err != nil {
 			t.Fatalf("the owner's purge now: %v", err)
 		}
 	})
@@ -160,7 +160,7 @@ func TestPurgeNow(t *testing.T) {
 	}
 
 	// Already due: done again, nothing written.
-	again, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, device)
+	again, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, device, nil)
 	if err != nil || !again.Already || !again.PurgeAfter.Equal(purged.PurgeAfter) || !again.DeletedAt.Equal(q.DeletedAt) {
 		t.Fatalf("again: %+v %v", again, err)
 	}
@@ -172,7 +172,7 @@ func TestPurgeNow(t *testing.T) {
 		_, err := tx.Exec(ctx, `UPDATE devices SET purge_started_at = clock_timestamp() WHERE id = $1`, started)
 		return err
 	})
-	if got, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, started); err != nil || !got.Already || !got.PurgeAfter.Equal(sq.PurgeAfter) {
+	if got, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, started, nil); err != nil || !got.Already || !got.PurgeAfter.Equal(sq.PurgeAfter) {
 		t.Fatalf("a purge that started: %+v %v", got, err)
 	}
 	if at, _ := state(started); !at.Equal(sq.PurgeAfter) {
@@ -212,7 +212,7 @@ func TestPurgeNow(t *testing.T) {
 	// purge), with the purged event's dates and nothing written: a retry
 	// after a lost reply, or a link drawn before the number fell due.
 	before := len(readEvents(t, w.pool, w.tenant, device))
-	gone, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, device)
+	gone, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, device, nil)
 	if err != nil || !gone.Already || !gone.DeletedAt.Equal(q.DeletedAt) || !gone.PurgeAfter.Equal(purged.PurgeAfter) {
 		t.Fatalf("after the purge: %+v %v, want already with the event's dates", gone, err)
 	}
@@ -220,7 +220,7 @@ func TestPurgeNow(t *testing.T) {
 		t.Fatalf("an answer after the purge wrote events: %d, was %d", after, before)
 	}
 	// Still owners only once it is gone.
-	if _, err := w.devices.PurgeNow(ctx, w.tenant, admin, device); !errors.Is(err, store.ErrOwnerOnly) {
+	if _, err := w.devices.PurgeNow(ctx, w.tenant, admin, device, nil); !errors.Is(err, store.ErrOwnerOnly) {
 		t.Fatalf("an admin after the purge: %v, want ErrOwnerOnly", err)
 	}
 	// Another workspace's purged number is still not found here: its
@@ -228,8 +228,53 @@ func TestPurgeNow(t *testing.T) {
 	if res, err := store.PurgeDevice(ctx, w.pool, other, foreign, nil, store.PurgeOptions{Now: true}); err != nil || !res.Final {
 		t.Fatalf("the other workspace's purge: %+v %v", res, err)
 	}
-	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, foreign); !errors.Is(err, store.ErrNotFound) {
+	if _, err := w.devices.PurgeNow(ctx, w.tenant, w.owner, foreign, nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("another workspace's purged number: %v, want ErrNotFound", err)
+	}
+}
+
+// A purge now that says what the owner saw goes only on that number: not on
+// another deletion of it, nor on one that can be recovered and could not. A
+// retry whose first call went through is done.
+func TestPurgeNowAsSeen(t *testing.T) {
+	ctx := context.Background()
+	w := newDelWorld(t)
+	device := w.number(t, "Vendas")
+	purge := func(seen store.DeletedSeen) (store.PurgedNow, error) {
+		return w.devices.PurgeNow(ctx, w.tenant, w.owner, device, &seen)
+	}
+	first := w.quarantine(t, device)
+	if _, err := w.devices.Recover(ctx, w.tenant, w.owner, device); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := purge(store.DeletedSeen{DeletedAt: first.DeletedAt, Recoverable: true}); !errors.Is(err, store.ErrNotDeleted) {
+		t.Fatalf("a number that is live again: %v, want ErrNotDeleted", err)
+	}
+	q := w.quarantine(t, device)
+	for name, seen := range map[string]store.DeletedSeen{
+		"another deletion":             {DeletedAt: first.DeletedAt, Recoverable: true},
+		"one that could not come back": {DeletedAt: q.DeletedAt},
+	} {
+		if _, err := purge(seen); !errors.Is(err, store.ErrDeletedChanged) {
+			t.Fatalf("%s: %v, want ErrDeletedChanged", name, err)
+		}
+	}
+	listed, err := w.devices.ListDeleted(ctx, w.tenant, w.owner)
+	if err != nil || len(listed) != 1 || !listed[0].Recoverable || !listed[0].RecoverableUntil.Equal(q.PurgeAfter) {
+		t.Fatalf("after the refusals: %+v %v", listed, err)
+	}
+	seen := store.DeletedSeen{DeletedAt: listed[0].DeletedAt, Recoverable: listed[0].Recoverable}
+	if got, err := purge(seen); err != nil || got.Already {
+		t.Fatalf("as seen: %+v %v", got, err)
+	}
+	if got, err := purge(seen); err != nil || !got.Already {
+		t.Fatalf("a retry: %+v %v", got, err)
+	}
+	if res, err := store.PurgeDevice(ctx, w.pool, w.tenant, device, nil, store.PurgeOptions{}); err != nil || !res.Final {
+		t.Fatalf("the janitor's purge: %+v %v", res, err)
+	}
+	if got, err := purge(seen); err != nil || !got.Already {
+		t.Fatalf("a retry once it is gone: %+v %v", got, err)
 	}
 }
 

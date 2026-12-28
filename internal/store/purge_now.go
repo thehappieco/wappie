@@ -31,6 +31,18 @@ import (
 // or a registration that never linked.
 var ErrNotDeleted = errors.New("store: this number is not deleted")
 
+// ErrDeletedChanged is a purge now of a deleted number that is no longer what
+// the request saw (DeletedSeen).
+var ErrDeletedChanged = errors.New("store: this deleted number changed since it was seen")
+
+// DeletedSeen is the state of a deleted number an owner confirmed its purge
+// on, as ListDeleted gave it: which deletion, and whether it could still be
+// recovered.
+type DeletedSeen struct {
+	DeletedAt   time.Time
+	Recoverable bool
+}
+
 // PurgedNow is what PurgeNow did, or found.
 type PurgedNow struct {
 	DeletedAt, PurgeAfter time.Time
@@ -54,7 +66,12 @@ type PurgedNow struct {
 // already purged here, its row gone but its purged event kept (the label
 // scrubbed; the event housekeeping keeps it at least 30 days), is Already
 // with that event's dates: the last step of the same purge, done.
-func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID) (PurgedNow, error) {
+//
+// With seen, one that is another deletion by now, or that can be recovered
+// and could not, or the other way round, is ErrDeletedChanged. It guards the
+// write only: a number that is Already gets that answer, so a retry whose
+// first call went through is done, never changed.
+func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID, seen *DeletedSeen) (PurgedNow, error) {
 	var out PurgedNow
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
 		if err := requireOwnerTx(ctx, tx, tenant, actor); err != nil {
@@ -62,10 +79,11 @@ func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID)
 		}
 		return withQuarantine(ctx, tx, func() error {
 			var deletedAt, purgeAfter *time.Time
-			var due, closing bool
+			var due, closing, started bool
 			err := tx.QueryRow(ctx, `SELECT deleted_at, `+purgeShownSQL("devices")+`,
-				coalesce(`+purgingSQL("devices")+` OR purge_after <= clock_timestamp(), false), `+closingOpenSQL("devices.tenant_id")+`
-				FROM devices WHERE id = $1 FOR UPDATE`, device).Scan(&deletedAt, &purgeAfter, &due, &closing)
+				coalesce(`+purgingSQL("devices")+` OR purge_after <= clock_timestamp(), false), `+closingOpenSQL("devices.tenant_id")+`,
+				purge_started_at IS NOT NULL
+				FROM devices WHERE id = $1 FOR UPDATE`, device).Scan(&deletedAt, &purgeAfter, &due, &closing, &started)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return purgedAlreadyTx(ctx, tx, tenant, device, &out)
 			}
@@ -82,6 +100,11 @@ func (d *Devices) PurgeNow(ctx context.Context, tenant, actor, device uuid.UUID)
 			if due {
 				out.Already = true
 				return nil
+			}
+			// Not due and in no closing, it can be recovered unless its purge
+			// began (ListDeleted's Recoverable).
+			if seen != nil && (!seen.DeletedAt.Equal(*deletedAt) || seen.Recoverable == started) {
+				return ErrDeletedChanged
 			}
 			if err := tx.QueryRow(ctx, `UPDATE devices SET purge_after = least(purge_after, clock_timestamp()),
 				wa_leftover = CASE WHEN purge_after = `+closingHoldSQL+` THEN `+logoutFirstSQL+` ELSE wa_leftover END
