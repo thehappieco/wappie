@@ -1184,12 +1184,13 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		if !strings.Contains(sql, "So to go below 57 too, clear before this one everything") {
 			t.Error("0058's header no longer says to clear what stops 0057's down-step first")
 		}
-		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0058"); !strings.Contains(section, "first clear, with 0058 still applied, everything") ||
-			!strings.Contains(section, "run `whatserverd tenants` of this release, which applies 0058 again and changes nothing else") {
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0058"); !strings.Contains(section, "So do step 1 before any down-step, 0060's and 0059's included") ||
+			!strings.Contains(section, "first clear then, with the newest migration still applied, everything") ||
+			!strings.Contains(section, "run `whatserverd tenants` of this release, which applies again every migration taken down and changes nothing else") {
 			t.Error("the way back below 0058 no longer says what to clear first, or the way out")
 		}
-		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0057"); !strings.Contains(section, "Before 0058's down-step, since no `contract` command works after it") {
-			t.Error("the way back below 0057 no longer says that its commands come before 0058's down-step")
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0057"); !strings.Contains(section, "Before the first down-step (0060's, 0059's or 0058's, the newest applied), since no `contract` command works after it") {
+			t.Error("the way back below 0057 no longer says that its commands come before the first down-step")
 		}
 		says("contract.md", "[Rolling back below 0058](deployment.md#rolling-back-below-0058)")
 	})
@@ -1205,7 +1206,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			t.Error("0059's header no longer says it comes down before 0058")
 		}
 		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0059"); !strings.Contains(section, "It comes before 0058's down-step, whose guard refuses while 59 is applied") ||
-			!strings.Contains(section, "first clear, with 0059 still applied, everything 0058's and 0057's down-steps refuse for") {
+			!strings.Contains(section, "first clear, before any down-step (with 0060 still applied, where it is), everything 0058's and 0057's down-steps refuse for") {
 			t.Error("the way back below 0059 no longer says what comes after it, or what to clear before")
 		}
 		says("deployment.md", "`migration59_sha256`")
@@ -1225,8 +1226,13 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		if !strings.Contains(sql, "It runs first: 0060 down, then 0059 down") {
 			t.Error("0060's header no longer says it comes down before 0059")
 		}
-		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0060"); !strings.Contains(section, "It comes before 0059's down-step, whose guard refuses while 60 is applied") {
-			t.Error("the way back below 0060 no longer says what comes after it")
+		if !strings.Contains(sql, "So to go below 58 too, clear -- before this one everything 0058's and 0057's down-steps refuse for") {
+			t.Error("0060's header no longer says to clear what stops 0058's and 0057's down-steps first")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0060"); !strings.Contains(section, "It comes before 0059's down-step, whose guard refuses while 60 is applied") ||
+			!strings.Contains(section, "`contract` commands refuse a schema at 59") ||
+			!strings.Contains(section, "first clear, with 0060 still applied, everything 0058's and 0057's down-steps refuse for") {
+			t.Error("the way back below 0060 no longer says what comes after it, or what to clear before")
 		}
 		says("deployment.md", "`migration60_sha256`")
 		says("deployment.md", "`0060_no_place.sql`")

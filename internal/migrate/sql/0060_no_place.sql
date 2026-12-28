@@ -78,6 +78,9 @@
 --
 -- It runs first: 0060 down, then 0059 down (whose guard refuses while 60 is
 -- applied), and so on.
+--
+-- The `contract` commands refuse a schema at 59. So to go below 58 too, clear
+-- before this one everything 0058's and 0057's down-steps refuse for.
 
 ALTER TABLE devices DROP CONSTRAINT devices_pause_cause_check,
     ADD CONSTRAINT devices_pause_cause_check CHECK (pause_cause IN ('person', 'move', 'deletion', 'no_reader', 'no_place'));
