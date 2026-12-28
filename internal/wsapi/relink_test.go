@@ -2,7 +2,9 @@ package wsapi_test
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
+	"maps"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -11,10 +13,13 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.mau.fi/whatsmeow/types"
 
 	"whatserver2/internal/crypto/seal"
 	"whatserver2/internal/migrate"
+	"whatserver2/internal/pg"
 	"whatserver2/internal/pgtest"
 	"whatserver2/internal/relink"
 	"whatserver2/internal/store"
@@ -34,6 +39,10 @@ type scriptedPairer struct {
 	started chan *scriptedPairing
 	// busySince, when set, is a pairing of every number in this process.
 	busySince time.Time
+	// held: this process holds every number; released counts the holds
+	// somebody asked it to release.
+	held     bool
+	released int
 }
 
 type scriptedPairing struct{ events chan wa.PairEvent }
@@ -46,8 +55,17 @@ func (p *scriptedPairer) PairingSince(string) (time.Time, bool) {
 	defer p.mu.Unlock()
 	return p.busySince, !p.busySince.IsZero()
 }
-func (*scriptedPairer) Holds(string) bool                         { return false }
-func (*scriptedPairer) ReleaseStale(context.Context, string) bool { return false }
+func (p *scriptedPairer) Holds(string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.held
+}
+func (p *scriptedPairer) ReleaseStale(context.Context, string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.released++
+	return false
+}
 func (p *scriptedPairer) StartPairing(context.Context, string, string, wa.ReceiptPolicy, wa.PairOptions) (relink.Pairing, error) {
 	s := &scriptedPairing{events: make(chan wa.PairEvent, 8)}
 	p.started <- s
@@ -76,6 +94,13 @@ func (w lockedWriter) Write(p []byte) (int, error) {
 
 func newRelinkConsole(t *testing.T) *relinkConsole {
 	t.Helper()
+	return newRelinkConsoleOver(t, nil)
+}
+
+// newRelinkConsoleOver is newRelinkConsole with the relink service reading
+// its numbers from over, the server's own when nil.
+func newRelinkConsoleOver(t *testing.T, over *store.Devices) *relinkConsole {
+	t.Helper()
 	pool := pgtest.Fresh(t, migrate.Run)
 	ctx := context.Background()
 	var tenantID string
@@ -88,12 +113,15 @@ func newRelinkConsole(t *testing.T) *relinkConsole {
 		t.Fatal(err)
 	}
 	users, devices := store.NewUsers(pool), store.NewDevices(pool)
+	if over == nil {
+		over = devices
+	}
 	rc := &relinkConsole{pairer: &scriptedPairer{started: make(chan *scriptedPairing, 4)}, log: &strings.Builder{}, logMu: &sync.Mutex{}}
 	lg := slog.New(slog.NewTextHandler(lockedWriter{rc.logMu, rc.log}, nil))
 	srv := httptest.NewServer(wsapi.NewServer(wsapi.Config{
 		Keys: keys, Sessions: users, Accounts: users,
 		Devices: devices, Messages: store.NewMessages(pool), Keys2: store.NewKeys(pool), Storage: store.NewStorage(pool),
-		Relink: &relink.Service{Devices: devices, Pairer: rc.pairer, Log: lg},
+		Relink: &relink.Service{Devices: over, Pairer: rc.pairer, Log: lg},
 		Log:    lg,
 	}))
 	t.Cleanup(srv.Close)
@@ -351,5 +379,357 @@ func TestRelinkDuringAMove(t *testing.T) {
 		close(p.events)
 	case <-time.After(10 * time.Second):
 		t.Fatal("a relink after the move did not start")
+	}
+}
+
+// A recovered number that waits for a place is not linked again over the
+// socket while there is none, and pairs nothing; any other logged-out number
+// is, over the plan too.
+func TestRelinkWithNoPlace(t *testing.T) {
+	ctx := context.Background()
+	c := newRelinkConsole(t)
+	token := c.account(t, "owner@acme.test", "owner")
+	owner, err := c.users.Session(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := c.loggedOut(t, owner.UserID)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if err := pg.InTenantTx(ctx, c.pool, c.tenant.String(), func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, query, args...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO workspace_capacity (tenant_id, max_devices) VALUES ($1, 0)`, c.tenant)
+	exec(`UPDATE devices SET paused = true, pause_cause = 'no_place' WHERE id = $1`, device)
+	e := wantError(t, ask(t, c.console, wsapi.Hello{Session: token}, wsapi.TypePair, relinkOf(device)), wsapi.ErrCodeCapacityReached)
+	if e.Message == "" || e.RetryAfter != 0 {
+		t.Fatalf("the refusal: %+v", e)
+	}
+	select {
+	case <-c.pairer.started:
+		t.Fatal("a number with no place pairs")
+	default:
+	}
+	exec(`UPDATE devices SET pause_cause = 'person' WHERE id = $1`, device)
+	conn := c.open(t, wsapi.Hello{Session: token})
+	send(t, conn, wsapi.TypePair, relinkOf(device))
+	select {
+	case p := <-c.pairer.started:
+		p.events <- wa.PairEvent{Kind: wa.PairEventError, Err: wa.ErrLinkFailed}
+		close(p.events)
+		wantError(t, read(t, conn), wsapi.ErrCodeConnectFailed)
+	case <-time.After(20 * time.Second):
+		t.Fatal("a number that waits for nothing does not pair over the plan")
+	}
+}
+
+// inTenant runs query in the workspace.
+func (c *relinkConsole) inTenant(t *testing.T, query string, args ...any) {
+	t.Helper()
+	ctx := context.Background()
+	if err := pg.InTenantTx(ctx, c.pool, c.tenant.String(), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, query, args...)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// detailOf is device.info's answer, decoded, and its relink as it is on the
+// wire ("" when absent).
+func (c *relinkConsole) detailOf(t *testing.T, hello wsapi.Hello, device string) (wsapi.DeviceDetail, string) {
+	t.Helper()
+	f := ask(t, c.console, hello, wsapi.TypeDeviceInfo, wsapi.DeviceRef{DeviceID: device})
+	if f.Type != wsapi.TypeDeviceDetail {
+		t.Fatalf("device.info: %s %s", f.Type, f.Payload)
+	}
+	var raw struct {
+		Relink json.RawMessage `json:"relink"`
+	}
+	if err := json.Unmarshal(f.Payload, &raw); err != nil {
+		t.Fatal(err)
+	}
+	return payload[wsapi.DeviceDetail](t, f), string(raw.Relink)
+}
+
+// device.info says why a logged-out number cannot be linked again now, with
+// every code of the relink's checks, at once: the owner's sign-in here is an
+// hour old. The relink itself then answers the same code.
+func TestDeviceInfoSaysWhyNoRelink(t *testing.T) {
+	ctx := context.Background()
+	c := newRelinkConsole(t)
+	token := c.account(t, "owner@acme.test", "owner")
+	owner, err := c.users.Session(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedIn := func(ago string) {
+		t.Helper()
+		if _, err := c.pool.Exec(ctx, `UPDATE sessions SET authenticated_at = now() - $2::interval WHERE id = $1`, owner.ID, ago); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hello := wsapi.Hello{Session: token}
+	device := c.loggedOut(t, owner.UserID)
+	other, err := c.devices.Create(ctx, c.tenant.String(), "Outro", wa.ModePassive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs := func(since time.Time) {
+		c.pairer.mu.Lock()
+		defer c.pairer.mu.Unlock()
+		c.pairer.busySince = since
+	}
+	var release func()
+	for _, tc := range []struct {
+		code      string
+		set, undo func()
+	}{
+		{wsapi.ErrCodeItemBusy, func() { pairs(time.Now().Add(-100 * time.Second)) }, func() { pairs(time.Time{}) }},
+		{wsapi.ErrCodeWorkspaceBusy, func() {
+			if release, err = c.devices.HoldMove(ctx, c.tenant, uuid.New()); err != nil {
+				t.Fatal(err)
+			}
+		}, func() { release() }},
+		{wsapi.ErrCodeReadOnly, func() { c.inTenant(t, `UPDATE devices SET lid = NULL WHERE id = $1`, device) },
+			func() { c.inTenant(t, `UPDATE devices SET lid = $2 WHERE id = $1`, device, relinkLID+":3@lid") }},
+		{wsapi.ErrCodeNoReader, func() {
+			c.inTenant(t, `UPDATE workspace_memberships SET expires_at = now() + interval '1 day' WHERE user_id = $1`, owner.UserID)
+		}, func() {
+			c.inTenant(t, `UPDATE workspace_memberships SET expires_at = NULL WHERE user_id = $1`, owner.UserID)
+		}},
+		{wsapi.ErrCodeNumberHeld, func() {
+			c.inTenant(t, `UPDATE devices SET pn = $2, status = 'online' WHERE id = $1`, other.ID, relinkPN+":9@s.whatsapp.net")
+		}, func() { c.inTenant(t, `UPDATE devices SET pn = NULL, status = 'new' WHERE id = $1`, other.ID) }},
+		{wsapi.ErrCodeCapacityReached, func() {
+			c.inTenant(t, `INSERT INTO workspace_capacity (tenant_id, max_devices) VALUES ($1, 0)`, c.tenant)
+			c.inTenant(t, `UPDATE devices SET paused = true, pause_cause = 'no_place' WHERE id = $1`, device)
+		}, func() { c.inTenant(t, `UPDATE workspace_capacity SET max_devices = 50 WHERE tenant_id = $1`, c.tenant) }},
+	} {
+		tc.set()
+		signedIn("1 hour")
+		got, _ := c.detailOf(t, hello, device)
+		if got.Relink == nil || got.Relink.Code != tc.code {
+			t.Fatalf("%s: relink %+v", tc.code, got.Relink)
+		}
+		signedIn("1 minute")
+		e := wantError(t, ask(t, c.console, hello, wsapi.TypePair, relinkOf(device)), tc.code)
+		waits := tc.code == wsapi.ErrCodeItemBusy || tc.code == wsapi.ErrCodeWorkspaceBusy
+		if d := got.Relink.RetryAfter - e.RetryAfter; (got.Relink.RetryAfter > 0) != waits || d < 0 || d > 20 {
+			t.Fatalf("%s: retry_after %d, the relink's %d", tc.code, got.Relink.RetryAfter, e.RetryAfter)
+		}
+		tc.undo()
+		// Explicit when it may be: this last one waited for a place, and
+		// has one now.
+		if _, wire := c.detailOf(t, hello, device); wire != `{"code":""}` {
+			t.Fatalf("after %s: relink %s", tc.code, wire)
+		}
+	}
+
+	// device.rename answers the same detail.
+	f := ask(t, c.console, hello, wsapi.TypeDeviceRename, wsapi.DeviceRename{DeviceID: device, Label: "Loja 2"})
+	if got := payload[wsapi.DeviceDetail](t, f); f.Type != wsapi.TypeDeviceDetail || got.Relink == nil || got.Relink.Code != "" {
+		t.Fatalf("a rename: %s %s", f.Type, f.Payload)
+	}
+
+	// Absent for a number that is not logged out, a move running or not.
+	if release, err = c.devices.HoldMove(ctx, c.tenant, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	for _, status := range []wa.Status{wa.StatusOnline, wa.StatusOffline, wa.StatusNew, wa.StatusPairing, wa.StatusBanned} {
+		if err := c.devices.SetStatus(ctx, c.tenant.String(), device, status, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if _, wire := c.detailOf(t, hello, device); wire != "" {
+			t.Fatalf("%s: relink %s", status, wire)
+		}
+	}
+}
+
+// Only a signed-in owner or admin is told why: a member who reads the number,
+// or manages it too, and an API key of any scope get the detail without it.
+func TestDeviceInfoRelinkWho(t *testing.T) {
+	ctx := context.Background()
+	c := newRelinkConsole(t)
+	owner, err := c.users.Session(ctx, c.account(t, "owner@acme.test", "owner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := c.loggedOut(t, owner.UserID)
+	c.inTenant(t, `UPDATE devices SET lid = NULL WHERE id = $1`, device)
+
+	if _, wire := c.detailOf(t, wsapi.Hello{Session: c.account(t, "admin@acme.test", "admin")}, device); wire != `{"code":"read_only"}` {
+		t.Fatalf("an admin: relink %q", wire)
+	}
+	memberToken := c.account(t, "member@acme.test", "member")
+	member, err := c.users.Session(ctx, memberToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, id := store.NewKeys(c.pool), uuid.MustParse(device)
+	if err := keys.PutGrant(ctx, store.Grant{TenantID: c.tenant, DeviceID: id, UserID: member.UserID, Epoch: 1, SealedDSK: []byte("grant"),
+		Fingerprint: grantFingerprint(t, keys, c.tenant, id, 1)}, &owner.UserID); err != nil {
+		t.Fatal(err)
+	}
+	for _, manages := range []bool{false, true} {
+		c.inTenant(t, `INSERT INTO device_permissions (tenant_id, device_id, user_id, can_read, can_manage) VALUES ($1, $2, $3, true, $4)
+			ON CONFLICT (tenant_id, device_id, user_id) DO UPDATE SET can_manage = excluded.can_manage`, c.tenant, device, member.UserID, manages)
+		got, wire := c.detailOf(t, wsapi.Hello{Session: memberToken}, device)
+		if wire != "" || got.Device.Status != string(wa.StatusLoggedOut) || got.Device.CanManage != manages {
+			t.Fatalf("a member, manage %v: relink %q, %+v", manages, wire, got.Device)
+		}
+	}
+	for _, scope := range []store.KeyScope{store.ScopeRead, store.ScopeSend, store.ScopeFull} {
+		key, err := c.keys.IssueScoped(ctx, c.tenant.String(), string(scope), scope, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, wire := c.detailOf(t, wsapi.Hello{APIKey: key}, device); wire != "" {
+			t.Fatalf("a key of scope %s: relink %q", scope, wire)
+		}
+	}
+}
+
+// Asking changes nothing: every row of the database stays as it was, no hold
+// is released, nothing pairs, and no refusal is logged.
+func TestDeviceInfoRelinkOnlyReads(t *testing.T) {
+	ctx := context.Background()
+	c := newRelinkConsole(t)
+	token := c.account(t, "owner@acme.test", "owner")
+	owner, err := c.users.Session(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := c.loggedOut(t, owner.UserID)
+	c.inTenant(t, `INSERT INTO workspace_capacity (tenant_id, max_devices) VALUES ($1, 0)`, c.tenant)
+	c.inTenant(t, `UPDATE devices SET paused = true, pause_cause = 'no_place' WHERE id = $1`, device)
+	c.pairer.mu.Lock()
+	c.pairer.held = true
+	c.pairer.mu.Unlock()
+
+	conn := c.open(t, wsapi.Hello{Session: token})
+	info := func() string {
+		t.Helper()
+		send(t, conn, wsapi.TypeDeviceInfo, wsapi.DeviceRef{DeviceID: device})
+		f := read(t, conn)
+		if f.Type != wsapi.TypeDeviceDetail {
+			t.Fatalf("device.info: %s %s", f.Type, f.Payload)
+		}
+		return payload[wsapi.DeviceDetail](t, f).Relink.Code
+	}
+	// Every table with every row's version, so that a write of the same
+	// values shows too. A session's last use is not this answer's.
+	written := func() map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		if err := pg.InTenantTx(ctx, c.pool, c.tenant.String(), func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, `SELECT tablename::text FROM pg_tables WHERE schemaname = current_schema() AND tablename <> 'sessions'`)
+			if err != nil {
+				return err
+			}
+			tables, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return err
+			}
+			for _, table := range tables {
+				var sum string
+				if err := tx.QueryRow(ctx, `SELECT coalesce(md5(string_agg(t.xmin::text || t::text, ',' ORDER BY t.xmin::text || t::text)), '') FROM `+
+					pgx.Identifier{table}.Sanitize()+` t`).Scan(&sum); err != nil {
+					return err
+				}
+				out[table] = sum
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if out["devices"] == "" {
+			t.Fatal("no device is looked at")
+		}
+		return out
+	}
+	before := written()
+	for range 3 {
+		if got := info(); got != wsapi.ErrCodeCapacityReached {
+			t.Fatalf("relink %q", got)
+		}
+	}
+	if after := written(); !maps.Equal(after, before) {
+		t.Fatalf("asking wrote to the database:\n%v\n%v", before, after)
+	}
+	c.pairer.mu.Lock()
+	released := c.pairer.released
+	c.pairer.mu.Unlock()
+	if released != 0 {
+		t.Fatalf("asking tried to release a hold %d times", released)
+	}
+	select {
+	case <-c.pairer.started:
+		t.Fatal("asking started a pairing")
+	default:
+	}
+	c.logMu.Lock()
+	defer c.logMu.Unlock()
+	if strings.Contains(c.log.String(), "relink refused") {
+		t.Fatalf("asking logged a refusal: %s", c.log.String())
+	}
+}
+
+// When the server cannot tell, the detail says nothing of the relink, never
+// that the number may be linked, and the rest of it is answered: the read
+// fails (with a warning in the log), or the number is gone or linked again
+// since the detail read its row.
+func TestDeviceInfoRelinkCannotTell(t *testing.T) {
+	const warning = "could not tell whether a number may be linked again"
+	for _, tc := range []struct {
+		name string
+		// later is what the relink's own read finds, in a database of its own.
+		later func(t *testing.T, pool *pgxpool.Pool, tenant uuid.UUID, device string)
+		warns bool
+	}{
+		{"the read fails", func(_ *testing.T, pool *pgxpool.Pool, _ uuid.UUID, _ string) { pool.Close() }, true},
+		{"the number is gone", func(*testing.T, *pgxpool.Pool, uuid.UUID, string) {}, false},
+		{"the number is linked again", func(t *testing.T, pool *pgxpool.Pool, tenant uuid.UUID, device string) {
+			ctx := context.Background()
+			if _, err := pool.Exec(ctx, `INSERT INTO tenants (id, name) VALUES ($1, 'acme')`, tenant); err != nil {
+				t.Fatal(err)
+			}
+			if err := pg.InTenantTx(ctx, pool, tenant.String(), func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `INSERT INTO devices (id, tenant_id, label, status) VALUES ($1, $2, 'Loja', 'online')`, device, tenant)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := pgtest.Fresh(t, migrate.Run)
+			c := newRelinkConsoleOver(t, store.NewDevices(pool))
+			token := c.account(t, "owner@acme.test", "owner")
+			owner, err := c.users.Session(context.Background(), token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			device := c.loggedOut(t, owner.UserID)
+			tc.later(t, pool, c.tenant, device)
+
+			got, wire := c.detailOf(t, wsapi.Hello{Session: token}, device)
+			if wire != "" {
+				t.Fatalf("relink %s, want none", wire)
+			}
+			if got.Device.ID != device || got.Device.Status != string(wa.StatusLoggedOut) || got.Epoch != 1 || len(got.Readers) != 1 {
+				t.Fatalf("the rest of the detail: %+v", got)
+			}
+			c.logMu.Lock()
+			defer c.logMu.Unlock()
+			if warned := strings.Contains(c.log.String(), warning); warned != tc.warns {
+				t.Fatalf("warned %v, want %v: %s", warned, tc.warns, c.log.String())
+			}
+		})
 	}
 }

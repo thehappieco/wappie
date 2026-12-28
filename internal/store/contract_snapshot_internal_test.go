@@ -38,6 +38,12 @@ func TestSnapshotState(t *testing.T) {
 		{c{false, true, PauseForNoReader, "offline", true, true}, SnapshotSyncPaused, SnapshotNoReader},
 		{c{false, true, PauseForNoReader, "online", false, true}, SnapshotSyncPaused, SnapshotError},
 		{c{false, true, PauseForNoReader, "logged_out", true, false}, SnapshotSyncPaused, SnapshotNeedsReauth},
+		{c{false, true, PauseForNoPlace, "offline", true, false}, SnapshotSyncPaused, SnapshotByPerson},
+		{c{false, true, PauseForNoPlace, "offline", true, true}, SnapshotSyncPaused, SnapshotByPerson},
+		{c{false, true, PauseForNoPlace, "offline", false, true}, SnapshotSyncPaused, SnapshotError},
+		{c{false, true, PauseForNoPlace, "logged_out", true, true}, SnapshotSyncPaused, SnapshotNeedsReauth},
+		{c{false, true, PauseForNoPlace, "banned", true, false}, SnapshotSyncPaused, SnapshotError},
+		{c{true, true, PauseForNoPlace, "offline", true, false}, SnapshotDeleted, ""},
 		{c{true, true, PauseForNoReader, "online", true, false}, SnapshotDeleted, ""},
 		{c{true, true, PauseForDeletion, "logged_out", false, true}, SnapshotDeleted, ""},
 		{c{true, true, PauseByPerson, "online", true, false}, SnapshotDeleted, ""},
@@ -51,7 +57,7 @@ func TestSnapshotState(t *testing.T) {
 	// paused item always says why.
 	for _, deleted := range []bool{false, true} {
 		for _, paused := range []bool{false, true} {
-			for _, cause := range []string{"", PauseByPerson, PauseForMove, PauseForDeletion, PauseForNoReader} {
+			for _, cause := range []string{"", PauseByPerson, PauseForMove, PauseForDeletion, PauseForNoReader, PauseForNoPlace} {
 				for _, status := range []string{"new", "pairing", "online", "offline", "logged_out", "banned"} {
 					for _, active := range []bool{false, true} {
 						for _, quota := range []bool{false, true} {

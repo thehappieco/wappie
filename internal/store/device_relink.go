@@ -59,6 +59,9 @@ type RelinkRow struct {
 	MoveRunning bool
 	// NumberMoving: a move of this number runs now (NumberMoveKey).
 	NumberMoving bool
+	// NoPlace: it waits for a place in the plan and there is none for it
+	// now (PlaceWaiting).
+	NoPlace bool
 }
 
 // RelinkSeen is what the relink saw at its start, which the attach must
@@ -102,7 +105,10 @@ func (d *Devices) RelinkRow(ctx context.Context, tenant, device uuid.UUID) (Reli
 		if row.MoveRunning, err = moveRunningTx(ctx, tx, tenant); err != nil {
 			return err
 		}
-		row.NumberMoving, err = numberMoveRunningTx(ctx, tx, tenant, device)
+		if row.NumberMoving, err = numberMoveRunningTx(ctx, tx, tenant, device); err != nil {
+			return err
+		}
+		row.NoPlace, err = noPlaceTx(ctx, tx, tenant, device, row.PauseCause)
 		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -202,7 +208,8 @@ func sameAccountUser(a, b types.JID) bool {
 // (seen.Actor) and the number is live, logged out and paused no more since
 // the start (pause_seq); ErrRelinkWorkspaceBusy, judged before the storage
 // pause and those, while a move of this number runs whose pause the number
-// shows; ErrStoragePaused when the workspace's storage is paused. A move
+// shows; ErrStoragePaused when the workspace's storage is paused; last
+// ErrCapacity when it waits for a place and there is none for it. A move
 // of another number of the workspace leaves a pairing alone, even when the
 // number shows a pause a finished move left.
 func (d *Devices) RelinkState(ctx context.Context, tenant, device uuid.UUID, seen RelinkSeen) error {
@@ -335,6 +342,11 @@ func relinkStateTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, see
 	if devStatus != string(wa.StatusLoggedOut) || pauseSeq != seen.PauseSeq {
 		return ErrRelinkStateChanged
 	}
+	if none, err := noPlaceTx(ctx, tx, tenant, device, cause); err != nil {
+		return err
+	} else if none {
+		return ErrCapacity
+	}
 	return nil
 }
 
@@ -343,7 +355,8 @@ func relinkStateTx(ctx context.Context, tx pgx.Tx, tenant, device uuid.UUID, see
 // active with its storage running, the person who started the relink still
 // an owner or admin there, the number live, still logged out, not
 // paused again since (pause_seq) and not paused by a move that still runs
-// (ErrRelinkWorkspaceBusy), and the account
+// (ErrRelinkWorkspaceBusy), with a place in the plan if it waits for one
+// (ErrCapacity), and the account
 // held by no other live number of the workspace. It then names the new
 // link (pn, lid, push name), marks the number offline until its client
 // connects, and lifts its pause with its open sync_paused notices marked

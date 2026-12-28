@@ -146,9 +146,10 @@ func numberRow(n store.ContractNumber, items []store.ContractNumber, looks Numbe
 		row.PausedBy = pausedBy(n)
 	}
 	// One paused for no reader is resumed once a person holds its key, by
-	// the resume's own rule (store.ErrNoReader).
+	// the resume's own rule (store.ErrNoReader), and one that waits for a
+	// place once there is one for it (store.ErrCapacity).
 	row.CanResume = n.Paused && !n.Deleted && n.Known && !loggedOut && !banned &&
-		(n.PauseCause != store.PauseForNoReader || n.KeyHeld)
+		(n.PauseCause != store.PauseForNoReader || n.KeyHeld) && !n.NoPlace
 	if n.Epoch > 0 {
 		epoch := int64(n.Epoch)
 		row.KeyEpoch = &epoch
@@ -168,9 +169,9 @@ func numberRow(n store.ContractNumber, items []store.ContractNumber, looks Numbe
 // relink lifts), logged
 // out, both halves of its identity (a missing half filled from whatsmeow's
 // map before, fillIdentities, as Check fills it), a key a person holds,
-// and its account held by no other live number of the section that is
+// its account held by no other live number of the section that is
 // not logged out or banned (HeldElsewhere's rows, which the section lists
-// whole). A hold of the process is read as passing: Check would release a
+// whole), and a place for it if it waits for one. A hold of the process is read as passing: Check would release a
 // stale one, never the listing (NumberLooks offers no ReleaseStale). False
 // with no looks.
 func canRelink(n store.ContractNumber, items []store.ContractNumber, looks NumberLooks) bool {
@@ -178,7 +179,8 @@ func canRelink(n store.ContractNumber, items []store.ContractNumber, looks Numbe
 		return false
 	}
 	pn, lid := jidOf(n.PN), jidOf(n.LID)
-	f := relink.Facts{Status: wa.Status(n.Status), MoveRunning: n.MoveRunning, PN: pn, LID: lid, Epoch: n.Epoch, KeyHeld: n.KeyHeld}
+	f := relink.Facts{Status: wa.Status(n.Status), MoveRunning: n.MoveRunning, PN: pn, LID: lid, Epoch: n.Epoch, KeyHeld: n.KeyHeld,
+		NoPlace: n.NoPlace}
 	f.PairingSince, f.Pairing = looks.PairingSince(n.ID.String())
 	if relink.FullIdentity(pn, lid) {
 		account := wa.Identity{PN: pn, LID: lid}

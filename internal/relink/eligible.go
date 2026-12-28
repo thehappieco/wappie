@@ -12,8 +12,8 @@ import (
 // Facts are what a relink's checks before any QR judge a number on: its
 // row, what the process sees of it, and the reads of its key and its
 // account. Check reads them, with the side effect of releasing a stale
-// hold; the numbers section reads them with none (its can_relink), so the
-// two give one answer from one table (Judge).
+// hold; Look (a number's detail) and the numbers section (its can_relink)
+// read them with none, so all give one answer from one table (Judge).
 type Facts struct {
 	Status wa.Status
 	// MoveRunning: a move out of the number's workspace runs now
@@ -34,6 +34,9 @@ type Facts struct {
 	// (Devices.KeyHeld). HeldElsewhere: another live number of the
 	// workspace holds the account (Devices.HeldElsewhere).
 	KeyHeld, HeldElsewhere bool
+	// NoPlace: the number waits for a place in the plan, and there is none
+	// for it now (store.PlaceWaiting).
+	NoPlace bool
 	// Now is the clock item_busy's wait is counted on; zero is time.Now.
 	Now time.Time
 }
@@ -43,8 +46,8 @@ type Facts struct {
 // out of the workspace runs; before the storage pause, which the start
 // judges), both before state_changed (not logged out), then item_busy for
 // a hold that is not stale, read_only (no full identity), no_reader (no
-// key or nobody holds it) and number_held. Nil when the number may be
-// linked again now.
+// key or nobody holds it), number_held and capacity_reached (it waits for a
+// place and there is none). Nil when the number may be linked again now.
 func Judge(f Facts) *Refusal {
 	if r := judgeEntry(f); r != nil {
 		return r
@@ -58,6 +61,8 @@ func Judge(f Facts) *Refusal {
 		return refuse(CodeNoReader, "entry")
 	case f.HeldElsewhere:
 		return refuse(CodeNumberHeld, "entry")
+	case f.NoPlace:
+		return refuse(CodeCapacityReached, "entry")
 	}
 	return nil
 }

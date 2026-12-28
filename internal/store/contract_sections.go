@@ -70,7 +70,7 @@ type ContractPending struct {
 type ContractNumber struct {
 	ID uuid.UUID
 	// Status is devices.status; LogoutCause phone or deletion while it is
-	// logged_out; PauseCause person, move or deletion while paused.
+	// logged_out; PauseCause devices.pause_cause, while paused.
 	Status, LogoutCause, PauseCause string
 	Deleted, Paused                 bool
 	// Known: its identity (a LID or a phone number) is known.
@@ -95,6 +95,9 @@ type ContractNumber struct {
 	// MoveRunning: a move out of the workspace ran when the section was
 	// measured (MoveHoldKey), the same for every row: its can_relink.
 	MoveRunning bool
+	// NoPlace: it waits for a place and there is none for it now
+	// (PlaceWaiting): neither its can_resume nor its can_relink.
+	NoPlace bool
 }
 
 // ContractNumbers is what Wappie's own tables say of one platform
@@ -144,7 +147,8 @@ const clockMillisSQL = `floor(extract(epoch FROM now.t) * 1000)::bigint`
 // section names one).
 //
 // CanLink is read before the quarantine scope, as check_device_capacity
-// counts (a deleted number takes no place); the items with deleted numbers
+// counts (a deleted number takes no place), and so are the places of the
+// waiting numbers; the items with deleted numbers
 // visible, by the snapshot's predicate (a number with a known identity or a
 // past connection); the pending registrations, newest first.
 func (c *Contract) NumbersOf(ctx context.Context, workspace uuid.UUID) (ContractNumbers, bool, error) {
@@ -204,8 +208,12 @@ func (c *Contract) NumbersOf(ctx context.Context, workspace uuid.UUID) (Contract
 			if len(out.Pending) > NumbersMaxPending {
 				out.Pending, out.PendingOver = out.Pending[:NumbersMaxPending], true
 			}
+			places, err := placesTx(ctx, tx, workspace)
+			if err != nil {
+				return err
+			}
 			return withQuarantine(ctx, tx, func() error {
-				return numbersItemsTx(ctx, tx, workspace, &out)
+				return numbersItemsTx(ctx, tx, workspace, places, &out)
 			})
 		})
 	})
@@ -213,9 +221,9 @@ func (c *Contract) NumbersOf(ctx context.Context, workspace uuid.UUID) (Contract
 }
 
 // numbersItemsTx fills out's items, read in tx with deleted numbers
-// visible. The predicate is the snapshot's (snapshotItemsTx), so a row and
+// visible; places is placesTx's answer, read before they were. The predicate is the snapshot's (snapshotItemsTx), so a row and
 // the snapshot's item join by id.
-func numbersItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, out *ContractNumbers) error {
+func numbersItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, places map[uuid.UUID]string, out *ContractNumbers) error {
 	moving, err := moveRunningTx(ctx, tx, workspace)
 	if err != nil {
 		return err
@@ -240,7 +248,7 @@ func numbersItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, out *Co
 			&n.LastConnectedAt, &n.PausedAt, &n.PausedByKind, &n.PausedBySub, &n.Epoch, &n.PN, &n.LID, &n.KeyHeld); err != nil {
 			return err
 		}
-		n.MoveRunning = moving
+		n.MoveRunning, n.NoPlace = moving, places[n.ID] == PlaceWaiting
 		out.Items = append(out.Items, n)
 		return nil
 	})

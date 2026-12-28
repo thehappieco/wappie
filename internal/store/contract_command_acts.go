@@ -429,7 +429,7 @@ func (c *Contract) RunSyncStop(ctx context.Context, run ContractRun, item uuid.U
 // nobody. When the stop paused it or changed its cause, a statement of its
 // own names the actor (DS7: the trigger cleared it for a new pause); a
 // second stop with the same cause keeps the first pause's actor. A pause
-// for no reader keeps its cause, and stays Wappie's.
+// for no reader or no place keeps its cause, and stays Wappie's.
 func consolePauseTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid.UUID, was bool, cause string) (Paused, error) {
 	var out Paused
 	name := func() error {
@@ -440,7 +440,7 @@ func consolePauseTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid.U
 		if _, err := tx.Exec(ctx, `UPDATE devices SET pause_cause = `+stoppedCauseSQL("'person'")+`, pause_seq = pause_seq + 1 WHERE id = $1`, device); err != nil {
 			return out, err
 		}
-		if cause != PauseByPerson && cause != PauseForNoReader {
+		if cause != PauseByPerson && !keepsCause(cause) {
 			return out, name()
 		}
 		return out, nil
@@ -519,7 +519,9 @@ func consolePauseTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid.U
 // number): the number live and the actor's RulePause; not paused, or one
 // that cannot run (its identity not known, logged out or banned:
 // can_resume was false, the relink is its way) is state_changed, and so is
-// one paused for no reader while no person holds its key. A move's
+// one paused for no reader while no person holds its key. One that waits for
+// a place is capacity_reached while there is none for it, asked under the
+// workspace's row, which the act holds. A move's
 // pause is lifted as any other, as the frame lifts it. The pause is lifted
 // and its open notices marked resumed in the same transaction, as the
 // relink's attach marks them (DS17), and the number is returned for the
@@ -549,6 +551,11 @@ func (c *Contract) RunSyncResume(ctx context.Context, run ContractRun, item uuid
 			return actWrite{}, err
 		} else if none {
 			return refusedWith(kc.CodeStateChanged), nil
+		}
+		if none, err := noPlaceTx(ctx, tx, run.Workspace, item, dev.PauseCause); err != nil {
+			return actWrite{}, err
+		} else if none {
+			return refusedWith(kc.CodeCapacityReached), nil
 		}
 		if _, err := tx.Exec(ctx, `UPDATE devices SET paused = false WHERE id = $1 AND paused`, item); err != nil {
 			return actWrite{}, err

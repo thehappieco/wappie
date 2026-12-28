@@ -119,6 +119,8 @@ func (s *session) handleDeviceInfo(ctx context.Context, f Frame) {
 		}
 	}
 
+	detail.Relink = s.relinkLook(ctx, tenantUUID, deviceUUID, dev.Status)
+
 	// Counters for this one device, from the same query the list uses. Cheaper
 	// paths exist; none of them are worth a second definition of "how many
 	// messages does this device have" that could drift from the first.

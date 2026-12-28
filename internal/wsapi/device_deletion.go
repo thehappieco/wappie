@@ -435,7 +435,7 @@ func (s *session) handleDevicesDeleted(ctx context.Context, f Frame) {
 
 func recoveryStatus(r store.RecoveryState) RecoveryStatus {
 	return RecoveryStatus{Status: string(r.Status), StatusReason: r.StatusReason, LoggedOut: r.LoggedOut,
-		CanResume: r.CanResume, KeyHolders: r.KeyHolders}
+		CanResume: r.CanResume, KeyHolders: r.KeyHolders, Place: r.Place}
 }
 
 // handleDeviceRecoverCheck is a recovery's preflight: read-only, owners
@@ -460,7 +460,8 @@ func (s *session) handleDeviceRecoverCheck(ctx context.Context, f Frame) {
 	})
 }
 
-// handleDeviceRecover brings a deleted number back, paused: an owner, then
+// handleDeviceRecover brings a deleted number back, paused, with no free place
+// in the plan too (it then waits for one: place): an owner, then
 // the step-up, since a recovery switches every key copy of the number back
 // on.
 func (s *session) handleDeviceRecover(ctx context.Context, f Frame) {
@@ -496,9 +497,6 @@ func (s *session) handleDeviceRecover(ctx context.Context, f Frame) {
 		return
 	case errors.Is(err, store.ErrDeviceBusy):
 		s.replyError(f.ReqID, ErrCodeDeviceBusy, "this number is still being disconnected from WhatsApp; try again in a few seconds")
-		return
-	case errors.Is(err, store.ErrCapacity):
-		s.replyError(f.ReqID, ErrCodeCapacityReached, "the plan has no free slot for this number; delete another number or change the plan")
 		return
 	case errors.Is(err, store.ErrIdentityInUse):
 		s.replyError(f.ReqID, ErrCodeIdentityInUse, "this phone is linked again as another number")

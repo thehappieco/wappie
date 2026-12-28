@@ -294,7 +294,12 @@ type DeviceInfo struct {
 	ReaderReceiptMode string `json:"reader_receipt_mode,omitempty"`
 	Running           bool   `json:"running"`
 	Paused            bool   `json:"paused"`
-	CanManage         bool   `json:"can_manage"`
+	// Place is only on a recovered number that waits for a place in the
+	// plan: "waiting" while there is none for it (device.start and a relink
+	// answer capacity_reached), "free" once there is one, until a person
+	// resumes it or links it again. Absent on every other number.
+	Place     string `json:"place,omitempty"`
+	CanManage bool   `json:"can_manage"`
 	// CanPause is whether this caller may pause and resume the number's
 	// capture (device.stop, and device.start on a paused number): a person
 	// by role only, an owner or an admin, never through Manage; a key as
@@ -370,6 +375,26 @@ type DeviceDetail struct {
 	// Epoch is the archive key generation this device seals under. Zero means
 	// it has no key, which stops ingest rather than storing plaintext.
 	Epoch int `json:"epoch"`
+	// Relink is whether a logged-out number may be linked again now, and
+	// why not, to an owner or an admin (device.info and device.rename).
+	// Absent for anyone else, for a number that is not logged out, and when
+	// the server cannot say.
+	Relink *RelinkLook `json:"relink,omitempty"`
+}
+
+// RelinkLook is what a relink of the number would answer now, by the
+// relink's own checks of the number (relink.Judge; the contract's
+// can_relink). A read: the relink judges again. What it cannot see, only the
+// relink answers: storage_paused, memberships_unconfirmed, and a hold of the
+// number that is not a pairing (item_busy).
+type RelinkLook struct {
+	// Code is why it may not be: item_busy, workspace_busy, read_only,
+	// no_reader, number_held or capacity_reached. Always sent, "" when it
+	// may be.
+	Code string `json:"code"`
+	// RetryAfter is the seconds to wait, only with item_busy and
+	// workspace_busy, which pass by themselves.
+	RetryAfter int `json:"retry_after,omitempty"`
 }
 
 // DeleteRequest asks for a number to be deleted (decision 0038): an owner's
@@ -472,13 +497,17 @@ type DeletedNumber struct {
 
 // RecoveryStatus is how a number comes back. LoggedOut: WhatsApp confirmed
 // the logout, so it comes back read-only; CanResume: its sync can start
-// again; KeyHolders: who can still open its current archive.
+// again; KeyHolders: who can still open its current archive. Place is
+// DeviceInfo's; of a deleted number, "waiting" when it would come back with
+// no free place in the plan, else absent. While it is waiting, CanResume is
+// false.
 type RecoveryStatus struct {
 	Status       string `json:"status"`
 	StatusReason string `json:"status_reason"`
 	LoggedOut    bool   `json:"logged_out"`
 	CanResume    bool   `json:"can_resume"`
 	KeyHolders   int    `json:"key_holders"`
+	Place        string `json:"place,omitempty"`
 }
 
 // DeletedNumbers is the reply to devices.deleted.
@@ -1859,7 +1888,9 @@ const (
 	// ErrCodeDeviceHasReaders is a deletion whose readers were not all
 	// acknowledged; the error carries them as they are now.
 	ErrCodeDeviceHasReaders = "device_has_readers"
-	// ErrCodeCapacityReached is a recovery with no free slot in the plan.
+	// ErrCodeCapacityReached is a resume, or a relink, of a recovered number
+	// that waits for a place in the plan (DeviceInfo's place), with none for
+	// it. A server before 0060 also answers it to a recovery.
 	ErrCodeCapacityReached = "capacity_reached"
 	// ErrCodeIdentityInUse is a recovery of a phone linked again since.
 	ErrCodeIdentityInUse = "identity_in_use"

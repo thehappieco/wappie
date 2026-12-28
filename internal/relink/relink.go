@@ -31,9 +31,9 @@ const (
 	CodeNumberHeld    = "number_held"
 	CodeReadOnly      = "read_only"
 	CodeNoReader      = "no_reader"
-	// CodeCapacityReached is never answered today: the logged-out number
-	// keeps its place, and the attach is an UPDATE, which the capacity
-	// triggers do not check. It is named so a caller can map it.
+	// CodeCapacityReached is a recovered number that waits for a place in
+	// the plan, with none for it. Every other logged-out number keeps the
+	// place it has: a relink never asks for a new one.
 	CodeCapacityReached = "capacity_reached"
 	CodeStoragePaused   = "storage_paused"
 	CodeItemBusy        = "item_busy"
@@ -174,57 +174,71 @@ func (s *Service) log() *slog.Logger {
 
 // Check makes the checks of the number before any QR, in the order of spec
 // 14.13: item_busy, then workspace_busy, before state_changed, then
-// read_only, no_reader and number_held. A number with no live row is store.ErrNotFound, the caller's
-// not_found. A refusal is a *Refusal.
+// read_only, no_reader, number_held and capacity_reached. A number with no
+// live row is store.ErrNotFound, the caller's not_found. A refusal is a
+// *Refusal.
 func (s *Service) Check(ctx context.Context, tenant, device uuid.UUID) (Target, error) {
-	row, err := s.Devices.RelinkRow(ctx, tenant, device)
+	t, r, err := s.judge(ctx, tenant, device, func(id string) bool {
+		// A number logged out while this process held it keeps a stopped
+		// entry and its lock until something releases them. Any other hold
+		// of a logged-out number (a deletion's logout, a start) is busy.
+		return s.Pairer.Holds(id) && !s.Pairer.ReleaseStale(ctx, id)
+	})
 	if err != nil {
 		return Target{}, err
+	}
+	if r != nil {
+		s.logRefused(t, Actor{}, r)
+		return Target{}, r
+	}
+	return t, nil
+}
+
+// Look is Check's answer to somebody who only asks: the refusal a relink of
+// the number would meet now, nil for none. It reads and nothing else: it
+// starts nothing, releases no hold and logs no refusal. So a hold of the
+// process reads as passing, as in the numbers section's can_relink (Facts),
+// and the two agree. A number with no live row is store.ErrNotFound.
+func (s *Service) Look(ctx context.Context, tenant, device uuid.UUID) (*Refusal, error) {
+	_, r, err := s.judge(ctx, tenant, device, func(string) bool { return false })
+	return r, err
+}
+
+// judge is Judge's answer on a number, its facts read in the table's order.
+// A read that a check before it refuses is never made, held's among them:
+// it is asked only of a logged-out number nothing pairs, in a workspace no
+// move holds. A fact not read yet is the passing one, so a refusal at a
+// stage is the whole table's.
+func (s *Service) judge(ctx context.Context, tenant, device uuid.UUID, held func(id string) bool) (Target, *Refusal, error) {
+	row, err := s.Devices.RelinkRow(ctx, tenant, device)
+	if err != nil {
+		return Target{}, nil, err
 	}
 	id := device.String()
 	t := Target{Tenant: tenant, Device: device, Seen: store.RelinkSeen{PauseSeq: row.PauseSeq},
 		Paused: row.Paused, ReceiptMode: row.ReceiptMode}
-	refused := func(r *Refusal) (Target, error) {
-		s.logRefused(t, Actor{}, r)
-		return Target{}, r
-	}
-
-	// Judge's table, its facts read in its order: a stale hold is
-	// released only for a logged-out number nothing pairs and in a
-	// workspace no move holds, and a
-	// read a check before it refuses is never made. A fact not read yet is
-	// the passing one, so a refusal at a stage is the whole table's.
 	f := Facts{Status: row.Status, MoveRunning: row.MoveRunning, Epoch: row.Epoch, KeyHeld: true}
 	f.PairingSince, f.Pairing = s.Pairer.PairingSince(id)
 	if r := judgeEntry(f); r != nil {
-		return refused(r)
+		return t, r, nil
 	}
-	// A number logged out while this process held it keeps a stopped
-	// entry and its lock until something releases them. Any other hold of
-	// a logged-out number (a deletion's logout, a start) is busy.
-	f.Held = s.Pairer.Holds(id) && !s.Pairer.ReleaseStale(ctx, id)
+	f.Held = held(id)
 	f.PN, f.LID, t.FromMap = FillIdentity(ctx, s.LIDs, row.Identity.PN, row.Identity.LID)
 	if r := Judge(f); r != nil {
-		return refused(r)
+		return t, r, nil
 	}
 	t.Expect = wa.Identity{PN: f.PN, LID: f.LID}
-
-	held, err := s.Devices.KeyHeld(ctx, tenant, device)
-	if err != nil {
-		return Target{}, err
+	if f.KeyHeld, err = s.Devices.KeyHeld(ctx, tenant, device); err != nil {
+		return Target{}, nil, err
 	}
-	if f.KeyHeld = held; !held {
-		return refused(Judge(f))
-	}
-	elsewhere, err := s.Devices.HeldElsewhere(ctx, tenant, device, t.Expect)
-	if err != nil {
-		return Target{}, err
-	}
-	f.HeldElsewhere = elsewhere
 	if r := Judge(f); r != nil {
-		return refused(r)
+		return t, r, nil
 	}
-	return t, nil
+	if f.HeldElsewhere, err = s.Devices.HeldElsewhere(ctx, tenant, device, t.Expect); err != nil {
+		return Target{}, nil, err
+	}
+	f.NoPlace = row.NoPlace
+	return t, Judge(f), nil
 }
 
 // Session is a relink in progress.
@@ -386,7 +400,8 @@ func (s *Session) run(ctx context.Context) {
 
 // classify names a pairing's end. A window that closed, or a link that
 // failed, is first set against the number as it is now: a cancel by a
-// pause, a deletion, a move or a storage stop is its cause. A move that
+// pause, a deletion, a move, a storage stop or a place gone (a plan lowered,
+// an earlier waiting number) is its cause. A move that
 // still runs is workspace_busy (ErrRelinkWorkspaceBusy, DS56), a number
 // the move has moved away state_changed.
 func (s *Service) classify(ctx context.Context, t Target, err error) *Refusal {
@@ -406,6 +421,8 @@ func (s *Service) classify(ctx context.Context, t Target, err error) *Refusal {
 		return refuse(CodeStateChanged, "attach")
 	case errors.Is(err, store.ErrStoragePaused):
 		return refuse(CodeStoragePaused, "attach")
+	case errors.Is(err, store.ErrCapacity):
+		return refuse(CodeCapacityReached, "attach")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -419,6 +436,8 @@ func (s *Service) classify(ctx context.Context, t Target, err error) *Refusal {
 		return refuse(CodeStateChanged, "end")
 	case errors.Is(now, store.ErrStoragePaused):
 		return refuse(CodeStoragePaused, "end")
+	case errors.Is(now, store.ErrCapacity):
+		return refuse(CodeCapacityReached, "end")
 	}
 	if errors.Is(err, wa.ErrLinkTimeout) {
 		return refuse(CodeLinkTimeout, "end")

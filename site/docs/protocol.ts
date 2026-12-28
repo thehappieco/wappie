@@ -138,6 +138,12 @@ export interface DeviceInfo {
   /** When it last reached "online" — not when it went offline. */
   last_connected_at?: string
   paused?: boolean
+  /**
+   * Only on a recovered number that waits for a place in the plan: 'waiting'
+   * while there is none for it (device.start answers capacity_reached),
+   * 'free' once there is one, until a person resumes it or links it again.
+   */
+  place?: 'waiting' | 'free'
   can_manage?: boolean
   /**
    * Whether this caller may pause and resume the number's capture
@@ -207,6 +213,15 @@ export interface DeviceDetail {
   stats: DeviceStat
   readers: KeyHolder[]
   epoch: number
+  /**
+   * Whether a logged-out number may be linked again now, to an owner or an
+   * admin: code '' when it may, else why not, with the seconds to wait for
+   * item_busy and workspace_busy. Absent otherwise.
+   */
+  relink?: {
+    code: '' | 'item_busy' | 'workspace_busy' | 'read_only' | 'no_reader' | 'number_held' | 'capacity_reached'
+    retry_after?: number
+  }
 }
 
 /**

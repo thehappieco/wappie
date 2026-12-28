@@ -26,7 +26,7 @@ func ChatFromRow(c store.ChatRow) ChatSummary {
 // permissions, reader preferences and the local process's connection status.
 func DeviceFromRow(d store.Device) DeviceInfo {
 	info := DeviceInfo{ArchiveTenantID: d.ArchiveTenantID, ID: d.ID, Label: d.Label, PushName: d.Identity.PushName,
-		Status: string(d.Status), StatusReason: d.StatusReason, ReceiptMode: string(d.ReceiptMode), CreatedAt: d.CreatedAt, Paused: d.Paused}
+		Status: string(d.Status), StatusReason: d.StatusReason, ReceiptMode: string(d.ReceiptMode), CreatedAt: d.CreatedAt, Paused: d.Paused, Place: d.Place}
 	if d.Identity.Known() {
 		info.ProfileKey = d.Identity.Primary().ToNonAD().String()
 	}

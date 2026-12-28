@@ -131,18 +131,16 @@ func TestRecover(t *testing.T) {
 		t.Fatalf("a retried recovery: %+v", again)
 	}
 
-	// A full plan refuses, and nothing changes.
+	// A full plan refuses nothing: the number waits for a place.
 	w.capacity(t, 5)
 	second := w.number2(t)
 	w.quarantine(t, second)
 	w.capacity(t, 1)
-	if _, err := w.devices.Recover(ctx, w.tenant, w.owner, second); !errors.Is(err, store.ErrCapacity) {
-		t.Fatalf("a full plan: %v", err)
+	if r := w.recover(t, second); r.Already || r.Place != store.PlaceWaiting || w.excluded(t, second) {
+		t.Fatalf("a full plan: %+v", r)
 	}
-	if !w.excluded(t, second) {
-		t.Fatal("a refused recovery changed the row")
-	}
-	// Past its window, or with a purge started: closed, before capacity.
+	w.quarantine(t, second)
+	// Past its window, or with a purge started: closed, whatever the plan.
 	w.scoped(t, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE devices SET purge_after=clock_timestamp()-interval '1 minute' WHERE id=$1`, second)
 		return err
@@ -672,6 +670,9 @@ func TestDownStepAfterDeletionAndRecovery(t *testing.T) {
 	}
 	down51 := func() {
 		t.Helper()
+		if _, err := w.pool.Exec(ctx, downStep(t, 60)); err != nil {
+			t.Fatalf("0060 down-step: %v", err)
+		}
 		if _, err := w.pool.Exec(ctx, downStep(t, 59)); err != nil {
 			t.Fatalf("0059 down-step: %v", err)
 		}

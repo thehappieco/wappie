@@ -550,7 +550,7 @@ policy and is not charged Wappie storage. See [storage](storage.md).
 Retain a matching previous private artifact and database/object backups before
 rollout. Database migrations are forward-only, except for the documented
 down-steps, such as the [remote MCP one](#remote-mcp-connector),
-[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056), [0057's](#rolling-back-below-0057), [0058's](#rolling-back-below-0058) and [0059's](#rolling-back-below-0059); verify old binary compatibility
+[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056), [0057's](#rolling-back-below-0057), [0058's](#rolling-back-below-0058), [0059's](#rolling-back-below-0059) and [0060's](#rolling-back-below-0060); verify old binary compatibility
 before reverting an executable. Do not restore an older archive over newer
 messages. Restore backups into separate storage when testing rollback. Never
 run two runtimes against the same WhatsApp session. No archive migration or
@@ -1491,14 +1491,41 @@ schema, but its janitor knows no approval: it purges a number on its date, at
 2. In an emergency set `WS_DELETED_NUMBER_PURGE=hold` first, which stops the
    older janitor, and not its `devices purge-deleted`.
 
+### Rolling back below 0060
+
+A binary older than 0060 (the pause of a recovered number that [waits for a
+place](devices.md#a-number-that-waits-for-a-place)) refuses a database at
+version 60, so its down-step comes first. This release's `contract` commands
+refuse a schema at 59. So to go below 58 too, first clear, with 0060 still
+applied, everything 0058's and 0057's down-steps refuse for ([Rolling back
+below 0058](#rolling-back-below-0058)). In this order:
+
+1. Stop `wappie-billing`, then the server.
+2. The down-step in the header of `0060_no_place.sql`, after checking the
+   file's sha256 against the release's (`migration60_sha256` in a hosted
+   `RELEASE.json`), as the owner of the tables, in its one transaction. It
+   refuses, and a refusal changes nothing, with `a migration after 0060 is
+   applied; run its down-step first`. It says how many numbers it changed (`N
+   numbers waiting for a place become a person's pause`). It comes before
+   0059's down-step, whose guard refuses while 60 is applied.
+3. Switch back to the older binaries and start them.
+
+It loses no number, no row and no data. A waiting number stays paused, now as
+a person's pause with no actor: nothing connects by itself, and its people may
+resume it or link it again over the plan. The older server refuses a recovery
+with the plan full, as before. 0060 applied again marks none of those numbers.
+
 ### Rolling back below 0059
 
 A binary older than 0059 (the end of the platform's pins and of the security
 events, 13 months on: [the tables](platform-sign-in.md#the-tables-migration-0048))
-refuses a database at version 59, so its down-step comes first. This release's
-`contract` commands refuse a schema at 58. So to go below 58 too, first clear,
-with 0059 still applied, everything 0058's and 0057's down-steps refuse for
-([Rolling back below 0058](#rolling-back-below-0058)). In this order:
+refuses a database at version 59, so its down-step comes first. The
+`contract` commands refuse a schema below their own release's. So to go below
+58 too, first clear, before any down-step (with 0060 still applied, where it
+is), everything 0058's and 0057's down-steps refuse for ([Rolling back below
+0058](#rolling-back-below-0058)). Where 60 is applied its down-step comes
+before this one ([Rolling back below 0060](#rolling-back-below-0060)). In this
+order:
 
 1. Stop `wappie-billing`, then the server.
 2. The down-step in the header of `0059_identity_trims.sql`, after checking
@@ -1517,17 +1544,19 @@ goes on where it was, with the first hourly pass.
 
 A binary older than 0058 (the switch of the recovery's notice, and when a
 session's sign-in was verified) refuses a database at version 58, so its
-down-step comes first. The two migrations are of one release, and its
-`contract` commands refuse a schema at 57, the ones that clear what stops
-0057's down-step included. So to go below 57 too, first clear, with 0058 still applied, everything [0057's down-step refuses
-for](#rolling-back-below-0057): the contract at `observe`, no open hold
-(`whatserverd contract holds`), and no account or team suspended by a
-document. If 0057's down-step refuses all the same, run `whatserverd
-tenants` of this release, which applies 0058 again and changes nothing else,
-clear the cause, and begin again here. Start no server for it. Where 59 is
-applied its down-step comes between steps 2 and 3 ([Rolling back below
-0059](#rolling-back-below-0059)), and that `tenants` applies 0059 again too.
-In this order:
+down-step comes first. The `contract` commands refuse a schema below their
+own release's, the ones that clear what stops this down-step and 0057's
+included. So do step 1 before any down-step, 0060's and 0059's included. To go
+below 57 too, first clear then, with the newest migration still applied,
+everything [0057's down-step refuses for](#rolling-back-below-0057): the
+contract at `observe`, no open hold (`whatserverd contract holds`), and no
+account or team suspended by a document. If a down-step refuses all the same,
+run `whatserverd tenants` of this release, which applies again every migration
+taken down and changes nothing else, clear the cause, and begin again here.
+Start no server for it. A number that waited for a place does not wait again
+after it. Where 59 is applied its down-step comes between steps 2 and 3
+([Rolling back below 0059](#rolling-back-below-0059), after
+[0060's](#rolling-back-below-0060)). In this order:
 
 1. `whatserverd contract recovery-notice off`, and wait until `whatserverd
    contract recovery-notice status` says that the platform holds no document
@@ -1562,10 +1591,11 @@ at version 57, so its down-step comes first, after 0058's ([Rolling back
 below 0058](#rolling-back-below-0058)) where 58 is applied. 0057 changes nothing by itself:
 the mode stays what it was. In this order:
 
-1. Before 0058's down-step, since no `contract` command works after it: take a
-   snapshot, which is what keeps the records the down-step loses. If the
-   contract is at `enforce`, tell the platform, then `whatserverd contract
-   mode observe`. Clear what step 3 refuses for.
+1. Before the first down-step (0060's, 0059's or 0058's, the newest applied),
+   since no `contract` command works after it: take a snapshot, which is what
+   keeps the records the down-step loses. If the contract is at `enforce`,
+   tell the platform, then `whatserverd contract mode observe`. Clear what
+   step 3 refuses for.
 2. Stop `wappie-billing`, then the server.
 3. The down-step in the header of `0057_contract_enforce.sql`, after
    checking the file's sha256 against the release's (`migration57_sha256`
