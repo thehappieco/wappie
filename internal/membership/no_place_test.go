@@ -46,7 +46,8 @@ func TestWaitingNumberOnTheContract(t *testing.T) {
 	causes := []string{"", store.PauseByPerson, store.PauseForMove, store.PauseForDeletion, store.PauseForNoReader, store.PauseForNoPlace}
 	// Every cause the database knows is here.
 	var check string
-	if err := w.pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'devices_pause_cause_check'`).Scan(&check); err != nil {
+	if err := w.pool.QueryRow(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conname = 'devices_pause_cause_check' AND connamespace = current_schema()::regnamespace`).Scan(&check); err != nil {
 		t.Fatal(err)
 	}
 	var known int
