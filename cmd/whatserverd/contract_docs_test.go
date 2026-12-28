@@ -1194,6 +1194,26 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		says("contract.md", "[Rolling back below 0058](deployment.md#rolling-back-below-0058)")
 	})
 
+	t.Run("the 0059 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0059_identity_trims.sql")
+		const msg = "a migration after 0059 is applied; run its down-step first"
+		if !strings.Contains(sql, msg) {
+			t.Errorf("0059's down-step no longer says %q", msg)
+		}
+		says("deployment.md", msg)
+		if !strings.Contains(sql, "It runs first: 0059 down, then 0058 down") {
+			t.Error("0059's header no longer says it comes down before 0058")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0059"); !strings.Contains(section, "It comes before 0058's down-step, whose guard refuses while 59 is applied") ||
+			!strings.Contains(section, "first clear, with 0059 still applied, everything 0058's and 0057's down-steps refuse for") {
+			t.Error("the way back below 0059 no longer says what comes after it, or what to clear before")
+		}
+		says("deployment.md", "`migration59_sha256`")
+		says("deployment.md", "`0059_identity_trims.sql`")
+		says("deployment.md", "[Rolling back below 0059](#rolling-back-below-0059)")
+		says("platform-sign-in.md", "[Rolling back below 0059](deployment.md#rolling-back-below-0059)")
+	})
+
 	t.Run("the recovery notice", func(t *testing.T) {
 		for _, line := range []string{"done: the platform holds no document with the notice",
 			"not yet: the platform must not go back below its release that reads the notice",

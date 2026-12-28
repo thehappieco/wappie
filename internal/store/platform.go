@@ -116,8 +116,8 @@ func ValidPlatformWrap(wrap []byte) bool {
 // ---------------------------------------------------------------------------
 
 // PlatformPins keeps the first product key seen for each (sub,
-// product_key_id), insert only: the table's trigger refuses any update or
-// delete.
+// product_key_id), insert only: the table's trigger refuses any update, and
+// any delete but of a pin 13 months past its use (TrimIdentityRecords).
 type PlatformPins struct{ pool *pgxpool.Pool }
 
 func NewPlatformPins(pool *pgxpool.Pool) *PlatformPins { return &PlatformPins{pool: pool} }
@@ -429,7 +429,9 @@ type queryRower interface {
 
 // readTicket reads (or, with spend, consumes) a live ticket of one of kinds,
 // and checks it against the pin it was issued from: pins are insert only,
-// so a mismatch means a tampered row.
+// so a mismatch means a tampered row. Spending holds the pin's row to the
+// commit, so the trim of old pins (TrimIdentityRecords) leaves that pin; where
+// the trim came first, this waits for it, and the ticket is then not valid.
 func readTicket(ctx context.Context, q queryRower, sum []byte, spend bool, kinds []string) (PlatformTicket, error) {
 	var t PlatformTicket
 	var user *uuid.UUID
@@ -444,7 +446,8 @@ func readTicket(ctx context.Context, q queryRower, sum []byte, spend bool, kinds
 			WHERE ticket_hash = $1 AND used_at IS NULL AND expires_at > now() AND kind = ANY ($2)
 			RETURNING kind, sub, product_key_id, product_key, email, name, user_id, auth_time, expires_at)
 			SELECT t.kind, t.sub, t.product_key_id, t.product_key, t.email, t.name, t.user_id, t.auth_time, t.expires_at, p.product_key
-			FROM spent t JOIN platform_key_pins p ON p.sub = t.sub AND p.product_key_id = t.product_key_id`
+			FROM spent t JOIN platform_key_pins p ON p.sub = t.sub AND p.product_key_id = t.product_key_id
+			FOR KEY SHARE OF p`
 	}
 	err := q.QueryRow(ctx, query, sum, kinds).Scan(&t.Kind, &t.Sub, &t.ProductKeyID, &t.ProductKey, &t.Email, &t.Name, &user, &authTime, &expires, &pinned)
 	if errors.Is(err, pgx.ErrNoRows) {
