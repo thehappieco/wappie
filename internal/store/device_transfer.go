@@ -364,8 +364,11 @@ func (d *Devices) TransferPersonal(ctx context.Context, source, actor, device, t
 		if _, err = tx.Exec(ctx, `SELECT set_config('app.tenant_id',$1,true)`, target.String()); err != nil {
 			return err
 		}
-		// A person's pause stays theirs; any other is now the move's.
-		if _, err = tx.Exec(ctx, `UPDATE devices SET tenant_id=$2,status='offline',status_reason='moved to Personal',paused=true,
+		// A person's pause stays theirs; any other is now the move's. A number
+		// WhatsApp logged out stays so: there it is linked again, not resumed.
+		if _, err = tx.Exec(ctx, `UPDATE devices SET tenant_id=$2,paused=true,
+			status=CASE WHEN status IN ('logged_out','banned') THEN status ELSE 'offline' END,
+			status_reason=CASE WHEN status IN ('logged_out','banned') THEN status_reason ELSE 'moved to Personal' END,
 			pause_cause=CASE WHEN pause_cause='person' THEN 'person' ELSE 'move' END WHERE id=$1`, device, target); err != nil {
 			return err
 		}

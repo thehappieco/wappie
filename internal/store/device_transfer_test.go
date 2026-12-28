@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"testing"
@@ -127,6 +128,45 @@ func TestMovePersonalPreservesArchiveAndRevokesSourceAccess(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("stale source write accepted")
+	}
+}
+
+// A number WhatsApp logged out stays logged out in Personal: its phone can be
+// linked again there at once, without a resume that can only fail.
+func TestMovePersonalKeepsALoggedOutNumberLoggedOut(t *testing.T) {
+	for _, tc := range []struct{ status, reason, wantStatus, wantReason string }{
+		{"logged_out", "logged out from the phone", "logged_out", "logged out from the phone"},
+		{"banned", "banned by WhatsApp", "banned", "banned by WhatsApp"},
+		{"online", "", "offline", "moved to Personal"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			a := newArchive(t)
+			ctx := context.Background()
+			owner, target := transferOwner(t, a, "owner")
+			if err := pg.InTenantTx(ctx, a.pool, a.tenant.String(), func(tx pgx.Tx) error {
+				tag, err := tx.Exec(ctx, `UPDATE devices SET status=$2,status_reason=$3,paused=true,pause_cause='person' WHERE id=$1`, a.device, tc.status, tc.reason)
+				if err == nil && tag.RowsAffected() != 1 {
+					err = fmt.Errorf("%d rows", tag.RowsAffected())
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			d := store.NewDevices(a.pool)
+			if _, err := d.TransferPersonal(ctx, a.tenant, owner, a.device, target); err != nil {
+				t.Fatal(err)
+			}
+			var status, reason string
+			var paused bool
+			if err := pg.InTenantTx(ctx, a.pool, target.String(), func(tx pgx.Tx) error {
+				return tx.QueryRow(ctx, `SELECT status,status_reason,paused FROM devices WHERE id=$1`, a.device).Scan(&status, &reason, &paused)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if status != tc.wantStatus || reason != tc.wantReason || !paused {
+				t.Fatalf("moved: status %q reason %q paused %v", status, reason, paused)
+			}
+		})
 	}
 }
 
