@@ -469,10 +469,22 @@ export interface DeletedNumber extends RecoveryStatus {
   recoverable_until: string
   recoverable: boolean
   purging: boolean
+  /**
+   * Its purge began, going on or left half done: part of it may be gone, and
+   * it is never recovered. An older server sends none.
+   */
+  purge_started?: boolean
   bytes: number
   /** The deletion's word on WhatsApp, as an already:true device.deleted carries it, from what the server stored. */
   unlinked: boolean
   note_code: DeletionNoteCode
+  /**
+   * What a relink would answer once the number is recovered, if WhatsApp has
+   * unlinked it: read_only, no_reader, number_held, capacity_reached (place
+   * is 'waiting') or '' only. Absent for a banned number, for one whose purge
+   * began, and when the server cannot say, as an older one.
+   */
+  relink?: RelinkLook
 }
 
 export interface DeletedNumbers {
@@ -492,6 +504,9 @@ export interface DeviceRecoverChecked extends RecoveryStatus {
   others: OtherAccessRef[]
   all_number_keys: AllNumberKey[]
   recoverable: boolean
+  /** DeletedNumber's. */
+  purge_started?: boolean
+  relink?: RelinkLook
 }
 
 export interface DeviceRecovered extends RecoveryStatus {

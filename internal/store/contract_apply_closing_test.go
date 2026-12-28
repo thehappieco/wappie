@@ -296,8 +296,11 @@ func documentEndsAHalfPurge(t *testing.T, status string) {
 	if _, err := devices.Recover(ctx, p.personal, p.user, begun); !errors.Is(err, store.ErrRecoveryClosed) {
 		t.Fatalf("its recovery: %v", err)
 	}
-	if mine, err := devices.ListDeleted(ctx, p.personal, p.user); err != nil || len(mine) != 1 || mine[0].Purging || mine[0].Recoverable {
+	if mine, err := devices.ListDeleted(ctx, p.personal, p.user); err != nil || len(mine) != 1 || mine[0].Purging || mine[0].Recoverable || !mine[0].PurgeStarted {
 		t.Fatalf("the owner's list: %+v %v", mine, err)
+	}
+	if check, err := devices.RecoverCheck(ctx, p.personal, p.user, begun); err != nil || check.Recoverable || !check.PurgeStarted {
+		t.Fatalf("its preflight: %+v %v", check, err)
 	}
 	now, err := devices.PurgeNow(ctx, p.personal, p.user, begun)
 	if err != nil || now.Already || now.PurgeAfter.After(w.at(t, "0 seconds")) {

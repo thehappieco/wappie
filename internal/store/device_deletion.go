@@ -968,7 +968,29 @@ type DeletedNumber struct {
 	// whose reply was lost words its banner from the list.
 	Unlinked bool
 	NoteCode string
+	// PurgeStarted is a purge that began, going on or left half done: part
+	// of the number may be gone, and it is never recovered.
+	PurgeStarted bool
+	Relink       RelinkFacts
 	RecoveryState
+}
+
+// RelinkFacts is what a relink of a deleted number would be judged on once
+// the number is back, as stored: a deletion keeps them all
+// (relink.Service.LookBack).
+type RelinkFacts struct {
+	// Identity is as RelinkRow has it: either half maybe empty.
+	Identity wa.Identity
+	Epoch    int
+	// KeyHeld is Devices.KeyHeld's answer, which KeyHolders is not: a
+	// suspended person's copy counts.
+	KeyHeld bool
+}
+
+// relinkFactsSQL is RelinkFacts of a row d of devices, in four columns: the
+// phone number, the LID, the epoch and KeyHeld.
+func relinkFactsSQL(d string) string {
+	return `coalesce(` + d + `.pn, ''), coalesce(` + d + `.lid, ''), ` + d + `.current_epoch, ` + keyHeldSQL(d)
 }
 
 // RecoveryState is what a recovery gives back, and how.
@@ -1018,7 +1040,8 @@ func (d *Devices) ListDeleted(ctx context.Context, tenant, actor uuid.UUID) ([]D
 			rows, err := tx.Query(ctx, `SELECT d.id, d.label, d.push_name, coalesce(d.pn, ''), d.deleted_at,
 				coalesce(nullif(u.name, ''), u.email, h.email, ''), `+purgeShownSQL("d")+`,
 				d.purge_started_at IS NULL AND d.purge_after > clock_timestamp() AND NOT `+closingOpenSQL("d.tenant_id")+`, `+purgingSQL("d")+`,
-				d.status, d.status_reason, d.wa_leftover IS NOT NULL, d.wa_leftover->>'jid', (d.wa_leftover->>'registration_id')::bigint
+				d.status, d.status_reason, d.wa_leftover IS NOT NULL, d.wa_leftover->>'jid', (d.wa_leftover->>'registration_id')::bigint,
+				d.purge_started_at IS NOT NULL, `+relinkFactsSQL("d")+`
 				FROM devices d
 				LEFT JOIN users u ON u.id = d.deleted_by
 				LEFT JOIN workspace_member_history h ON h.tenant_id = d.tenant_id AND h.user_id = d.deleted_by
@@ -1034,8 +1057,11 @@ func (d *Devices) ListDeleted(ctx context.Context, tenant, actor uuid.UUID) ([]D
 			}
 			listed, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
 				var n row
+				var pn, lid string
 				err := r.Scan(&n.DeviceID, &n.Label, &n.PushName, &n.PN, &n.DeletedAt, &n.DeletedByName, &n.RecoverableUntil,
-					&n.Recoverable, &n.Purging, &n.Status, &n.StatusReason, &n.leftover, &n.jid, &n.reg)
+					&n.Recoverable, &n.Purging, &n.Status, &n.StatusReason, &n.leftover, &n.jid, &n.reg,
+					&n.PurgeStarted, &pn, &lid, &n.Relink.Epoch, &n.Relink.KeyHeld)
+				n.Relink.Identity = wa.Identity{PN: parseJID(pn), LID: parseJID(lid)}
 				n.Unlinked, n.NoteCode = !n.leftover, noteCode(n.leftover, n.StatusReason)
 				return n, err
 			})
@@ -1083,6 +1109,9 @@ type RecoveryCheck struct {
 	Others        []OtherAccess
 	AllNumberKeys []AllNumberKey
 	Recoverable   bool
+	// PurgeStarted and Relink are DeletedNumber's.
+	PurgeStarted bool
+	Relink       RelinkFacts
 	RecoveryState
 }
 
@@ -1164,18 +1193,20 @@ func (d *Devices) RecoverCheck(ctx context.Context, tenant, actor, device uuid.U
 		}
 		if err := withQuarantine(ctx, tx, func() error {
 			var status wa.Status
-			var reason string
+			var reason, pn, lid string
 			var jid *string
 			var reg *int64
 			err := tx.QueryRow(ctx, `SELECT purge_started_at IS NULL AND purge_after > clock_timestamp() AND NOT `+closingOpenSQL("devices.tenant_id")+`, status, status_reason,
-				wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint
-				FROM devices WHERE id = $1 AND deleted_at IS NOT NULL`, device).Scan(&out.Recoverable, &status, &reason, &jid, &reg)
+				wa_leftover->>'jid', (wa_leftover->>'registration_id')::bigint, purge_started_at IS NOT NULL, `+relinkFactsSQL("devices")+`
+				FROM devices WHERE id = $1 AND deleted_at IS NOT NULL`, device).Scan(&out.Recoverable, &status, &reason, &jid, &reg,
+				&out.PurgeStarted, &pn, &lid, &out.Relink.Epoch, &out.Relink.KeyHeld)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
 			if err != nil {
 				return err
 			}
+			out.Relink.Identity = wa.Identity{PN: parseJID(pn), LID: parseJID(lid)}
 			readers, err := readersTx(ctx, tx, tenant, device)
 			if err != nil {
 				return err

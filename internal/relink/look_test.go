@@ -113,3 +113,33 @@ func TestLookIsCheckWithNoSideEffect(t *testing.T) {
 		t.Fatalf("a look wrote to the log: %s", lines.String())
 	}
 }
+
+// LookBack judges a deleted number on the facts it is given, whatsmeow's map
+// filling a missing half as for a live one, and asks for a place last.
+func TestLookBack(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t)
+	svc := &relink.Service{Devices: w.devices, Pairer: &fakePairer{}, Log: slog.New(slog.DiscardHandler)}
+	pn := types.JID{User: ownPN, Device: 3, Server: types.DefaultUserServer}
+	half := wstore.RelinkFacts{Identity: wa.Identity{PN: pn}, Epoch: 1, KeyHeld: true}
+	look := func(name string, n wstore.RelinkFacts, noPlace bool, want string) {
+		t.Helper()
+		r, err := svc.LookBack(ctx, w.tenant, uuid.New(), n, noPlace)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got := ""
+		if r != nil {
+			got = r.Code
+		}
+		if got != want {
+			t.Fatalf("%s: %q, want %q", name, got, want)
+		}
+	}
+	look("half an identity", half, true, relink.CodeReadOnly)
+	svc.LIDs = phoneBook{lid: types.NewJID(ownLID, types.HiddenUserServer)}
+	look("a half the map fills", half, false, "")
+	look("no place", half, true, relink.CodeCapacityReached)
+	half.KeyHeld = false
+	look("nobody holds the key", half, true, relink.CodeNoReader)
+}

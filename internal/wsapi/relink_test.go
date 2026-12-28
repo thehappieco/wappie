@@ -551,6 +551,137 @@ func TestDeviceInfoSaysWhyNoRelink(t *testing.T) {
 	}
 }
 
+// A deleted number's relink, in the deleted list and in the recovery's
+// preflight, is what device.info says once the number is back.
+func TestDeletedNumberSaysWhyNoRelink(t *testing.T) {
+	ctx := context.Background()
+	c := newRelinkConsole(t)
+	token := c.account(t, "owner@acme.test", "owner")
+	session, err := c.users.Session(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, hello := session.UserID, wsapi.Hello{Session: token}
+	device := c.loggedOut(t, owner)
+	id := uuid.MustParse(device)
+	other, err := c.devices.Create(ctx, c.tenant.String(), "Outro", wa.ModePassive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suspended, err := c.users.Session(ctx, c.account(t, "reader@acme.test", "member"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// said is what the list and the preflight say of the number: the same.
+	said := func(name string) (wsapi.DeletedNumber, string) {
+		t.Helper()
+		f := ask(t, c.console, hello, wsapi.TypeDevicesDeleted, nil)
+		list := payload[wsapi.DeletedNumbers](t, f)
+		if len(list.Numbers) != 1 {
+			t.Fatalf("%s: the list %s", name, f.Payload)
+		}
+		var rows struct {
+			Numbers []struct {
+				Relink json.RawMessage `json:"relink"`
+			} `json:"numbers"`
+		}
+		if err := json.Unmarshal(f.Payload, &rows); err != nil {
+			t.Fatal(err)
+		}
+		f = ask(t, c.console, hello, wsapi.TypeDeviceRecoverCheck, wsapi.DeviceRef{DeviceID: device})
+		var check struct {
+			Relink json.RawMessage `json:"relink"`
+			Purge  *bool           `json:"purge_started"`
+		}
+		if err := json.Unmarshal(f.Payload, &check); err != nil {
+			t.Fatal(err)
+		}
+		n, wire := list.Numbers[0], string(rows.Numbers[0].Relink)
+		if string(check.Relink) != wire || check.Purge == nil || *check.Purge != n.PurgeStarted {
+			t.Fatalf("%s: the list says %s, purge_started %v; the preflight %s", name, wire, n.PurgeStarted, f.Payload)
+		}
+		return n, wire
+	}
+	exclude := func(readers ...uuid.UUID) {
+		t.Helper()
+		if _, err := c.devices.Quarantine(ctx, c.tenant, owner, id, readers); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, code string
+		set, undo  func()
+	}{
+		{"nothing against it", "", func() {}, func() {}},
+		{"half an identity", wsapi.ErrCodeReadOnly, func() { c.inTenant(t, `UPDATE devices SET lid = NULL WHERE id = $1`, device) },
+			func() { c.inTenant(t, `UPDATE devices SET lid = $2 WHERE id = $1`, device, relinkLID+":3@lid") }},
+		{"nobody holds its key", wsapi.ErrCodeNoReader, func() {
+			c.inTenant(t, `UPDATE device_archive_keys SET retired_at = now() WHERE device_id = $1`, device)
+		}, func() {
+			c.inTenant(t, `UPDATE device_archive_keys SET retired_at = NULL WHERE device_id = $1`, device)
+		}},
+		{"its account linked as another number", wsapi.ErrCodeNumberHeld, func() {
+			c.inTenant(t, `UPDATE devices SET pn = $2, status = 'online' WHERE id = $1`, other.ID, relinkPN+":9@s.whatsapp.net")
+		}, func() { c.inTenant(t, `UPDATE devices SET pn = NULL, status = 'new' WHERE id = $1`, other.ID) }},
+		{"no place", wsapi.ErrCodeCapacityReached, func() {
+			c.inTenant(t, `INSERT INTO workspace_capacity (tenant_id, max_devices) VALUES ($1, 0)`, c.tenant)
+		}, func() { c.inTenant(t, `DELETE FROM workspace_capacity WHERE tenant_id = $1`, c.tenant) }},
+	} {
+		tc.set()
+		exclude()
+		n, wire := said(tc.name)
+		if want := `{"code":"` + tc.code + `"}`; wire != want || n.PurgeStarted || !n.Recoverable {
+			t.Fatalf("%s: relink %s of %+v, want %s", tc.name, wire, n, want)
+		}
+		if _, err := c.devices.Recover(ctx, c.tenant, owner, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, back := c.detailOf(t, hello, device); back != wire {
+			t.Fatalf("%s: relink %s while deleted, %s once back", tc.name, wire, back)
+		}
+		tc.undo()
+	}
+
+	// Only a suspended person holds the key: key_holders does not count the
+	// copy, and the relink does.
+	keys := store.NewKeys(c.pool)
+	if err := keys.PutGrant(ctx, store.Grant{TenantID: c.tenant, DeviceID: id, UserID: suspended.UserID, Epoch: 1, SealedDSK: []byte("grant"),
+		Fingerprint: grantFingerprint(t, keys, c.tenant, id, 1)}, &owner); err != nil {
+		t.Fatal(err)
+	}
+	exclude(suspended.UserID)
+	c.excluded(t, `DELETE FROM device_key_grants WHERE device_id = $1 AND user_id = $2`, id, owner)
+	c.excluded(t, `UPDATE users SET status = 'disabled' WHERE id = $1`, suspended.UserID)
+	if n, wire := said("a suspended holder"); wire != `{"code":""}` || n.KeyHolders != 0 {
+		t.Fatalf("a suspended holder: relink %s, %d key holders", wire, n.KeyHolders)
+	}
+
+	// Absent for a banned number, and for one whose purge began, which says so.
+	c.excluded(t, `UPDATE devices SET status = 'banned' WHERE id = $1`, id)
+	if n, wire := said("banned"); wire != "" || n.PurgeStarted {
+		t.Fatalf("banned: relink %s of %+v", wire, n)
+	}
+	c.excluded(t, `UPDATE devices SET status = 'logged_out', purge_started_at = clock_timestamp() WHERE id = $1`, id)
+	if n, wire := said("half purged"); wire != "" || !n.PurgeStarted || n.Recoverable {
+		t.Fatalf("half purged: relink %s of %+v", wire, n)
+	}
+}
+
+// excluded is inTenant with deleted numbers visible.
+func (c *relinkConsole) excluded(t *testing.T, query string, args ...any) {
+	t.Helper()
+	ctx := context.Background()
+	if err := pg.InTenantTx(ctx, c.pool, c.tenant.String(), func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.device_quarantine', 'on', true)`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, query, args...)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Only a signed-in owner or admin is told why: a member who reads the number,
 // or manages it too, and an API key of any scope get the detail without it.
 func TestDeviceInfoRelinkWho(t *testing.T) {
