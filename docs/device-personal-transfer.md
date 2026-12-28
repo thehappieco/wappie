@@ -28,7 +28,7 @@ A key or a connection whose creator is gone still counts. These do not: keys for
 
 `device.transfer.preview` answers `eligible: false`, `reason_code: "others_have_access"` and `others`, and `device.transfer` answers the error `others_have_access` with the same list in `others`. Each entry has a `kind` (`person`, `service`, `assistant`, `ai` or `key`), `why` (`read`, `send`, `manage`, `key`, or `old_key` for a grant only at an older epoch, which still opens older history), and, as they apply, `status`, `user_id`, `name`, `email`, `connection_id`, `client_name`, `key_id`, `key_name` and `created_by_name`. The preview also lists what the move would narrow and end (`keys`, `all_number_keys`, `assistants_ended`); the reply says what it did (`keys_narrowed`, `assistants_ended`).
 
-The console gives each entry its way out: remove a person's or service account's access to the number (a disabled member can only be removed from the workspace), end the assistant or AI authorization under MCP or AI, or revoke the key under Integrations (and create another one without this number if it is still in use). Then **Check again**.
+The console gives each entry its way out: remove a person's or service account's access to the number (a disabled member can only be removed from the workspace), end the assistant or AI authorization under Assistants or AI, or revoke the key under Integrations (and create another one without this number if it is still in use). Then **Check again**.
 
 A server announces this rule with `device.transfer.access` in the welcome's features. An older server moves the number anyway and removes everyone else's access, so a console must not tell an owner that nobody else has access unless the server announces it.
 

@@ -74,7 +74,7 @@ reader, with or without text:
 
 ## Connect an assistant
 
-The console's **MCP** panel shows workspace owners and administrators one
+The console's **Assistants** page shows workspace owners and administrators one
 connector address and how to add it in Claude and Claude Code (from reader
 0.6.0, in any MCP client: [below](#any-mcp-client-reader-060)). The
 assistant then sends the browser back to the console to choose the numbers
@@ -96,18 +96,18 @@ metadata connector. `https://mcp.wappie.thehappie.co/mcp` is the attested
 reader: it reads metadata the same way, and also message text in workspaces
 where Wappie has enabled it and the approver switched it on, and attachments
 where Wappie has enabled those too and the approver switched them on as well.
-The console's MCP panel shows the second address to workspaces the attested
+The console's Assistants page shows the second address to workspaces the attested
 reader allows and the first to every other. The steps below use the first
 address; the second works the same way in every host.
 Wappie has tested two hosts, Claude and Claude Code. Every host takes the
 address as it is — **nothing to install**:
 
-- **Claude** (claude.ai, Desktop, mobile): the console's MCP panel and the
+- **Claude** (claude.ai, Desktop, mobile): the console's Assistants page and the
   Wappie page have a **Connect to Claude** button, Claude's prefilled "add
   custom connector" dialog; or paste the address in Customize → Connectors →
   + → Add custom connector. On Team and Enterprise an owner adds it once for
   the organisation, in Organization settings → Connectors → Add → Custom → Web
-  (the panel also links the same prefilled dialog on that admin path), and
+  (the page also links the same prefilled dialog on that admin path), and
   members then click Connect on it.
 - **Claude Code**: `claude mcp add --transport http --scope user wappie
   https://api.wappie.thehappie.co/mcp`, then `/mcp` to sign in.
@@ -172,7 +172,7 @@ Code. The consent card always leads with the client's verified domain.
   and the reading limits in [who can read what](#who-can-read-what) apply.
 - **Connection token**, for tools that cannot sign in with OAuth but can
   send a fixed header (Cursor, Windsurf, Gemini CLI, n8n, OpenCode,
-  mcp-remote, scripts): in the console's MCP tab, an owner or administrator
+  mcp-remote, scripts): on the console's Assistants page, an owner or administrator
   creates a token, chooses its numbers, what it may read, its validity (text
   1 day by default), its history window and, optionally, the networks it may
   be used from, and copies it once into the computer's keychain. The tool
@@ -199,7 +199,7 @@ same browser approved that same request. The archive server relays the sealed
 bundle as an opaque blob and records the connection; it never sees the key
 inside. A workspace can hold five live connections (ten from the server
 release that prepares reader 0.6.0, of which at most three untested
-assistants or tokens); each is listed in the console's MCP panel and can be
+assistants or tokens); each is listed on the console's Assistants page and can be
 revoked there, which revokes its API key in the same transaction. Revocation stops future reads; it cannot retract metadata
 already returned. An approval that is not completed within twenty minutes
 expires with its provisional key. The approver must read every number they
@@ -325,7 +325,7 @@ discovery adds `endpoints.mcp_server_attested`.
 
 Message text is a separate switch. Who may use it is decided in two halves:
 the operator's, in these variables, and each workspace's own, which its
-owner sets in the console's MCP tab ("What assistants may do in this
+owner sets on the console's Assistants page ("What assistants may do in this
 workspace", `GET` and `PUT /v1/mcp/workspace`) for text, attachments, drafts
 and AI ([contract](mcp-enclave.md#1935-fewer-steps-without-a-new-image-a1-to-a7)):
 
