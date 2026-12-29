@@ -1550,11 +1550,6 @@ func bootstrap(args []string) error {
 		return err
 	}
 	defer closeAll()
-	// Before the tenant: a refused bootstrap leaves nothing behind.
-	if err := cliKeysGate(ctx, a.apiKeys, *selfHosted); err != nil {
-		return fmt.Errorf("bootstrap: %w", err)
-	}
-
 	// At enforce workspaces come from the platform. There is no row to lock:
 	// a tenant made as the contract switches is one no document names, which
 	// "whatserverd tenants" shows.
@@ -1564,6 +1559,10 @@ func bootstrap(args []string) error {
 	}
 	if contract.Enforcing() {
 		return errors.New("bootstrap: workspaces come from The Happie Co while the contract is at enforce; create it there")
+	}
+	// Before the tenant: a refused bootstrap leaves nothing behind.
+	if err := cliKeysGate(ctx, a.apiKeys, *selfHosted); err != nil {
+		return fmt.Errorf("bootstrap: %w", err)
 	}
 
 	// Names are not unique — two real companies may share one — but creating a

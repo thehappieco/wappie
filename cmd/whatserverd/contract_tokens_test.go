@@ -270,8 +270,14 @@ func TestStatusLinesKeepTheirPrefixes(t *testing.T) {
 	cfg := config.Contract{Socket: "/run/platform/contract.sock"}
 	loaded := membership.Loaded{PID: 7, LoadedAt: now.Add(-time.Hour), Reloads: 1, Current: "0123456789ab", Other: "none", Error: "none"}
 	files := sealed{present: true, state: "steady", current: "0123456789ab", other: "none"}
-	// The settings part off (step 12a): no line, no finding.
-	settingsOff := statusParts{settings: store.ContractSettingsStatus{Now: now, State: store.ContractSettingsState{Mode: store.SettingsOff}}}
+	// Every other part off: their lines as they are with nothing on, and no
+	// finding.
+	partsOff := statusParts{
+		settings: store.ContractSettingsStatus{Now: now, State: store.ContractSettingsState{Mode: store.SettingsOff, Assistants: store.AssistantsOff}},
+		trial:    store.TrialKeyState{CodesAt: now.Add(-time.Hour)},
+		cloud:    store.ContractCloudStatus{Mode: store.CloudOff, Now: now, UpdatedAt: now.Add(-time.Hour)},
+	}
+	partsOff.entitlements.State.Mode, partsOff.entitlements.Now = store.EntOff, now
 	want := []string{
 		"mode: observe (since 2026-10-26T12:00:00Z)",
 		"transport: socket",
@@ -283,19 +289,40 @@ func TestStatusLinesKeepTheirPrefixes(t *testing.T) {
 		"feed: last page 2s ago (2026-10-27T11:59:58Z)",
 		"subs: held 1, followed 1, subscriptions 1, round done",
 		"last error: none",
+		"apply: no dry run read",
+		"holds: 0 open; 0 not told to the platform",
+		"kept services: 0",
+		"suspended by a document: 0 accounts, 0 teams",
+		"closings: 0 open (0 not confirmed, 0 waiting for approval, 0 approved), 0 forgotten and not unsubscribed, 0 cancelled",
 		"platform workspaces: 1",
 		"  0199b1e0-0000-7000-8000-0000000000aa personal open named 1h0m0s ago (2026-10-27T11:00:00Z), snapshot 1m0s ago (2026-10-27T11:59:00Z), events pending 0 parked 0 coalesced 0",
+		"entitlements: off",
+		"entitlements usage: off",
+		"entitlements feed: cursor 0, published_through none, last page never",
+		"entitlements ack: through none, refusals owed 0",
+		"entitlements documents: 0 applied, 0 kept for workspaces not named, 0 placeholders",
+		"entitlements usage reports: 0 workspaces",
+		"trial key: none (items have no code)",
+		"trial codes: suspended since 2026-10-27T11:00:00Z",
+		"link checks (24 h): 0 answered, 0 failed; would refuse: 0",
+		"cloud: off (since 2026-10-27T11:00:00Z), heartbeat never (stale), version unknown",
+		"cloud: documents 0, delivered again and waiting over 5 minutes 0, unanswered while fresh over 5 minutes 0, installations sections parked 0",
+		"assistants: off",
+		"assistants: integrations sections 0 (sent; 0 accepted, 0 parked, 0 local_invalid)",
+		"assistants: mcp sections 0 (sent; 0 accepted, 0 parked, 0 local_invalid)",
+		"assistants: ai.* and mcp.* commands delivered again and open 0 (oldest taken never)",
 		"person invitations pending: 0 in 0 local teams",
 	}
 	workspace := regexp.MustCompile(`\s+([0-9a-f-]{36}) (personal|team) (\S+) named (.+?), snapshot (.+?), events pending (\d+) parked (\d+) coalesced (\d+)(.*)$`)
 	prefixes := []string{"mode:", "transport:", "secrets (server):", "secrets (files):", "generation:", "published_through:", "feed:", "subs:",
-		"last error:", "platform workspaces:", "person invitations pending:", "finding:"}
+		"last error:", "platform workspaces:", "person invitations pending:", "finding:", "apply", "holds:", "kept services:",
+		"suspended by a document:", "closings:", "entitlements", "trial ", "link checks", "cloud:", "assistants:", "settings"}
 	for _, mode := range []string{store.TokensOff, store.TokensOn} {
 		ts := store.TokenStatus{Mode: mode, ModeChangedAt: now.Add(-time.Hour), Cursor: 9, PublishedThrough: at(time.Second),
 			CaughtUpAt: at(time.Second), ReadAt: at(time.Second), AckThrough: 9, AckSentAt: at(time.Second), UsageSentAt: at(30 * time.Second),
 			PassGeneration: &gen, PassDoneAt: at(time.Hour), Live: 2}
 		var out bytes.Buffer
-		if err := statusReport(&out, st, ts, settingsOff, cfg, loaded, true, nil, files, true); err != nil {
+		if err := statusReport(&out, st, ts, partsOff, cfg, loaded, true, nil, files, true); err != nil {
 			t.Fatalf("tokens %s: %v\n%s", mode, err, out.String())
 		}
 		lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
@@ -1818,7 +1845,8 @@ func TestServeChecksTokenStopRecordBeforeStarting(t *testing.T) {
 		t.Fatalf("a dev server checked its stop record: %+v", quiet.lines)
 	}
 
-	// In serve, right after the ledger's check, before "starting".
+	// In serve (runServe), after either setup and right after the ledger's
+	// check, before "starting".
 	file, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -1826,7 +1854,7 @@ func TestServeChecksTokenStopRecordBeforeStarting(t *testing.T) {
 	var order []string
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "serve" {
+		if !ok || fn.Name.Name != "runServe" {
 			continue
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -1836,7 +1864,7 @@ func TestServeChecksTokenStopRecordBeforeStarting(t *testing.T) {
 			}
 			switch f := call.Fun.(type) {
 			case *ast.Ident:
-				if f.Name == "setup" || f.Name == "checkDeletionLedger" || f.Name == "checkTokenStopRecord" {
+				if f.Name == "setupMaintenance" || f.Name == "setup" || f.Name == "checkDeletionLedger" || f.Name == "checkTokenStopRecord" {
 					order = append(order, f.Name)
 				}
 			case *ast.SelectorExpr:
@@ -1850,7 +1878,7 @@ func TestServeChecksTokenStopRecordBeforeStarting(t *testing.T) {
 			return true
 		})
 	}
-	if !slices.Equal(order, []string{"setup", "checkDeletionLedger", "checkTokenStopRecord", "starting"}) {
+	if !slices.Equal(order, []string{"setupMaintenance", "setup", "checkDeletionLedger", "checkTokenStopRecord", "starting"}) {
 		t.Fatalf("serve's order: %v", order)
 	}
 }

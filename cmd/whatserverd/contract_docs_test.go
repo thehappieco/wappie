@@ -55,7 +55,7 @@ func contractCode(t *testing.T) string {
 	t.Helper()
 	var b strings.Builder
 	for _, dir := range []string{".", "../../internal/membership", "../../internal/store", "../../internal/authapi",
-		"../../internal/wsapi", "../../internal/mcpauth", "../../internal/config"} {
+		"../../internal/wsapi", "../../internal/mcpauth", "../../internal/config", "../../internal/numberacts"} {
 		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
 		if err != nil {
 			t.Fatal(err)
