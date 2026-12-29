@@ -13,7 +13,7 @@ import (
 )
 
 // TokenWatch wakes a token's open sockets and media streams when something
-// token auth reads changes (the plan's 4.6): 0053's triggers NOTIFY
+// token auth reads changes (the plan's 4.6): 0061's triggers NOTIFY
 // store.ContractTokensChannel with a token's id, or "all", and ListenTokens
 // hands each notice to Notify. Only token sockets and streams register, so
 // a notice wakes no person's or key's. The wake is an early check only: the

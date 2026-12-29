@@ -177,10 +177,10 @@
 --                          the lowest free one at its insert or move-out
 --                          (devices_ordinal), kept across a deletion and a
 --                          recovery, freed by the purge; NULL past 9999.
---   api_keys.origin, api_keys.revoke_reason
---                          how a key was issued (rest, cli, mcp_setup,
---                          legacy_mcp), backfilled once by api_key_class,
---                          and platform_tokens for a key the retirement
+--   api_keys.origin        how a key was issued (rest, cli, mcp_setup,
+--                          legacy_mcp), backfilled once by api_key_class.
+--   api_keys.revoke_reason 0057's column, whose check also takes
+--                          platform_tokens, for a key the retirement
 --                          revoked.
 --
 -- Every change to a token, its perms, its sticky row or its stops (but a
@@ -193,12 +193,12 @@
 -- from another table (DB25): a NOTIFY takes no row lock.
 --
 -- Down-step (additive migration; `migrate.Run` refuses a binary that does not
--- know version 53, so rolling back below it needs this first). Run only with
+-- know version 61, so rolling back below it needs this first). Run only with
 -- `wappie-api` and `wappie-billing` stopped, after `whatserverd contract
 -- tokens off` (or `contract mode off`, which turns tokens off too), after
--- checking this file against `migration53_sha256` in the release's
+-- checking this file against `migration61_sha256` in the release's
 -- RELEASE.json, as the table owner. It refuses while tokens are on, and while
--- schema_migrations holds a version above 53; a refusal changes nothing. It
+-- schema_migrations holds a version above 61; a refusal changes nothing. It
 -- loses the token records (the platform republishes them from 0 after a
 -- re-upgrade, and a reset never widens), the token identities and their
 -- grants (counted; users and device_key_grants are forced row-level
@@ -208,19 +208,20 @@
 -- what retention let go, a line of a stop it let go before the down-step
 -- comes back too, as the stop of a selector Wappie does not hold) and the
 -- retirement's record (counted); the keys the retirement revoked stay
--- revoked, as 0050's did. Rolling back below 0053 leaves the stop record
+-- revoked, as 0050's did, with no reason, since 0057's check does not know
+-- theirs. Rolling back below 0061 leaves the stop record
 -- (WS_TOKEN_STOP_RECORD) with nothing that trims it: an older binary knows
 -- nothing of it. Trim it by hand, dropping each line whose at is over 365
 -- days old, or delete it once no re-upgrade will replay it
--- (docs/deployment.md, "Rolling back below 0053"). The same goes for the
+-- (docs/deployment.md, "Rolling back below 0061"). The same goes for the
 -- old file when WS_TOKEN_STOP_RECORD is changed or blanked.
 --
 --      BEGIN;
 --      SELECT pg_advisory_xact_lock(6289348710053007958);
 --      DO $$
 --      BEGIN
---        IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > 53) THEN
---          RAISE EXCEPTION 'a migration after 0053 is applied; run its down-step first';
+--        IF EXISTS (SELECT 1 FROM schema_migrations WHERE version > 61) THEN
+--          RAISE EXCEPTION 'a migration after 0061 is applied; run its down-step first';
 --        END IF;
 --        IF (SELECT mode FROM contract_token_state) <> 'off' THEN
 --          RAISE EXCEPTION 'tokens are on: run whatserverd contract tokens off first';
@@ -304,12 +305,14 @@
 --        contract_token_sticky_guard(), contract_token_dates_guard();
 --      ALTER TABLE users DROP CONSTRAINT users_token_identity_shape, DROP COLUMN token_identity;
 --      ALTER TABLE devices DROP COLUMN ordinal;
---      ALTER TABLE api_keys DROP COLUMN origin, DROP COLUMN revoke_reason;
---      DELETE FROM schema_migrations WHERE version = 53;
+--      UPDATE api_keys SET revoke_reason = NULL WHERE revoke_reason = 'platform_tokens';
+--      ALTER TABLE api_keys DROP COLUMN origin, DROP CONSTRAINT api_keys_revoke_reason_check,
+--          ADD CONSTRAINT api_keys_revoke_reason_check CHECK (revoke_reason IN ('contract', 'orphan_service'));
+--      DELETE FROM schema_migrations WHERE version = 61;
 --      COMMIT;
 --
 -- The tables' own triggers, policies and constraints go with them. It runs
--- first: 0053 down, then 0052 down (whose guard refuses while 53 is
+-- first: 0061 down, then 0060 down (whose guard refuses while 61 is
 -- applied), and so on.
 
 -- wappie-billing keeps running through this migration, as through 0051: the
@@ -801,7 +804,9 @@ CREATE TRIGGER contract_dirty_device_update AFTER UPDATE ON devices FOR EACH ROW
     EXECUTE FUNCTION contract_mark_dirty();
 
 ALTER TABLE api_keys ADD COLUMN origin text CHECK (origin IN ('rest', 'cli', 'mcp_setup', 'legacy_mcp')),
-    ADD COLUMN revoke_reason text CHECK (revoke_reason IN ('platform_tokens'));
+    -- 0057's check, with the retirement's reason beside its own two.
+    DROP CONSTRAINT api_keys_revoke_reason_check,
+    ADD CONSTRAINT api_keys_revoke_reason_check CHECK (revoke_reason IN ('contract', 'orphan_service', 'platform_tokens'));
 -- A key's class (the plan's 7.1), by shape first and then by creator, whose
 -- foreign key is ON DELETE SET NULL: an MCP connection's key, any status;
 -- a setup in flight (30 minutes, a minute's slack); an old local MCP token,

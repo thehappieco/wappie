@@ -1449,7 +1449,7 @@ func listTenants() error {
 // keys are narrowed (step 7's plan, 7.3).
 var errCLIKeysNarrowed = errors.New("this installation takes The Happie Co's API tokens (tokens on, or Wappie's own keys " +
 	"were retired): make a token in the platform's console. An installation that leaves the platform for good runs " +
-	"0053's down-step first")
+	"0061's down-step first")
 
 // cliKeysGate refuses key and bootstrap while keys are narrowed: the
 // token mode on, or the keys retired (store.KeyGate). -self-hosted says

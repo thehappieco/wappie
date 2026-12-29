@@ -125,7 +125,7 @@ func FreshWith(t *testing.T, apply Migrator, configure func(*pgxpool.Config)) *p
 // before its connection names it would fail there.
 const KeysNarrowedEnv = "WS_TEST_KEYS_NARROWED"
 
-// narrowKeys records a retirement, where the schema has the table (0053).
+// narrowKeys records a retirement, where the schema has the table (0061).
 func narrowKeys(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

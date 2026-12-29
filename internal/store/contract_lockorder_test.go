@@ -396,7 +396,7 @@ func TestConcurrentNumbersGetTheirOwnOrdinals(t *testing.T) {
 	}
 }
 
-// A number made in a workspace while a number moves into it (0053's
+// A number made in a workspace while a number moves into it (0061's
 // devices_ordinal, DB25): the move holds both workspaces' rows, then waits
 // on the number's; the insert waits on the target's row before it takes
 // anything else, so once the number is free the move's ordinal trigger

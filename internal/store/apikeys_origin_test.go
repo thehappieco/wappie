@@ -41,7 +41,7 @@ func (w *delWorld) serviceOf(t *testing.T, provisional bool) uuid.UUID {
 	return svc.ID
 }
 
-// originOf is the origin the store gave key, and what 0053's api_key_class
+// originOf is the origin the store gave key, and what 0061's api_key_class
 // says of it now, read in its workspace.
 func (w *delWorld) originOf(t *testing.T, key string) (origin, class string) {
 	t.Helper()
@@ -56,7 +56,7 @@ func (w *delWorld) originOf(t *testing.T, key string) (origin, class string) {
 // Every key gets its origin at issue: cli with no creator, mcp_setup in an
 // MCP setup's shape (read, numbers, a deadline within 30 minutes of its
 // issue, which a consent binds, "MCP · …", acting as a fresh provisional
-// service or none), rest for everything else. A setup's key is what 0053's
+// service or none), rest for everything else. A setup's key is what 0061's
 // api_key_class calls one; the class gives a minute more.
 func TestAKeysOriginIsSetAtIssue(t *testing.T) {
 	w := newDelWorld(t)

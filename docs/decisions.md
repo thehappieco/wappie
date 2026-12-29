@@ -1778,7 +1778,7 @@ membership part's DB so the two never collide).
 feed's state, the sections' and persons' seqs and due times, the logout
 cause, the pause times and actors, the settings triggers and the label
 cutover, for both releases, so the second migrates nothing. Step 7's own
-0052 becomes 0053. Its down-step refuses while settings are not off or a
+0052 became 0053 then, and is 0061 now (DB25's section). Its down-step refuses while settings are not off or a
 later migration is applied, counts what it drops, and leaves exactly 51's
 schema ([Rolling back below 0052](deployment.md#rolling-back-below-0052)).
 
@@ -3923,7 +3923,7 @@ The platform's design of 2026-10-26 (`contract-tokens-and-settings.md`,
 section 3; decision 0053) gives the contract a token part: tokens the
 platform's console makes, with read, send and manage per item, which each
 app takes on its own terms. Wappie follows the token feed under the
-contract's one generation (migration 0053, `store.Tokens`), judges every
+contract's one generation (migration 0061, `store.Tokens`), judges every
 record in Go before writing any of it, and never lets one record stall the
 revocations behind it. Turning tokens on is an operator's act, and every
 installation ships with them off.
@@ -4053,7 +4053,7 @@ run under a 120-second timeout, a grant, permission or member change), and
 the revocations of its other workspaces wait with it. A narrowing then
 lands when that write ends, not within the design's second.
 
-A number's ordinal (0053's `devices_ordinal`) is chosen under its
+A number's ordinal (0061's `devices_ordinal`) is chosen under its
 workspace's row FOR UPDATE, taken first in the trigger: a move holds that
 row already, and an insert takes it anyway for the capacity check, so no
 other lock, such as an advisory one, comes between a number's insert and a
@@ -4170,7 +4170,7 @@ account's 30 minutes. Another person's fresh account, a consent in
 flight, is not theirs to act as. A self-hosted installation never turns
 tokens on, so nothing changes there.
 
-The retirement revokes the live keys of class `rest` and `cli` (0053's
+The retirement revokes the live keys of class `rest` and `cli` (0061's
 `api_key_class`). It also revokes a key in an MCP setup's or an old local
 token's shape whose origin is `rest` or `cli`: no consent issued it, and
 MCPPanel and 12b's M2L list only origin `legacy_mcp`, which the backfill

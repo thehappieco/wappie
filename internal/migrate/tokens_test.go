@@ -19,7 +19,7 @@ import (
 	"whatserver2/internal/pgtest"
 )
 
-// tokenRows writes one token of each kind 0053 holds into w's workspace, as
+// tokenRows writes one token of each kind 0061 holds into w's workspace, as
 // the table owner with the policies in force: its selector, its row, a
 // perm, a removed instance, a pin, its identity with a grant of the
 // workspace's number (an archive key at epoch 1), a sticky row, an open and
@@ -155,25 +155,27 @@ func rows12a(t *testing.T, w contractWorld) map[string]string {
 	return out
 }
 
-// TestMigration0061DownStep is 10.2's down-step test: 0053's header text,
+// TestMigration0061DownStep is 10.2's down-step test: 0061's header text,
 // run as the NOSUPERUSER owner role the server uses, refuses while a later
 // migration is applied or tokens are on, changing nothing then; otherwise it
 // drops every token table with its counts noticed, keeps a key the
-// retirement revoked revoked, leaves exactly 52's schema (so a binary that
-// knows 52 starts on it, and 0053 applies again), and 0052's own guard
-// refuses while 53 is applied. Step 12a's rows stay as they were, the
-// settings mode on among them, but a number's pause that named a token's
-// identity, which names nobody then, its kind kept. And the chain, 0053's
-// down-step then 0052's, leaves exactly 51's schema.
+// retirement revoked revoked and one a document revoked with its reason,
+// leaves exactly 60's schema (so a binary that knows 60 starts on it, and
+// 0061 applies again), and 0060's own guard refuses while 61 is applied.
+// Step 12a's rows stay as they were, the settings mode on among them, but a
+// number's pause that named a token's identity, which names nobody then, its
+// kind kept. And the chain, 0061's down-step to 0052's, leaves exactly 51's
+// schema.
 func TestMigration0061DownStep(t *testing.T) {
 	ctx := context.Background()
 	lg := quietLogger(t)
-	at52 := pgtest.Empty(t)
-	if err := run(ctx, at52, lg, migrationsThrough(t, 52)); err != nil {
+	at60 := pgtest.Empty(t)
+	if err := run(ctx, at60, lg, migrationsThrough(t, 60)); err != nil {
 		t.Fatal(err)
 	}
+	through61 := migrationsThrough(t, 61)
 	pool := pgtest.Empty(t)
-	if err := Run(ctx, pool, lg); err != nil {
+	if err := run(ctx, pool, lg, through61); err != nil {
 		t.Fatal(err)
 	}
 	var super, bypass bool
@@ -191,42 +193,46 @@ func TestMigration0061DownStep(t *testing.T) {
 		return err
 	})
 	before12a := rows12a(t, w)
-	var key uuid.UUID
-	if err := pool.QueryRow(ctx, `INSERT INTO api_keys (tenant_id, prefix, key_hash, name, revoked_at, origin, revoke_reason)
-		VALUES ($1, 'abcd1234', 'h', 'old', clock_timestamp(), 'rest', 'platform_tokens') RETURNING id`, w.tenant).Scan(&key); err != nil {
-		t.Fatal(err)
-	}
-
-	// 0052's guard holds while 53 is applied.
-	if _, err := pool.Exec(ctx, downStepSQL(t, 52)); err == nil || !strings.Contains(err.Error(), "a migration after 0052 is applied") {
-		t.Fatalf("0052's down-step with 53 applied: %v", err)
-	}
-	counts := func() (rows int, has53 bool, tables int) {
+	revokedKey := func(prefix, reason string) (id uuid.UUID) {
 		t.Helper()
-		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM schema_migrations),
-			EXISTS(SELECT 1 FROM schema_migrations WHERE version = 53),
-			(SELECT count(*) FROM pg_class WHERE (relname LIKE 'contract_token%' OR relname = 'key_retirements')
-			   AND relnamespace = current_schema()::regnamespace AND relkind = 'r')`).Scan(&rows, &has53, &tables); err != nil {
+		if err := pool.QueryRow(ctx, `INSERT INTO api_keys (tenant_id, prefix, key_hash, name, revoked_at, origin, revoke_reason)
+			VALUES ($1, $2, 'h', 'old', clock_timestamp(), 'rest', $3) RETURNING id`, w.tenant, prefix, reason).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
-		return rows, has53, tables
+		return id
+	}
+	key, byDocument := revokedKey("abcd1234", "platform_tokens"), revokedKey("abcd1235", "contract")
+
+	// 0060's guard holds while 61 is applied.
+	if _, err := pool.Exec(ctx, downStepSQL(t, 60)); err == nil || !strings.Contains(err.Error(), "a migration after 0060 is applied") {
+		t.Fatalf("0060's down-step with 61 applied: %v", err)
+	}
+	counts := func() (rows int, has61 bool, tables int) {
+		t.Helper()
+		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM schema_migrations),
+			EXISTS(SELECT 1 FROM schema_migrations WHERE version = 61),
+			(SELECT count(*) FROM pg_class WHERE (relname LIKE 'contract_token%' OR relname = 'key_retirements')
+			   AND relnamespace = current_schema()::regnamespace AND relkind = 'r')`).Scan(&rows, &has61, &tables); err != nil {
+			t.Fatal(err)
+		}
+		return rows, has61, tables
 	}
 	refused := func(want string) {
 		t.Helper()
 		before, _, tables := counts()
-		if _, err := pool.Exec(ctx, downStepSQL(t, 53)); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := pool.Exec(ctx, downStepSQL(t, 61)); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("the down-step with %s: %v", want, err)
 		}
-		if rows, has53, left := counts(); rows != before || !has53 || left != tables || tables != 15 {
-			t.Fatalf("a refused down-step changed something: %d ledger rows (was %d), version 53 %v, %d token tables (was %d, want 15)",
-				rows, before, has53, left, tables)
+		if rows, has61, left := counts(); rows != before || !has61 || left != tables || tables != 15 {
+			t.Fatalf("a refused down-step changed something: %d ledger rows (was %d), version 61 %v, %d token tables (was %d, want 15)",
+				rows, before, has61, left, tables)
 		}
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version,name,checksum,duration_ms) VALUES (54,'later','x',0)`); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations(version,name,checksum,duration_ms) VALUES (62,'later','x',0)`); err != nil {
 		t.Fatal(err)
 	}
-	refused("a migration after 0053 is applied")
-	if _, err := pool.Exec(ctx, `DELETE FROM schema_migrations WHERE version = 54`); err != nil {
+	refused("a migration after 0061 is applied")
+	if _, err := pool.Exec(ctx, `DELETE FROM schema_migrations WHERE version = 62`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE contract_token_state SET mode = 'on'`); err != nil {
@@ -250,7 +256,7 @@ func TestMigration0061DownStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer operator.Close()
-	if _, err := operator.Exec(ctx, downStepSQL(t, 53)); err != nil {
+	if _, err := operator.Exec(ctx, downStepSQL(t, 61)); err != nil {
 		t.Fatalf("the down-step: %v", err)
 	}
 	mu.Lock()
@@ -260,13 +266,13 @@ func TestMigration0061DownStep(t *testing.T) {
 	}
 	mu.Unlock()
 
-	want52, got := schemaShape(t, at52), schemaShape(t, pool)
-	if len(got) != len(want52) {
-		t.Fatalf("after the down-step: %d schema facts, 52 has %d", len(got), len(want52))
+	want60, got := schemaShape(t, at60), schemaShape(t, pool)
+	if len(got) != len(want60) {
+		t.Fatalf("after the down-step: %d schema facts, 60 has %d", len(got), len(want60))
 	}
-	for i := range want52 {
-		if got[i] != want52[i] {
-			t.Fatalf("after the down-step: %q where 52 has %q", got[i], want52[i])
+	for i := range want60 {
+		if got[i] != want60[i] {
+			t.Fatalf("after the down-step: %q where 60 has %q", got[i], want60[i])
 		}
 	}
 	after12a := rows12a(t, w)
@@ -294,33 +300,40 @@ func TestMigration0061DownStep(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_logins WHERE email LIKE 't-%@token.invalid'`).Scan(&logins); err != nil || logins != 0 {
 		t.Fatalf("after the down-step: %d identity logins, %v", logins, err)
 	}
-	var revoked bool
-	if err := pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM api_keys WHERE id = $1`, key).Scan(&revoked); err != nil || !revoked {
-		t.Fatalf("a key the retirement revoked, after the down-step: revoked %v, %v", revoked, err)
+	for _, k := range []struct {
+		name   string
+		id     uuid.UUID
+		reason *string
+	}{{"the retirement", key, nil}, {"a document", byDocument, ptr("contract")}} {
+		var revoked bool
+		var reason *string
+		if err := pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL, revoke_reason FROM api_keys WHERE id = $1`, k.id).Scan(&revoked, &reason); err != nil ||
+			!revoked || (reason == nil) != (k.reason == nil) || reason != nil && *reason != *k.reason {
+			t.Fatalf("a key %s revoked, after the down-step: revoked %v, reason %v, %v", k.name, revoked, reason, err)
+		}
 	}
-	if err := run(ctx, pool, lg, migrationsThrough(t, 52)); err != nil {
-		t.Fatalf("a binary that knows 52 after the down-step: %v", err)
+	if err := run(ctx, pool, lg, migrationsThrough(t, 60)); err != nil {
+		t.Fatalf("a binary that knows 60 after the down-step: %v", err)
 	}
-	if err := Run(ctx, pool, lg); err != nil {
-		t.Fatalf("0053 again: %v", err)
+	if err := run(ctx, pool, lg, through61); err != nil {
+		t.Fatalf("0061 again: %v", err)
 	}
-	// And the chain: 0053 down, then 0052 down, with settings off for
-	// 0052's guard, to exactly 51's schema.
-	if _, err := pool.Exec(ctx, downStepSQL(t, 53)); err != nil {
-		t.Fatalf("0053's down-step again: %v", err)
-	}
+	// And the chain: every down-step from the newest to 0052's, with
+	// settings off for 0052's guard, to exactly 51's schema. No contract
+	// command runs below the newest schema, so settings go off first.
 	if _, err := pool.Exec(ctx, `UPDATE contract_settings_state SET mode = 'off'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, downStepSQL(t, 52)); err != nil {
-		t.Fatalf("0052's down-step after 0053's: %v", err)
+	if err := Run(ctx, pool, lg); err != nil {
+		t.Fatal(err)
 	}
+	downAbove(t, pool, 51)
 	if want51, got := schemaShape(t, at51(t)), schemaShape(t, pool); !slices.Equal(got, want51) {
-		t.Fatalf("after 0053's down-step and 0052's: %d schema facts, 51 has %d", len(got), len(want51))
+		t.Fatalf("after every down-step to 0052's: %d schema facts, 51 has %d", len(got), len(want51))
 	}
 }
 
-// The up step on 0052-shaped rows: every number of every workspace gets its
+// The up step on 0060-shaped rows: every number of every workspace gets its
 // place by creation, deleted ones included, NULL past 9999, with updated_at
 // as it was; and every key its origin by api_key_class's shape-first rule,
 // an old local MCP token whose creator was deleted among them.
@@ -328,7 +341,7 @@ func TestMigration0061Backfills(t *testing.T) {
 	ctx := context.Background()
 	lg := quietLogger(t)
 	pool := pgtest.Empty(t)
-	if err := run(ctx, pool, lg, migrationsThrough(t, 52)); err != nil {
+	if err := run(ctx, pool, lg, migrationsThrough(t, 60)); err != nil {
 		t.Fatal(err)
 	}
 	a, b := newContractWorld(t, pool), newContractWorld(t, pool)
@@ -557,7 +570,7 @@ func TestTheOrdinalSeesDeletedRowsAndTheTarget(t *testing.T) {
 	}
 }
 
-// Every guard and trigger 0053 adds: the never-widen backstop on each of its
+// Every guard and trigger 0061 adds: the never-widen backstop on each of its
 // columns, with access_version bumped on a narrowing; the selectors', pins'
 // and sticky rows' guards; and the NOTIFYs.
 func TestMigration0061Checks(t *testing.T) {
@@ -876,7 +889,7 @@ func TestMigration0061Checks(t *testing.T) {
 	}
 }
 
-// wappie-billing keeps running while 0053 and its down-step run (as 0052's
+// wappie-billing keeps running while 0061 and its down-step run (as 0052's
 // test has it): a billing request that holds its workspace and membership
 // rows and has counted devices finishes, and the migration goes on after
 // it, never deadlocking with it.
@@ -884,7 +897,7 @@ func TestMigration0061WaitsForBilling(t *testing.T) {
 	ctx := context.Background()
 	lg := quietLogger(t)
 	pool := pgtest.Empty(t)
-	if err := run(ctx, pool, lg, migrationsThrough(t, 52)); err != nil {
+	if err := run(ctx, pool, lg, migrationsThrough(t, 60)); err != nil {
 		t.Fatal(err)
 	}
 	var tenant uuid.UUID
@@ -930,13 +943,16 @@ func TestMigration0061WaitsForBilling(t *testing.T) {
 			t.Fatalf("%s beside a billing request: the request %v, the migration %v", name, countErr, err)
 		}
 	}
-	beside("0053", func() error { return Run(ctx, pool, lg) })
-	beside("0053's down-step", func() error {
-		_, err := pool.Exec(ctx, downStepSQL(t, 53))
+	beside("0061", func() error { return run(ctx, pool, lg, migrationsThrough(t, 61)) })
+	beside("0061's down-step", func() error {
+		_, err := pool.Exec(ctx, downStepSQL(t, 61))
 		return err
 	})
 	var version int
-	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 52 {
+	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 60 {
 		t.Fatalf("after both: version %d %v", version, err)
 	}
 }
+
+// ptr is v's address.
+func ptr[T any](v T) *T { return &v }

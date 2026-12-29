@@ -95,7 +95,7 @@ func TestARenewalsKeyProvesItsGrantsOnREST(t *testing.T) {
 }
 
 // keysBeforeTheRetirement issues, as before keys were narrowed, an old
-// local MCP token on device (origin legacy_mcp, as 0053's backfill found
+// local MCP token on device (origin legacy_mcp, as 0061's backfill found
 // it) and a panel's full key, both the owner's.
 func keysBeforeTheRetirement(t *testing.T, r *tokenREST, device uuid.UUID) (legacy, panel string) {
 	t.Helper()

@@ -23,7 +23,7 @@ import (
 // retirement revoked.
 const RevokeReasonPlatformTokens = "platform_tokens"
 
-// The classes of 0053's api_key_class (the plan's 7.1), by shape first and
+// The classes of 0061's api_key_class (the plan's 7.1), by shape first and
 // then by creator. Which are retired, retiredKey says.
 const (
 	KeyClassMCP       = "mcp"
@@ -278,7 +278,7 @@ func retireTx(ctx context.Context, tx pgx.Tx, apply bool, confirm int, by string
 // origin (the plan's 7.1). A rest or cli key is. A key in an MCP setup's
 // or an old local token's shape is too when it was issued as rest or cli:
 // no consent made it. That is a new key in the old token's shape (only
-// 0053's backfill writes legacy_mcp), which MCPPanel and M2L do not list,
+// 0061's backfill writes legacy_mcp), which MCPPanel and M2L do not list,
 // or one acting as a standing service. A connection's key (mcp) never is,
 // whatever its origin, and a key with no origin keeps its class's rule.
 func retiredKey(class, origin string) bool {

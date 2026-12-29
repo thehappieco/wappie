@@ -110,8 +110,8 @@ var ErrInvalidExpiry = errors.New("store: expiry must be in the future and withi
 // that "expires" in a decade is one with no expiry and a false sense of one.
 const maxKeyLifetime = 365 * 24 * time.Hour
 
-// A key's origin (0053's api_keys.origin): how it was issued. Keys issued
-// before 0053 got theirs from api_key_class, once.
+// A key's origin (0061's api_keys.origin): how it was issued. Keys issued
+// before 0061 got theirs from api_key_class, once.
 const (
 	// OriginREST is a key a person asked for in any other shape: a
 	// TokenPanel key, a REST client's.
@@ -132,7 +132,7 @@ const SetupKeyName = "MCP · "
 // setupKeyLifetime is how far past its issue an MCP setup's key may
 // expire: the setups ask 20 minutes, and a consent binds a key that
 // expires at most 30 minutes out (maxProvisionalKeyLifetime). A longer key
-// could never be bound, so it is no setup's. 0053's api_key_class gives a
+// could never be bound, so it is no setup's. 0061's api_key_class gives a
 // minute more (interval '31 minutes'), for keys it classifies after the
 // fact.
 const setupKeyLifetime = maxProvisionalKeyLifetime
@@ -263,7 +263,7 @@ func (a *APIKeys) IssueActingAs(ctx context.Context, tenantID, name string, scop
 // in the future and at most a year out; past that the key is refused as if
 // it had never been valid, by the same query that refuses a revoked one.
 //
-// The key's origin is set here (0053's api_keys.origin): cli for a key with
+// The key's origin is set here (0061's api_keys.origin): cli for a key with
 // no creator, mcp_setup for an MCP setup's shape (setupShaped) acting as no
 // account or as a fresh provisional one the creator invited, else rest.
 func (a *APIKeys) IssueActingAsForDevices(ctx context.Context, tenantID, name string, scope KeyScope,
@@ -336,7 +336,7 @@ func (a *APIKeys) issue(ctx context.Context, tenantID, name string, scope KeySco
 	}
 	err = pg.InTenantTx(ctx, a.pool, tenantID, func(tx pgx.Tx) error {
 		var status string
-		// now() is the key's created_at, which 0053's api_key_class
+		// now() is the key's created_at, which 0061's api_key_class
 		// measures a setup's deadline from.
 		var created time.Time
 		if err := tx.QueryRow(ctx, `SELECT status, now() FROM tenants WHERE id=$1 FOR SHARE`, tenantID).Scan(&status, &created); err != nil {
@@ -596,7 +596,7 @@ type APIKeyInfo struct {
 	// key that lives until revoked.
 	ExpiresAt *time.Time
 	// Origin is how the key was issued (OriginREST and the rest), empty
-	// for one an older binary issued after 0053.
+	// for one an older binary issued after 0061.
 	Origin string
 }
 

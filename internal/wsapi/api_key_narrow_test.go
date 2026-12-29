@@ -195,7 +195,7 @@ func TestARevokedKeysSocketClosesWithinASecond(t *testing.T) {
 
 // TestTheRetirementOnTheSocket (the plan's 7.2 and 10.7): after tokens
 // retire-keys, a key it revoked gets the hello's "invalid api key", and a
-// key it spared (an old local MCP token, origin legacy_mcp as 0053's
+// key it spared (an old local MCP token, origin legacy_mcp as 0061's
 // backfill found it) is still welcomed.
 func TestTheRetirementOnTheSocket(t *testing.T) {
 	ts := newTokenSocket(t)

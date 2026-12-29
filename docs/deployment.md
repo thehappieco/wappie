@@ -580,7 +580,7 @@ MCP is off, no pass marks it expired. The INFO line "api keys deleted"
 gives counts by origin, never a prefix.
 
 A restore of the database brings back the keys deleted since its snapshot,
-and the next pass deletes them again. Rolling back below 0053 leaves them
+and the next pass deletes them again. Rolling back below 0061 leaves them
 deleted.
 
 ## Deleted numbers and the deletion ledger
@@ -987,8 +987,8 @@ binary would show and sync it as live. And an older binary lets
 administrators delete a number at once, with no recovery. On a database at
 version 51 or later (the [contract's](#the-contract)), run `whatserverd
 contract mode off` before step 2 (it turns the settings and token parts off
-with it), and the down-steps of 0053, 0052 and 0051, those applied, in that
-order ([Rolling back below 0053](#rolling-back-below-0053), its step 3, and
+with it), and the down-steps of 0061 to 0051, those applied, the newest
+first ([Rolling back below 0061](#rolling-back-below-0061), its step 3, and
 so on down to [0051's](#rolling-back-below-0051)) between steps 3 and 4:
 0050's guard refuses while 51 is applied, and this release's commands
 refuse a database at any other version than theirs, so the ledger's export
@@ -1578,7 +1578,7 @@ on and tokens are on, and writes nothing then.
    stops working. After the apply, `contract tokens off` leaves programs
    with no credential at all: the retired keys stay revoked, and
    `whatserverd key` and `bootstrap` keep refusing while the retirement's
-   row exists. Only `contract tokens on` again, or 0053's down-step, gives
+   row exists. Only `contract tokens on` again, or 0061's down-step, gives
    them one back.
 3. **The dry run.** `whatserverd tokens retire-keys -dry-run`, as the
    server's user, in the `systemd-run` form above. It writes nothing. It
@@ -1633,7 +1633,7 @@ platform sub or email address, and the service it acted as. Those
 entries go 13 months after the run, with the ended keys themselves. The
 counts, the OS user, and each service account it kept (by user id, so a
 later run finds it) stay. A restore brings the entries back until the
-next hourly pass. 0053's down-step drops the table. The site's privacy
+next hourly pass. 0061's down-step drops the table. The site's privacy
 text must list this beside the ended keys before the first apply.
 
 **`-self-hosted`** on `whatserverd key` and `bootstrap` asserts that the
@@ -1759,51 +1759,6 @@ rotation happened after the platform's backup, Wappie holds a secret the
 platform no longer has: `contract check` exits `3`, and the owner
 reinstalls it (`contract-secret reset`, then the install).
 
-### Rolling back below 0053
-
-A binary older than 0053 (the contract's token part) refuses a database
-at version 53, so its down-step comes first, before 0052's. In this order:
-
-1. `whatserverd contract tokens off`, as the server's user from its
-   working directory (`contract mode off` turns tokens off too). For a
-   release older than 0052, run now as well step 1 of each older rollback,
-   whose down-step refuses while its part is on: below 0052, tell the
-   platform and run `contract settings off --platform-told`
-   ([Rolling back below 0052](#rolling-back-below-0052), step 1); below
-   0051, `contract mode off`, which turns tokens and settings off with it
-   ([Rolling back below 0051](#rolling-back-below-0051), step 1).
-   `contract tokens`, `contract settings` and `contract mode` refuse a
-   database that is not at their binary's version, so after 0053's
-   down-step none of them runs.
-2. Stop the server, and every other process that runs this release's store
-   code against the database (the hosted billing service is one).
-3. The down-step in the header of `0053_contract_tokens.sql`, after
-   checking the file's sha256 against the release's (`migration53_sha256`
-   in a hosted `RELEASE.json`), as the owner of the tables, in its one
-   transaction. Its guards run first: it refuses while tokens are on and
-   while a migration after 0053 is applied, and a refusal changes nothing.
-   It says what it drops: the tokens, their identities and grants, the
-   local stops and the retirement's record. The keys the retirement
-   revoked stay revoked, and the ended keys the hourly pass deleted stay
-   deleted.
-   Between step 1 and this step, after a retirement, programs have no
-   credential: no token is accepted, the retired keys stay revoked, and
-   `whatserverd key` and `bootstrap` refuse while the retirement's row
-   exists. Once this step has dropped the row, they issue keys again.
-4. 0052's down-step, if the release being restored is older than 0052
-   ([Rolling back below 0052](#rolling-back-below-0052), from its step 2:
-   its step 1 ran in step 1 here), and so on down, each from its step 2.
-5. Switch back to the older binary and start it, and the billing service on
-   its release.
-
-An older binary knows nothing of the stop record (`WS_TOKEN_STOP_RECORD`),
-so nothing trims it any more. Trim it by hand, dropping each line whose
-`at` is over 365 days old, or delete it, and its copies, once no
-re-upgrade will replay it. A re-upgrade re-applies the local stops from it
-(`tokens suspend -replay`); with no mark of what retention let go, a line
-of a stop retention let go before the down-step comes back too, as the
-stop of a selector Wappie does not hold.
-
 ### Rolling back with a closing open
 
 A binary from before `whatserverd contract closings` may run on the same
@@ -1826,14 +1781,61 @@ schema, but its janitor knows no approval: it purges a number on its date, at
 2. In an emergency set `WS_DELETED_NUMBER_PURGE=hold` first, which stops the
    older janitor, and not its `devices purge-deleted`.
 
+### Rolling back below 0061
+
+A binary older than 0061 (the contract's token part) refuses a database at
+version 61, so its down-step comes first, before 0060's. The `contract`
+commands refuse a database that is not at their binary's version, so after
+0061's down-step none of them runs. So to go below 58 too, first clear, with
+0061 still applied, everything 0058's and 0057's down-steps refuse for
+([Rolling back below 0058](#rolling-back-below-0058)), and for a release
+older still, run now step 1 of each rollback below, down to its version. In
+this order:
+
+1. `whatserverd contract tokens off`, as the server's user from its
+   working directory (`contract mode off` turns tokens off too, and is not
+   the way back at `enforce`: a rollback to 0060 leaves the contract's mode
+   as it is).
+2. Stop `wappie-billing`, then the server, and every other process that runs
+   this release's store code against the database.
+3. The down-step in the header of `0061_contract_tokens.sql`, after
+   checking the file's sha256 against the release's (`migration61_sha256`
+   in a hosted `RELEASE.json`), as the owner of the tables, in its one
+   transaction. Its guards run first, and a refusal changes nothing: `a
+   migration after 0061 is applied; run its down-step first`, and `tokens are
+   on: run whatserverd contract tokens off first`. It says what it drops
+   (`dropping N tokens, N token identities with N grants, N local stops
+   (re-apply them after a re-upgrade), N retirement rows; N keys revoked by
+   the retirement stay revoked`). Those keys lose the reason of their
+   revocation, and the ended keys the hourly pass deleted stay deleted. It
+   comes before 0060's down-step, whose guard refuses while 61 is applied.
+   Between step 1 and this step, after a retirement, programs have no
+   credential: no token is accepted, the retired keys stay revoked, and
+   `whatserverd key` and `bootstrap` refuse while the retirement's row
+   exists. Once this step has dropped the row, they issue keys again.
+4. 0060's down-step, if the release being restored is older than 0060
+   ([Rolling back below 0060](#rolling-back-below-0060), from its step 2),
+   and so on down.
+5. Switch back to the older binaries and start them.
+
+An older binary knows nothing of the stop record (`WS_TOKEN_STOP_RECORD`),
+so nothing trims it any more. Trim it by hand, dropping each line whose
+`at` is over 365 days old, or delete it, and its copies, once no
+re-upgrade will replay it. A re-upgrade re-applies the local stops from it
+(`tokens suspend -replay`); with no mark of what retention let go, a line
+of a stop retention let go before the down-step comes back too, as the
+stop of a selector Wappie does not hold.
+
 ### Rolling back below 0060
 
 A binary older than 0060 (the pause of a recovered number that [waits for a
 place](devices.md#a-number-that-waits-for-a-place)) refuses a database at
-version 60, so its down-step comes first. This release's `contract` commands
-refuse a schema at 59. So to go below 58 too, first clear, with 0060 still
-applied, everything 0058's and 0057's down-steps refuse for ([Rolling back
-below 0058](#rolling-back-below-0058)). In this order:
+version 60, so its down-step comes first, after 0061's ([Rolling back below
+0061](#rolling-back-below-0061)) where 61 is applied. The `contract` commands
+refuse a schema at 59, and this release's one at 60. So to go below 58 too,
+first clear, with the newest migration still applied, everything 0058's and
+0057's down-steps refuse for ([Rolling back below
+0058](#rolling-back-below-0058)). In this order:
 
 1. Stop `wappie-billing`, then the server.
 2. The down-step in the header of `0060_no_place.sql`, after checking the
@@ -1856,8 +1858,8 @@ A binary older than 0059 (the end of the platform's pins and of the security
 events, 13 months on: [the tables](platform-sign-in.md#the-tables-migration-0048))
 refuses a database at version 59, so its down-step comes first. The
 `contract` commands refuse a schema below their own release's. So to go below
-58 too, first clear, before any down-step (with 0060 still applied, where it
-is), everything 0058's and 0057's down-steps refuse for ([Rolling back below
+58 too, first clear, before any down-step (with the newest migration still
+applied), everything 0058's and 0057's down-steps refuse for ([Rolling back below
 0058](#rolling-back-below-0058)). Where 60 is applied its down-step comes
 before this one ([Rolling back below 0060](#rolling-back-below-0060)). In this
 order:
@@ -1881,7 +1883,7 @@ A binary older than 0058 (the switch of the recovery's notice, and when a
 session's sign-in was verified) refuses a database at version 58, so its
 down-step comes first. The `contract` commands refuse a schema below their
 own release's, the ones that clear what stops this down-step and 0057's
-included. So do step 1 before any down-step, 0060's and 0059's included. To go
+included. So do step 1 before any down-step, 0061's, 0060's and 0059's included. To go
 below 57 too, first clear then, with the newest migration still applied,
 everything [0057's down-step refuses for](#rolling-back-below-0057): the
 contract at `observe`, no open hold (`whatserverd contract holds`), and no
@@ -1926,7 +1928,7 @@ at version 57, so its down-step comes first, after 0058's ([Rolling back
 below 0058](#rolling-back-below-0058)) where 58 is applied. 0057 changes nothing by itself:
 the mode stays what it was. In this order:
 
-1. Before the first down-step (0060's, 0059's or 0058's, the newest applied),
+1. Before the first down-step (0061's, 0060's, 0059's or 0058's, the newest applied),
    since no `contract` command works after it: take a snapshot, which is what
    keeps the records the down-step loses. If the contract is at `enforce`,
    tell the platform, then `whatserverd contract mode observe`. Clear what

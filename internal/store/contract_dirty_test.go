@@ -150,7 +150,7 @@ func TestDirtyNotify(t *testing.T) {
 	sql("a label", once, `UPDATE devices SET label='Vendas' FROM change WHERE id=change.device`)
 	sql("the same label", none, `UPDATE devices SET label='Vendas' FROM change WHERE id=change.device`)
 	// A push name never names a number (10.27): no snapshot shows it. Its
-	// ordinal does (0053).
+	// ordinal does (0061).
 	sql("a push name", none, `UPDATE devices SET push_name='Loja' FROM change WHERE id=change.device`)
 	sql("an ordinal", once, `UPDATE devices SET ordinal=77 FROM change WHERE id=change.device`)
 	sql("a phone number", once, `UPDATE devices SET pn='5511912345678@s.whatsapp.net' FROM change WHERE id=change.device`)
@@ -185,7 +185,7 @@ func TestDirtyNotify(t *testing.T) {
 	sql("a grant gone", once, `DELETE FROM device_key_grants USING change WHERE device_id=change.device AND user_id=change.member`)
 	sql("a permission gone", once, `DELETE FROM device_permissions USING change WHERE device_id=change.device AND user_id=change.member`)
 	sql("a role", once, `UPDATE workspace_memberships SET role='admin' FROM change WHERE tenant_id=change.team AND user_id=change.member`)
-	// A token's perms and its narrowings (0053); its row alone shows nothing.
+	// A token's perms and its narrowings (0061); its row alone shows nothing.
 	token := uuid.New()
 	sql("a token", none, `INSERT INTO contract_token_selectors (selector, token_id, tenant_id, hash, until)
 		SELECT '0123456789abcdef', '`+token.String()+`', change.team, decode(repeat('ab', 32), 'hex'), now() + interval '1 day' FROM change`,

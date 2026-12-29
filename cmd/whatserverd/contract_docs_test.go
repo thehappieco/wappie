@@ -1308,12 +1308,12 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		if !strings.Contains(sql, "So to go below 57 too, clear before this one everything") {
 			t.Error("0058's header no longer says to clear what stops 0057's down-step first")
 		}
-		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0058"); !strings.Contains(section, "So do step 1 before any down-step, 0060's and 0059's included") ||
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0058"); !strings.Contains(section, "So do step 1 before any down-step, 0061's, 0060's and 0059's included") ||
 			!strings.Contains(section, "first clear then, with the newest migration still applied, everything") ||
 			!strings.Contains(section, "run `whatserverd tenants` of this release, which applies again every migration taken down and changes nothing else") {
 			t.Error("the way back below 0058 no longer says what to clear first, or the way out")
 		}
-		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0057"); !strings.Contains(section, "Before the first down-step (0060's, 0059's or 0058's, the newest applied), since no `contract` command works after it") {
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0057"); !strings.Contains(section, "Before the first down-step (0061's, 0060's, 0059's or 0058's, the newest applied), since no `contract` command works after it") {
 			t.Error("the way back below 0057 no longer says that its commands come before the first down-step")
 		}
 		says("contract.md", "[Rolling back below 0058](deployment.md#rolling-back-below-0058)")
@@ -1330,7 +1330,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			t.Error("0059's header no longer says it comes down before 0058")
 		}
 		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0059"); !strings.Contains(section, "It comes before 0058's down-step, whose guard refuses while 59 is applied") ||
-			!strings.Contains(section, "first clear, before any down-step (with 0060 still applied, where it is), everything 0058's and 0057's down-steps refuse for") {
+			!strings.Contains(section, "first clear, before any down-step (with the newest migration still applied), everything 0058's and 0057's down-steps refuse for") {
 			t.Error("the way back below 0059 no longer says what comes after it, or what to clear before")
 		}
 		says("deployment.md", "`migration59_sha256`")
@@ -1355,7 +1355,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0060"); !strings.Contains(section, "It comes before 0059's down-step, whose guard refuses while 60 is applied") ||
 			!strings.Contains(section, "`contract` commands refuse a schema at 59") ||
-			!strings.Contains(section, "first clear, with 0060 still applied, everything 0058's and 0057's down-steps refuse for") {
+			!strings.Contains(section, "first clear, with the newest migration still applied, everything 0058's and 0057's down-steps refuse for") {
 			t.Error("the way back below 0060 no longer says what comes after it, or what to clear before")
 		}
 		says("deployment.md", "`migration60_sha256`")
@@ -1363,6 +1363,31 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		says("deployment.md", "[Rolling back below 0060](#rolling-back-below-0060)")
 		says("contract.md", "#### A number that waits for a place")
 		says("contract.md", "[waiting](devices.md#a-number-that-waits-for-a-place)")
+	})
+
+	t.Run("the 0061 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0061_contract_tokens.sql")
+		for _, msg := range []string{
+			"a migration after 0061 is applied; run its down-step first",
+			"tokens are on: run whatserverd contract tokens off first",
+			"dropping % tokens, % token identities with % grants, % local stops (re-apply them after a re-upgrade), " +
+				"% retirement rows; % keys revoked by the retirement stay revoked",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0061's down-step no longer says %q", msg)
+			}
+			says("deployment.md", strings.ReplaceAll(msg, "%", "N"))
+		}
+		if !strings.Contains(sql, "first: 0061 down, then 0060 down") {
+			t.Error("0061's header no longer says it comes down before 0060")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0061"); !strings.Contains(section, "It comes before 0060's down-step, whose guard refuses while 61 is applied") ||
+			!strings.Contains(section, "first clear, with 0061 still applied, everything 0058's and 0057's down-steps refuse for") {
+			t.Error("the way back below 0061 no longer says what comes after it, or what to clear before")
+		}
+		says("deployment.md", "`migration61_sha256`")
+		says("deployment.md", "`0061_contract_tokens.sql`")
+		says("deployment.md", "[Rolling back below 0061](#rolling-back-below-0061)")
 	})
 
 	t.Run("the recovery notice", func(t *testing.T) {
@@ -1595,20 +1620,20 @@ func gatedActs(t *testing.T) []string {
 	return acts
 }
 
-// F5 and E4 of decision 0056's review: rolling back below 0053, or
+// F5 and E4 of decision 0056's review: rolling back below 0061, or
 // changing WS_TOKEN_STOP_RECORD, leaves the stop record with nothing that
 // trims it, so both the down-step's header and docs/deployment.md say to
 // trim it by hand or delete it once no re-upgrade will replay it; and the
 // record's copy rules and a host's loss are said beside the ledger's.
-func TestDocsSayRollingBackBelow0053(t *testing.T) {
-	section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0053")
+func TestDocsSayRollingBackBelow0061(t *testing.T) {
+	section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0061")
 	for _, s := range []string{
-		"migration53_sha256",
+		"migration61_sha256",
 		"An older binary knows nothing of the stop record (`WS_TOKEN_STOP_RECORD`), so nothing trims it any more.",
 		"Trim it by hand, dropping each line whose `at` is over 365 days old, or delete it, and its copies, once no re-upgrade will replay it.",
 	} {
 		if !strings.Contains(section, s) {
-			t.Errorf("docs/deployment.md's rolling back below 0053 does not say %q", s)
+			t.Errorf("docs/deployment.md's rolling back below 0061 does not say %q", s)
 		}
 	}
 	deployment := docText(t, "../../docs/deployment.md")
@@ -1623,19 +1648,19 @@ func TestDocsSayRollingBackBelow0053(t *testing.T) {
 			t.Errorf("docs/deployment.md does not say %q", s)
 		}
 	}
-	sql, err := os.ReadFile("../../internal/migrate/sql/0053_contract_tokens.sql")
+	sql, err := os.ReadFile("../../internal/migrate/sql/0061_contract_tokens.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Its comments as prose: no "--" between the words of two lines.
 	header := strings.Join(strings.Fields(strings.ReplaceAll(string(sql), "\n--", "\n")), " ")
 	for _, s := range []string{
-		"Rolling back below 0053 leaves the stop record (WS_TOKEN_STOP_RECORD) with nothing that trims it",
+		"Rolling back below 0061 leaves the stop record (WS_TOKEN_STOP_RECORD) with nothing that trims it",
 		"or delete it once no re-upgrade will replay it",
 		"when WS_TOKEN_STOP_RECORD is changed or blanked",
 	} {
 		if !strings.Contains(header, s) {
-			t.Errorf("0053's header does not say %q", s)
+			t.Errorf("0061's header does not say %q", s)
 		}
 	}
 }

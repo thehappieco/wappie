@@ -50,6 +50,7 @@ func TestMigrationsDoNotWriteThroughRowLevelSecurity(t *testing.T) {
 		"content_keys", "devices", "users", "device_archive_keys",
 		"device_key_grants", "tenant_archive_keys", "tenant_key_grants",
 		"user_passkeys", "contract_held_grants", "contract_held_permissions",
+		"contract_tokens", "contract_token_pins", "contract_token_perms", "contract_token_removed",
 	}
 
 	// Already applied everywhere, so it cannot be edited, and it turns out not
@@ -245,10 +246,13 @@ func TestContractTablesRLS(t *testing.T) {
 	// 0051's three, 0052's settings tables, 0053's entitlements and usage
 	// tables, 0054's trial key and link checks, 0055's Cloud state and
 	// documents and 0057's holds, services, acts, closings and persons'
-	// notices: none carries row-level security (0053's to 0057's headers),
+	// notices, and what 0061 keeps outside a workspace: a selector finds the
+	// workspace before any is known, and the stops, dates, queues and counts
+	// name a token's selector or id only. None carries row-level security (0053's to 0057's headers and 0061's),
 	// nor do the columns 0058 adds to two of them and to sessions, which has
 	// none either.
-	// The envelopes and flags a hold keeps do (TestHeldTablesRLS).
+	// The envelopes and flags a hold keeps do (TestHeldTablesRLS), and a
+	// token's row, pin, permissions and removed instances.
 	for _, table := range []string{"contract_state", "contract_accounts", "contract_workspaces",
 		"contract_settings_state", "contract_commands", "contract_command_wseq", "contract_sections", "contract_persons",
 		"contract_ent_state", "contract_ent_docs", "contract_ent_refusals", "contract_ent_brakes",
@@ -256,9 +260,17 @@ func TestContractTablesRLS(t *testing.T) {
 		"contract_trial_key", "contract_trial_key_state", "contract_link_checks",
 		"contract_cloud_state", "contract_cloud_sections",
 		"contract_holds", "contract_kept_services", "contract_service_inviters", "contract_operator_acts",
-		"contract_closings", "contract_person_notices", "sessions"} {
+		"contract_closings", "contract_person_notices", "sessions",
+		"contract_token_state", "contract_token_selectors", "contract_token_sticky", "contract_token_stops",
+		"contract_token_dates", "contract_token_stops_let_go", "contract_token_refusals_out", "contract_token_held_out",
+		"contract_token_used", "contract_token_refusals", "key_retirements"} {
 		if enabled, forced := rls(table); enabled || forced {
 			t.Errorf("%s: row-level security %v, forced %v; it is read across workspaces", table, enabled, forced)
+		}
+	}
+	for _, table := range []string{"contract_tokens", "contract_token_pins", "contract_token_perms", "contract_token_removed"} {
+		if enabled, forced := rls(table); !enabled || !forced {
+			t.Errorf("%s: row-level security %v, forced %v; it is a workspace's own", table, enabled, forced)
 		}
 	}
 

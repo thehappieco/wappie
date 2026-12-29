@@ -560,7 +560,7 @@ wait of 25 seconds, from the stored cursor.
 
 ## The token feed
 
-The contract's token part (migration 0053; the design's 3): the
+The contract's token part (migration 0061; the design's 3): the
 platform's `thc_` tokens, whose records Wappie follows apart from the
 account documents, under the same generation. It ships off on every
 installation, and a self-hosted one never turns it on.
@@ -1399,7 +1399,7 @@ released for one try); 2 seconds after the first of a run of changes the
 snapshot shows (a number's state, label, identity or deletion, a
 permission, a grant, a membership, a person's status, a new platform link,
 the workspace's status or storage stop: 0051's triggers notify the leader
-at each commit; with 0053, a number's ordinal, a token's perms and its
+at each commit; with 0061, a number's ordinal, a token's perms and its
 narrowings, but not the belt's stop, above); at once after a document that changes the workspace's
 members or names it first, and, every workspace's, when the token mode
 switches; 2 seconds after the earliest expiry of a token the last
@@ -3022,7 +3022,7 @@ bucket could not be read), `unsettled`, `mismatch`, `active` or
 WARN "contract: sign-in refused" (`reason` `account_disabled`,
 `account_closed`, `stale`, `not_applied` or `unread`).
 
-The token part's (migration 0053; its own section comes with the release
+The token part's (migration 0061; its own section comes with the release
 that turns it on): "contract: a token record could not be applied; its
 token is stopped here" (class `token_apply_failed`: even its narrowings
 failed, so Wappie stops the token itself, `apply_failed`, reported as

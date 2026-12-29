@@ -1160,7 +1160,7 @@ func TestMigration0048DownStep(t *testing.T) {
 		t.Fatalf("new account: %v", err)
 	}
 
-	// 0053's, 0052's, 0051's and 0050's down-steps come first, then 0049's:
+	// The down-steps of every later migration come first, then 0049's:
 	// its ledger row. This account was linked after 0049 ran (on the empty
 	// database), so it kept its old password.
 	downAbove(t, f.pool, 48)

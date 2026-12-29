@@ -21,7 +21,7 @@ import (
 	"whatserver2/internal/pg"
 )
 
-// The platform contract's token part on Wappie's side (migration 0053; step
+// The platform contract's token part on Wappie's side (migration 0061; step
 // 7's plan, 4.2): the token feed's records, judged in Go before anything of
 // them is written and applied workspace by workspace in one transaction per
 // page, so the cursor moves with the page. A bad record never stalls the
@@ -49,7 +49,7 @@ func NewTokens(pool *pgxpool.Pool) *Tokens { return &Tokens{pool: pool, app: Tok
 const TokenApp = "wappie"
 
 // ContractTokensChannel carries a token's id, or "all", when something token
-// auth reads changes (0053's triggers): every process re-checks its open
+// auth reads changes (0061's triggers): every process re-checks its open
 // sockets and streams at once.
 const ContractTokensChannel = "wappie_contract_tokens"
 

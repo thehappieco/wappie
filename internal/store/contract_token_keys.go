@@ -111,7 +111,7 @@ func pinTokenKeysTx(ctx context.Context, tx pgx.Tx, ws uuid.UUID, now time.Time,
 // grant can be sealed to it (GrantRow binds its user id, which never changes
 // for the token's life). It is made at pin time, so the grant page's load
 // writes nothing, and once dropped it is never made again. It has no
-// membership (0053's create_initial_membership), so every listing and
+// membership (0061's create_initial_membership), so every listing and
 // protection, which join workspace_memberships, leave it out, and its
 // address, with no salt, is a decoy at sign-in.
 

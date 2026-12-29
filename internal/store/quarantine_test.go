@@ -770,7 +770,7 @@ func TestScopeNeverOutlivesTx(t *testing.T) {
 }
 
 // The quarantine has one door in Go. The setting's name appears in
-// store/quarantine.go, in 0050, and in 0053's devices_ordinal, which opens
+// store/quarantine.go, in 0050, and in 0061's devices_ordinal, which opens
 // the scope for its one count of a workspace's ordinals (deleted numbers
 // keep theirs) and restores it; only the functions decision 0038's plan
 // names (section 4.1) open the scope; tests reach it through

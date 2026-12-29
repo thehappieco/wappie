@@ -44,9 +44,9 @@ func (w *retireWorld) key(t *testing.T, name string, scope store.KeyScope, creat
 	return key
 }
 
-// legacy issues an old local MCP token as 0053's backfill found it: read,
+// legacy issues an old local MCP token as 0061's backfill found it: read,
 // devices, no deadline, "MCP · …", acting as actsAs (or nothing), with
-// origin legacy_mcp. A key issued in that shape since 0053 has origin
+// origin legacy_mcp. A key issued in that shape since 0061 has origin
 // rest, and is retired.
 func (w *retireWorld) legacy(t *testing.T, name string, creator, actsAs *uuid.UUID, devices []uuid.UUID) string {
 	t.Helper()
@@ -136,7 +136,7 @@ func (w *retireWorld) apply(t *testing.T) store.KeyRetirement {
 // a standing service and as an old token's service, and the command
 // line's key are revoked at the apply's time with platform_tokens. So are
 // keys in an MCP shape that no consent issued (origin rest): one in the
-// old token's shape issued since 0053, which MCPPanel and M2L would not
+// old token's shape issued since 0061, which MCPPanel and M2L would not
 // list, and one in a setup's shape acting as a standing service. Keys
 // already revoked or expired are untouched. The kept keys still
 // authenticate on REST and the socket (VerifyClient), but the setup in
@@ -186,10 +186,10 @@ func TestRetireRevokesOnlyTheRESTKeys(t *testing.T) {
 		"a REST key acting as a service":        w.key(t, "erp", store.ScopeSend, owner, &erp, devices, nil),
 		"a REST key acting as an old token's":   w.key(t, "MCP helper", store.ScopeRead, owner, &legacyService, nil, nil),
 		"the command line's key":                w.key(t, "cli", store.ScopeFull, nil, nil, nil, nil),
-		"an old token's shape since 0053":       w.key(t, "MCP · script", store.ScopeRead, owner, nil, devices, nil),
+		"an old token's shape since 0061":       w.key(t, "MCP · script", store.ScopeRead, owner, nil, devices, nil),
 		"a setup's shape as a standing service": w.key(t, "MCP · erp", store.ScopeRead, owner, &erp, devices, &in20),
 	}
-	for name, want := range map[string]string{"an old token's shape since 0053": store.KeyClassLegacyMCP,
+	for name, want := range map[string]string{"an old token's shape since 0061": store.KeyClassLegacyMCP,
 		"a setup's shape as a standing service": store.KeyClassMCPSetup} {
 		if origin, class := w.originOf(t, retired[name]); origin != store.OriginREST || class != want {
 			t.Fatalf("%s: origin %q, class %q", name, origin, class)

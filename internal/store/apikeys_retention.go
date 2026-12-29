@@ -52,7 +52,7 @@ func liveConnection(cut string) string {
 // APIKeyRetention is what RetainAPIKeys did.
 type APIKeyRetention struct {
 	// Deleted counts the keys deleted, by origin ("" for a key an older
-	// binary issued after 0053, which has none).
+	// binary issued after 0061, which has none).
 	Deleted map[string]int64
 	// Held counts the keys past their 13 months kept because their
 	// connection has not ended.

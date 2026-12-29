@@ -8,7 +8,7 @@ import (
 )
 
 // A platform token's narrowing notifies every process at its commit
-// (0053's triggers on store.ContractTokensChannel). On the notice, each
+// (0061's triggers on store.ContractTokensChannel). On the notice, each
 // process checks its token sockets and media streams of that token, or of
 // every token, at once (access.TokenWatch); persons' and keys' sockets are
 // not woken. The one-second checks stay the bound while the listening

@@ -46,18 +46,21 @@ func newEnforceWorld(t *testing.T, pool *pgxpool.Pool) enforceWorld {
 	w.suspended = person(t, pool, w.tenant, "suspended@example.test", "member")
 
 	users := store.NewUsers(pool)
-	service := func(name string, provisional bool) uuid.UUID {
+	// invited is a service invitation by the owner, written as a release
+	// from before 0061 wrote it: the store's own now reads first whether
+	// keys are narrowed, in tables this schema has not.
+	invited := func(provisional bool) (id uuid.UUID) {
 		t.Helper()
-		var inv store.Invitation
-		var err error
-		if provisional {
-			_, inv, err = users.NewProvisionalServiceInvitation(ctx, w.tenant, w.owner)
-		} else {
-			_, inv, err = users.NewMemberInvitation(ctx, w.tenant, w.owner, store.RoleService, "")
-		}
-		if err != nil {
+		if err := pool.QueryRow(ctx, `INSERT INTO invites (invite_id, tenant_id, role, created_by, expires_at, provisional)
+			VALUES (sha256(convert_to(uuidv7()::text, 'UTF8')), $1, 'service', $2, now() + interval '7 days', $3) RETURNING id`,
+			w.tenant, w.owner, provisional).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
+		return id
+	}
+	service := func(name string, provisional bool) uuid.UUID {
+		t.Helper()
+		inv := invited(provisional)
 		// As the release before 0057 signed a service up: SignupService now
 		// writes the inviter's own table too, which this schema has not.
 		u, err := users.CreateService(ctx, w.tenant, name, make([]byte, 32))
@@ -66,7 +69,7 @@ func newEnforceWorld(t *testing.T, pool *pgxpool.Pool) enforceWorld {
 		}
 		var at time.Time
 		if err := pool.QueryRow(ctx, `UPDATE invites SET completed_at = now(), claimed_by = $2 WHERE id = $1 RETURNING created_at`,
-			inv.ID, u.ID).Scan(&at); err != nil {
+			inv, u.ID).Scan(&at); err != nil {
 			t.Fatal(err)
 		}
 		w.invitedAt[u.ID] = at
@@ -84,9 +87,7 @@ func newEnforceWorld(t *testing.T, pool *pgxpool.Pool) enforceWorld {
 		}
 	}
 	// An invitation nobody has used.
-	if _, _, err := users.NewMemberInvitation(ctx, w.tenant, w.owner, store.RoleService, ""); err != nil {
-		t.Fatal(err)
-	}
+	invited(false)
 
 	key, live := uuid.New(), uuid.New()
 	w.connection, w.deleted, w.moved = uuid.New(), uuid.New(), uuid.New()
