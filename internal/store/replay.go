@@ -642,6 +642,11 @@ func replayStepTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, s replayStep
 		if _, err := tx.Exec(ctx, `DELETE FROM api_key_devices WHERE device_id = $1`, d.DeviceID); err != nil {
 			return change, err
 		}
+		// And off every platform token, each instance kept off for good, as
+		// quarantineTx does it: a recovery gives a token nothing back.
+		if err := dropNumberTokensTx(ctx, tx, d.DeviceID, "item_deleted"); err != nil {
+			return change, err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM device_notices WHERE device_id = $1 AND kind = 'sync_paused'`, d.DeviceID); err != nil {
 			return change, err
 		}

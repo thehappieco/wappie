@@ -24,10 +24,14 @@ import (
 // app.tenant_id), its stops of Wappie's own as the acknowledgement names
 // them: an operator's open stop of its selector; an apply_failed one, as
 // local_rule; its creator's local account disabled here
-// (creator_disabled_here); and, before enforce, its creator's local
-// membership removed or disabled, or a local role that is not owner or
-// admin, or no local account at all (local_rule). Token auth (tokenLiveSQL)
-// refuses a token with any.
+// (creator_disabled_here): by the operator, or still disabled as a document
+// asked while the stored one says active (an enable that is held), but not
+// by a document that stands, which is the platform's own stop and the
+// belt's (tokenLiveParts.Belt); and, before enforce only, its creator's
+// local membership removed or disabled, or a local role that is not owner
+// or admin, or no local account at all (local_rule): at enforce the
+// platform's documents say who is what, an admin who never opened Wappie
+// included. Token auth (tokenLiveSQL) refuses a token with any.
 //
 //nolint:gosec // G101: a query, not a credential
 const tokenSuspendedSQL = `
@@ -42,9 +46,12 @@ const tokenSuspendedSQL = `
 	SELECT t.id, 'creator_disabled_here' FROM contract_tokens t
 	  JOIN platform_identities pi ON pi.sub = t.created_by
 	  JOIN users u ON u.id = pi.user_id AND u.status = 'disabled'
+	  LEFT JOIN contract_accounts a ON a.sub = pi.sub
+	 WHERE u.disabled_by = 'operator' OR a.status = 'active'
 	UNION
 	SELECT t.id, 'local_rule' FROM contract_tokens t
-	 WHERE NOT EXISTS (SELECT 1 FROM platform_identities pi
+	 WHERE NOT EXISTS (SELECT 1 FROM contract_state WHERE mode = 'enforce')
+	   AND NOT EXISTS (SELECT 1 FROM platform_identities pi
 	                     JOIN workspace_memberships m ON m.user_id = pi.user_id AND m.tenant_id = t.tenant_id
 	                    WHERE pi.sub = t.created_by AND m.status = 'active' AND m.role IN ('owner', 'admin'))`
 

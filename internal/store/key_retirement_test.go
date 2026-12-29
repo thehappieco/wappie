@@ -607,6 +607,23 @@ func TestALaterRunRemovesTheAccountOfARevokedOldToken(t *testing.T) {
 	}
 }
 
+// TestRetireKeepsAServiceKeptForItsKeys: a person's recovery leaves a
+// service account that alone held a number's key as a kept one, and only an
+// operator's command ends it. So no run of the retirement removes it, though
+// another person has a row for the number now: that proves nothing.
+func TestRetireKeepsAServiceKeptForItsKeys(t *testing.T) {
+	w := newRetireWorld(t)
+	c := w.retiring(t, "kept")
+	w.reads(t, w.owner, c.number)
+	w.exec(t, `INSERT INTO contract_kept_services (tenant_id, user_id, sub) VALUES ($1, $2, gen_random_uuid())`, w.tenant, c.service)
+	w.tokensOn(t)
+	for range 2 {
+		if s := service(t, w.apply(t), c.service); s.Remove || s.Reason != store.KeptForItsKeys || !w.member(t, c.service) {
+			t.Fatalf("the kept account: %+v", s)
+		}
+	}
+}
+
 // TestRetireHoldsTheModes (DB25 steps 1 and 2): the apply holds the
 // contract's mode and the token mode until it commits. So a contract
 // tokens off that commits during it never leaves keys revoked with tokens

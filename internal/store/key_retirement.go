@@ -45,6 +45,11 @@ const (
 	// holder at that epoch (everyGrantKeepsAHumanHolderTx). A later run
 	// removes it once one exists.
 	KeptSoleReader = "sole_reader"
+	// KeptForItsKeys: a person's recovery stopped it, and it stays only for
+	// the keys it holds (contract_kept_services). A row that says a person
+	// has them again proves nothing, so no run removes it: an operator ends
+	// it (Contract.EndKeptService).
+	KeptForItsKeys = "kept_for_its_keys"
 )
 
 // ErrRetireNeedsTokens refuses the retirement unless the contract is on
@@ -356,7 +361,8 @@ func retireWorkspaceTx(ctx context.Context, tx pgx.Tx, w *RetireWorkspace, apply
 			OR EXISTS (SELECT 1 FROM key_retirements r, jsonb_array_elements(r.report->'kept') e
 				WHERE e->>'workspace' = m.tenant_id::text AND e->>'user_id' = m.user_id::text)
 			OR EXISTS (SELECT 1 FROM api_keys k WHERE k.tenant_id = m.tenant_id AND k.acts_as = m.user_id
-				AND k.origin = 'legacy_mcp' AND k.revoked_at IS NOT NULL)
+				AND k.origin = 'legacy_mcp' AND k.revoked_at IS NOT NULL),
+			EXISTS (SELECT 1 FROM contract_kept_services s WHERE s.tenant_id = m.tenant_id AND s.user_id = m.user_id)
 		FROM workspace_memberships m JOIN users u ON u.id = m.user_id
 		WHERE m.tenant_id = $1 AND m.role = 'service' AND m.expires_at IS NULL AND NOT u.token_identity
 		  AND NOT EXISTS (SELECT 1 FROM mcp_connections c WHERE c.service_user_id = m.user_id)
@@ -368,10 +374,11 @@ func retireWorkspaceTx(ctx context.Context, tx pgx.Tx, w *RetireWorkspace, apply
 		RetireService
 		email string
 		acted bool
+		kept  bool
 	}
 	services, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (standing, error) {
 		s := standing{RetireService: RetireService{Workspace: w.ID}}
-		err := r.Scan(&s.UserID, &s.email, &s.acted)
+		err := r.Scan(&s.UserID, &s.email, &s.acted, &s.kept)
 		s.Name = ServiceName(User{Role: RoleService, Email: s.email})
 		return s, err
 	})
@@ -392,6 +399,8 @@ func retireWorkspaceTx(ctx context.Context, tx pgx.Tx, w *RetireWorkspace, apply
 			s.Reason = KeptNoRetiredKey
 		case spared:
 			s.Reason = KeptSparedKey
+		case s.kept:
+			s.Reason = KeptForItsKeys
 		default:
 			backed, err := everyGrantKeepsAHumanHolderTx(ctx, tx, w.ID, s.UserID)
 			if err != nil {

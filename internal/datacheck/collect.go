@@ -130,12 +130,17 @@ func Collect(ctx context.Context, tx pgx.Tx, opts Options) (*Manifest, error) {
 		return nil, err
 	}
 	holds := len(held) > 0
+	accounts, err := columnsOf(ctx, tx, "users")
+	if err != nil {
+		return nil, err
+	}
+	tokens := accounts["token_identity"]
 	ids, err := collectWorkspaces(ctx, tx, m, present(workspaceFields, absent["tenants"]))
 	if err != nil {
 		return nil, err
 	}
 	for _, id := range ids {
-		if err := collectWorkspace(ctx, tx, id, m.Workspaces[id], absent, holds); err != nil {
+		if err := collectWorkspace(ctx, tx, id, m.Workspaces[id], absent, holds, tokens); err != nil {
 			return nil, fmt.Errorf("datacheck: workspace %s: %w", id, err)
 		}
 		if !holds || m.Excluded[heldFlags] != "" {
@@ -305,8 +310,8 @@ func collectWorkspaces(ctx context.Context, tx pgx.Tx, m *Manifest, fields []str
 // with the deleted numbers awaiting their purge visible
 // (store.ReadExcludedTx), so the server's role (subject to RLS) and the
 // backup identity (which bypasses it) read the same rows. A schema before
-// 0057 has no holds.
-func collectWorkspace(ctx context.Context, tx pgx.Tx, id string, w *Workspace, absent map[string]map[string]bool, holds bool) error {
+// 0057 has no holds, one before 0061 no platform tokens.
+func collectWorkspace(ctx context.Context, tx pgx.Tx, id string, w *Workspace, absent map[string]map[string]bool, holds, tokens bool) error {
 	if _, err := tx.Exec(ctx, `SELECT set_config($1, $2, true)`, pg.TenantGUC, id); err != nil {
 		return fmt.Errorf("scope: %w", err)
 	}
@@ -317,7 +322,7 @@ func collectWorkspace(ctx context.Context, tx pgx.Tx, id string, w *Workspace, a
 		return collectTables(ctx, tx, id, w, absent)
 	}
 	readCheckStep := func(ctx context.Context, tx pgx.Tx, id string, w *Workspace) error {
-		return collectReadCheck(ctx, tx, id, w, !absent["devices"]["deleted_at"], holds)
+		return collectReadCheck(ctx, tx, id, w, !absent["devices"]["deleted_at"], holds, tokens)
 	}
 	steps := []func(context.Context, pgx.Tx, string, *Workspace) error{
 		devicesStep, collectMessageStats, collectMessageEpochs, collectChatOrder, tablesStep, collectMedia,
@@ -892,22 +897,26 @@ func collectStorage(ctx context.Context, tx pgx.Tx, id string, w *Workspace) err
 // store.EndConnectionsWithoutRead) over every live number, not only those
 // a connection holds: keyless has no archive key (epoch 0); orphan has one
 // and no grant to anyone but a connection's or a consent's account, nor one
-// an open hold keeps. A schema before 0050 has no deleted numbers
+// an open hold keeps. A platform token's identity is nobody (a
+// schema before 0061 has none). A schema before 0050 has no deleted numbers
 // (deletions), so every number is live; one before 0057 has no holds.
-func collectReadCheck(ctx context.Context, tx pgx.Tx, id string, w *Workspace, deletions, holds bool) error {
-	live, kept := "", ""
+func collectReadCheck(ctx context.Context, tx pgx.Tx, id string, w *Workspace, deletions, holds, tokens bool) error {
+	live, kept, person := "", "", ""
 	if deletions {
 		live = " AND d.deleted_at IS NULL"
 	}
 	if holds {
 		kept = " AND NOT EXISTS (SELECT 1 FROM contract_held_grants h WHERE h.tenant_id = $1 AND h.device_id = d.id)"
 	}
+	if tokens {
+		person = " AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = g.user_id AND u.token_identity)"
+	}
 	rows, err := tx.Query(ctx, `SELECT d.id::text, d.current_epoch = 0 FROM devices d
 		WHERE d.tenant_id = $1`+live+` AND (d.current_epoch = 0 OR NOT EXISTS (
 			SELECT 1 FROM device_key_grants g WHERE g.tenant_id = $1 AND g.device_id = d.id
 			AND NOT EXISTS (SELECT 1 FROM mcp_connections c WHERE c.tenant_id = $1 AND c.service_user_id = g.user_id)
 			AND NOT EXISTS (SELECT 1 FROM workspace_memberships m WHERE m.tenant_id = $1 AND m.user_id = g.user_id
-				AND m.expires_at IS NOT NULL))`+kept+`)
+				AND m.expires_at IS NOT NULL)`+person+`)`+kept+`)
 		ORDER BY 1`, id)
 	if err != nil {
 		return fmt.Errorf("read check: %w", err)

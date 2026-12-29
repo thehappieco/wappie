@@ -33,6 +33,7 @@ var keptWhy = map[string]string{
 	store.KeptNoRetiredKey: "no retired key acted as it, nor a revoked old MCP token",
 	store.KeptSparedKey:    "a spared key acts as it",
 	store.KeptSoleReader:   "sole reader of a number (no other human holder)",
+	store.KeptForItsKeys:   "kept only for its keys since a recovery (whatserverd contract services)",
 }
 
 func retireKeys(ctx context.Context, a *app, apply bool, confirm int, out io.Writer) error {

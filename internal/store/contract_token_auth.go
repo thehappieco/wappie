@@ -146,10 +146,13 @@ type tokenLiveParts struct {
 	Modes string
 	// NotSuspended: none of Wappie's own stops (tokenSuspendedSQL).
 	NotSuspended string
-	// Belt: the creator's stored account document keeps the workspace, and
-	// no disable or recovery came after the token.
+	// Belt: the creator's stored account document is active and keeps the
+	// workspace, and no disable or recovery came after the token.
 	Belt string
-	// TenantActive: the workspace is active.
+	// TenantActive: the workspace is active, or suspended only because the
+	// platform closed the team (at enforce): a closed team ends no token,
+	// it refuses each act with workspace_closed (tokenClosedSQL), as below
+	// enforce, where nothing suspends it.
 	TenantActive string
 }
 
@@ -166,11 +169,12 @@ func newTokenLiveParts(now, id, tenant string) tokenLiveParts {
 	WHERE ts0.mode = 'on' AND ts0.caught_up_at IS NOT NULL AND cs0.mode <> 'off')`,
 		NotSuspended: r.Replace(`NOT EXISTS (SELECT 1 FROM (` + tokenSuspendedSQL + `) x WHERE x.token_id = {id})`),
 		Belt: `NOT EXISTS (SELECT 1 FROM contract_accounts a WHERE a.sub = t.created_by AND a.doc IS NOT NULL
-	AND (a.disabled_at > t.created_at OR a.credentials_revoked_at > t.created_at
+	AND (a.status <> 'active' OR a.disabled_at > t.created_at OR a.credentials_revoked_at > t.created_at
 	     OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(a.doc->'workspaces') = 'array'
 	                                                       THEN a.doc->'workspaces' ELSE '[]' END) aw
 	                    WHERE aw->>'id' = t.tenant_id::text)))`,
-		TenantActive: r.Replace(`EXISTS (SELECT 1 FROM tenants tw WHERE tw.id = {tenant} AND tw.status = 'active')`),
+		TenantActive: r.Replace(`EXISTS (SELECT 1 FROM tenants tw WHERE tw.id = {tenant} AND (tw.status = 'active'
+	OR EXISTS (SELECT 1 FROM contract_workspaces cw WHERE cw.workspace_id = tw.id AND cw.status = 'closed' AND cw.applied_status = 'closed')))`),
 	}
 }
 
@@ -184,9 +188,9 @@ func (p tokenLiveParts) all() []string {
 // and nothing sticky; tokens on, caught up, and the contract not off, read
 // in the statement and never from a cache; no stop of Wappie's own
 // (tokenSuspendedSQL: the operator's, apply_failed, creator_disabled_here,
-// local_rule); the belt (the creator's stored account document drops the
-// workspace, or a disable or a recovery came after the token); and an
-// active workspace. Token auth, the socket's check, the grant write and
+// local_rule); the belt (the creator's stored account document is not active or
+// drops the workspace, or a disable or a recovery came after the token);
+// and an active workspace, or a team the platform closed. Token auth, the socket's check, the grant write and
 // the snapshot share it, part by part (tokenLiveParts).
 func tokenLiveSQL(now string) string {
 	return "(" + strings.Join(newTokenLiveParts(now, "t.id", "t.tenant_id").all(), "\n\tAND ") + ")"

@@ -792,6 +792,67 @@ func TestForgetKeepsWhatIsAnothers(t *testing.T) {
 	}
 }
 
+// A platform token of the personal workspace goes with it: its row, its
+// perms and its hidden identity in the forgetting, its dropped instances at
+// the next retention. Its selector stays until its created_at + 365 days: it
+// names a workspace that is no more, and no person. A token the person made
+// in a team stays the team's, with the ids its record names (the platform's
+// decision 0056 lets them last 30 days after the token's end).
+func TestForgetTakesThePersonalTokens(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	owner, p := w.person(t), w.person(t)
+	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""})
+	token := func(tenant uuid.UUID) (id, identity uuid.UUID) {
+		t.Helper()
+		id, identity = uuid.New(), uuid.New()
+		w.in(t, tenant, func(tx pgx.Tx) error {
+			for _, q := range []struct {
+				sql  string
+				args []any
+			}{
+				{`INSERT INTO contract_token_selectors (selector, token_id, tenant_id, hash, until)
+					VALUES ($1, $2, $3, sha256('x'), clock_timestamp() + interval '1 year')`, []any{selectorOf(id), id, tenant}},
+				{`INSERT INTO users (id, tenant_id, email, public_key, role, token_identity) VALUES ($1, $2, $3, sha256('identity'), 'service', true)`,
+					[]any{identity, tenant, identity.String() + "@token.test"}},
+				{`INSERT INTO contract_tokens (id, tenant_id, name, created_by, created_at, expires_at, identity_user_id)
+					VALUES ($1, $2, 'Nightly', $3, clock_timestamp(), clock_timestamp() + interval '1 day', $4)`, []any{id, tenant, p.sub, identity}},
+				{`INSERT INTO contract_token_removed (token_id, tenant_id, item, perm, granted_at, cause)
+					VALUES ($1, $2, 'x', 'read', clock_timestamp(), 'dropped')`, []any{id, tenant}},
+			} {
+				if _, err := tx.Exec(ctx, q.sql, q.args...); err != nil {
+					return fmt.Errorf("%s: %w", q.sql, err)
+				}
+			}
+			return nil
+		})
+		return id, identity
+	}
+	mine, mineIs := token(p.personal)
+	theirs, theirsIs := token(team)
+	w.purged(t, p)
+	w.cleans(t, p)
+	w.forgotten(t, p)
+	left := func(when string, tenant, id, identity uuid.UUID, want [4]int) {
+		t.Helper()
+		got := [4]int{
+			w.count(t, tenant, `SELECT count(*) FROM contract_tokens WHERE id = $1`, id),
+			w.count(t, tenant, `SELECT count(*) FROM users WHERE id = $1`, identity),
+			w.count(t, tenant, `SELECT count(*) FROM contract_token_removed WHERE token_id = $1`, id),
+			w.count(t, tenant, `SELECT count(*) FROM contract_token_selectors WHERE token_id = $1`, id),
+		}
+		if got != want {
+			t.Errorf("%s: token, identity, dropped, selector %v, want %v", when, got, want)
+		}
+	}
+	left("the personal workspace's, forgotten", p.personal, mine, mineIs, [4]int{0, 0, 1, 1})
+	if _, err := store.NewTokens(w.pool).RetainTokens(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	left("the personal workspace's, after the retention", p.personal, mine, mineIs, [4]int{0, 0, 0, 1})
+	left("the team's", team, theirs, theirsIs, [4]int{1, 1, 1, 1})
+}
+
 // Every foreign key to users has its place in the closing.
 func TestEveryKeyToUsersIsListed(t *testing.T) {
 	w := newApplyWorld(t)
@@ -839,9 +900,14 @@ func TestEveryKeyToUsersIsListed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Each kept until its own time: 30 days, 13 months; the home of users
+	// Each kept until its own time: 30 days, 13 months; a token's selector and
+	// pin until its created_at + 365 days, whatever became of the workspace,
+	// so that no old token acts again (their guards refuse an earlier
+	// DELETE), and its dropped instances until RetainTokens finds the
+	// workspace gone (TestForgetTakesThePersonalTokens); the home of users
 	// and user_logins goes with them.
-	kept := append(store.ContractRowsForTest(), "contract_commands", "contract_operator_acts", "users", "user_logins")
+	kept := append(store.ContractRowsForTest(), "contract_commands", "contract_operator_acts",
+		"contract_token_pins", "contract_token_removed", "contract_token_selectors", "users", "user_logins")
 	slices.Sort(kept)
 	if !slices.Equal(tables, kept) {
 		t.Errorf("the tables no cascade reaches: %v, want %v", tables, kept)

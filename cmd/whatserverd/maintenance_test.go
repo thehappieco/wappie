@@ -29,6 +29,7 @@ import (
 	"whatserver2/internal/pg"
 	"whatserver2/internal/pgtest"
 	"whatserver2/internal/store"
+	"whatserver2/internal/tokentest"
 	"whatserver2/internal/wa"
 	"whatserver2/internal/wsapi"
 )
@@ -392,6 +393,12 @@ func postJSON(t *testing.T, method, url, token string, body any) (int, []byte) {
 // frame the server sends.
 func helloWithKey(t *testing.T, base, key string) wsapi.Frame {
 	t.Helper()
+	return helloAt(t, base, wsapi.Hello{APIKey: key, Version: wsapi.Version, ClientID: "maintenance test"})
+}
+
+// helloAt is the first frame a socket answers h with.
+func helloAt(t *testing.T, base string, h wsapi.Hello) wsapi.Frame {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	//nolint:bodyclose // coder/websocket: "You never need to close resp.Body yourself."
@@ -400,7 +407,7 @@ func helloWithKey(t *testing.T, base, key string) wsapi.Frame {
 		t.Fatal(err)
 	}
 	defer conn.CloseNow() //nolint:errcheck // the test is done with it
-	hello, err := json.Marshal(wsapi.Hello{APIKey: key, Version: wsapi.Version, ClientID: "maintenance test"})
+	hello, err := json.Marshal(h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,6 +523,16 @@ func TestMaintenanceStart(t *testing.T) {
 	}
 	if status, body := postJSON(t, http.MethodGet, base+"/v1/media/"+uuid.NewString(), apiKey, nil); status != http.StatusServiceUnavailable || string(body) != maintenanceRefusal {
 		t.Fatalf("an attachment with a key: %d %s", status, body)
+	}
+
+	// And so are platform tokens, whatever field or header they come in.
+	token, _, _ := tokentest.Mint()
+	wantError(t, helloWithKey(t, base, token), wsapi.ErrCodeMaintenance)
+	wantError(t, helloAt(t, base, wsapi.Hello{Version: wsapi.Version, Session: token}), wsapi.ErrCodeMaintenance)
+	for _, path := range []string{"/v1/devices", "/v1/media/" + uuid.NewString()} {
+		if status, body := postJSON(t, http.MethodGet, base+path, token, nil); status != http.StatusServiceUnavailable || string(body) != maintenanceRefusal {
+			t.Fatalf("%s with a token: %d %s", path, status, body)
+		}
 	}
 
 	// Health: the probe and discovery say so.

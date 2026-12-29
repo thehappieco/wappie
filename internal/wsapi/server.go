@@ -652,10 +652,11 @@ func (s *session) handshake(ctx context.Context) (string, error) {
 		return ErrCodeVersion, fmt.Errorf("client speaks version %d, server speaks %d",
 			hello.Version, Version)
 	}
-	// A maintenance start serves people only: a key is refused before it
-	// is looked at, as an assistant's or a service's would otherwise read.
-	if s.srv.cfg.Maintenance != nil && hello.Session == "" {
-		return ErrCodeMaintenance, errors.New("this server is in maintenance: API keys are off; sign in as a person")
+	// A maintenance start serves people only: a key, or a platform token in
+	// either field, is refused before it is looked at, as an assistant's or
+	// a service's would otherwise read.
+	if s.srv.cfg.Maintenance != nil && (hello.Session == "" || access.TokenText(hello.Session)) {
+		return ErrCodeMaintenance, errors.New("this server is in maintenance: API keys and tokens are off; sign in as a person")
 	}
 
 	// Before the credentials are looked at, so a refused attempt costs this

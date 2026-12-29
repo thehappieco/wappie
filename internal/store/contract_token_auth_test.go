@@ -153,6 +153,172 @@ func TestForAuthRefusesEveryPartWithItsCode(t *testing.T) {
 	}
 }
 
+// strangersToken is a new token that an admin with no account here made and
+// gave perms to, with like's reading key.
+func strangersToken(t *testing.T, w *tokentest.World, like *tokentest.Token, perms ...tokentest.Perm) *tokentest.Token {
+	t.Helper()
+	text, selector, hash := tokentest.Mint()
+	tok := &tokentest.Token{ID: uuid.New(), Text: text, Selector: selector, Hash: hash, Key: like.Key, Perms: perms}
+	stranger := uuid.NewString()
+	w.Commit(tok, func(r *kc.TokenRecord) {
+		r.CreatedBy = stranger
+		for _, it := range r.Items {
+			for i := range it.Perms {
+				it.Perms[i].GrantedBy = stranger
+			}
+		}
+	})
+	if _, err := w.Tokens.JudgeTokenGrants(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+// TestAtEnforceTheDocumentsDecideATokensPeople (design 3.5): at enforce a
+// token no longer stops for its creator's local role or for no local
+// account (local_rule), the platform's documents say who is what; the
+// app's own operator still stops one by disabling its creator, and a
+// document that disables the person is the belt's.
+func TestAtEnforceTheDocumentsDecideATokensPeople(t *testing.T) {
+	w := newAuthWorld(t)
+	device := w.Number("Vendas")
+	tok := w.Token(tokentest.Read(device))
+	w.Enforce()
+	suspended := func() map[string]bool {
+		t.Helper()
+		out := map[string]bool{}
+		w.Scoped(func(tx pgx.Tx) error {
+			rows, err := tx.Query(context.Background(), store.TokenSuspendedSQLForTest)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id uuid.UUID
+				var cause string
+				if err := rows.Scan(&id, &cause); err != nil {
+					return err
+				}
+				out[cause] = true
+			}
+			return rows.Err()
+		})
+		return out
+	}
+	status := func(disabledBy, doc string) {
+		t.Helper()
+		w.Scoped(func(tx pgx.Tx) error {
+			ctx := context.Background()
+			if _, err := tx.Exec(ctx, `UPDATE users SET status = 'active' WHERE id = $1`, w.Owner); err != nil {
+				return err
+			}
+			if disabledBy == "contract" {
+				if _, err := tx.Exec(ctx, `SELECT set_config('app.contract_apply', 'on', true)`); err != nil {
+					return err
+				}
+			}
+			if disabledBy != "" {
+				if _, err := tx.Exec(ctx, `UPDATE users SET status = 'disabled' WHERE id = $1`, w.Owner); err != nil {
+					return err
+				}
+			}
+			_, err := tx.Exec(ctx, `UPDATE contract_accounts SET status = $2 WHERE sub = $1`, w.OwnerSub, doc)
+			return err
+		})
+	}
+	member := func(role string) func() {
+		return func() { w.ExecIn(`UPDATE workspace_memberships SET role = $2 WHERE user_id = $1`, w.Owner, role) }
+	}
+	for _, c := range []struct {
+		name  string
+		set   func()
+		code  string // of the refusal, or "" while the token acts
+		cause string // the stop the acknowledgement names
+	}{
+		{"a local member", member("member"), "", ""},
+		{"an owner again", member("owner"), "", ""},
+		{"disabled by the operator", func() { status("operator", "active") }, kc.UseSuspendedHere, kc.SuspendedCreatorDisabledHere},
+		{"disabled by the operator and the platform", func() { status("operator", "disabled") }, kc.UseRevoked, kc.SuspendedCreatorDisabledHere},
+		{"disabled by a document", func() { status("contract", "disabled") }, kc.UseRevoked, ""},
+		{"an enable not applied yet", func() { status("contract", "active") }, kc.UseSuspendedHere, kc.SuspendedCreatorDisabledHere},
+		{"active", func() { status("", "active") }, "", ""},
+		{"no account here", func() { tok = strangersToken(t, w, tok, tokentest.Send(device)) }, "", ""},
+	} {
+		c.set()
+		_, fail, refused := forAuth(t, w, tok.Text)
+		if refused != (c.code != "") || fail.Code != c.code {
+			t.Errorf("%s: refused %v, %+v; want the code %q", c.name, refused, fail, c.code)
+		}
+		if got := suspended(); len(got) > 1 || got[c.cause] != (c.cause != "") {
+			t.Errorf("%s: suspended for %v, want %q", c.name, got, c.cause)
+		}
+	}
+}
+
+// TestAClosedTeamsTokenIsRefusedPerAct: a team the platform closed is
+// suspended here at enforce, and only there; in either mode its tokens
+// still authenticate, and each act is refused as workspace_closed. A
+// suspension by the operator refuses the token itself.
+func TestAClosedTeamsTokenIsRefusedPerAct(t *testing.T) {
+	w := newAuthWorld(t)
+	device := w.Number("Vendas")
+	tok := w.Token(tokentest.Read(device))
+	w.Enforce()
+	w.Exec(`INSERT INTO contract_workspaces (workspace_id, kind, status, applied_status) VALUES ($1, 'team', 'closed', 'closed')
+		ON CONFLICT (workspace_id) DO UPDATE SET status = 'closed', applied_status = 'closed'`, w.Tenant)
+	w.Exec(`UPDATE tenants SET status = 'suspended' WHERE id = $1`, w.Tenant)
+	v, err := w.Tokens.Allows(context.Background(), w.Auth(tok), device, store.TokenNeed{Action: store.ActionRead},
+		store.TokenSwitches{Default: true}, time.Now())
+	if err != nil || v.OK || !v.Live || v.Code != kc.UseWorkspaceClosed {
+		t.Fatalf("a closed team: %+v %v", v, err)
+	}
+	// Open again on the platform, and still suspended here.
+	w.Exec(`UPDATE contract_workspaces SET status = 'open', applied_status = 'open' WHERE workspace_id = $1`, w.Tenant)
+	if _, fail, refused := forAuth(t, w, tok.Text); !refused || fail.Code != "" {
+		t.Fatalf("an operator's suspension: refused %v, %+v", refused, fail)
+	}
+}
+
+// TestJudgeAtEnforce: the judge asks for no local role at enforce; a Read
+// still needs a giver who can read the number, so one with no account here
+// is giver_not_reader, and Send from the same giver applies.
+func TestJudgeAtEnforce(t *testing.T) {
+	w := newAuthWorld(t)
+	device := w.Number("Vendas")
+	w.Enforce()
+	states := func(tok *tokentest.Token) map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		w.Scoped(func(tx pgx.Tx) error {
+			rows, err := tx.Query(context.Background(), `SELECT perm, state || coalesce(':' || code, '') FROM contract_token_perms WHERE token_id = $1`, tok.ID)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var perm, state string
+				if err := rows.Scan(&perm, &state); err != nil {
+					return err
+				}
+				out[perm] = state
+			}
+			return rows.Err()
+		})
+		return out
+	}
+	w.ExecIn(`UPDATE workspace_memberships SET role = 'member' WHERE user_id = $1`, w.Owner)
+	if got := states(w.TokenUnsealed(tokentest.Read(device), tokentest.Send(device))); got["read"] != "applied" || got["send"] != "applied" {
+		t.Errorf("a local member: %v", got)
+	}
+	w.ExecIn(`UPDATE device_permissions SET can_read = false WHERE user_id = $1`, w.Owner)
+	if got := states(w.TokenUnsealed(tokentest.Read(device), tokentest.Send(device))); got["read"] != "refused:giver_not_reader" || got["send"] != "applied" {
+		t.Errorf("a giver who does not read: %v", got)
+	}
+	if got := states(strangersToken(t, w, w.TokenUnsealed(), tokentest.Read(device), tokentest.Send(device))); got["read"] != "refused:giver_not_reader" || got["send"] != "applied" {
+		t.Errorf("a giver with no account here: %v", got)
+	}
+}
+
 // TestTokenAllowsGivesEachRefusalItsCode walks the plan's 4.3 table: a
 // token that narrowed acts on nothing with no code; a made-up or deleted
 // number refuses with no code; a closed workspace, then for a read the

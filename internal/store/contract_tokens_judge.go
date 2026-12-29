@@ -50,11 +50,13 @@ type localPerson struct {
 //  2. waiting: the giver or the creator has a local account, but Wappie holds
 //     no account document for their sub yet (the round PUTs every linked
 //     sub, so Wappie never subscribes a stranger);
-//  3. local_role (before enforce): the giver or the creator is not a local
-//     owner or admin of the workspace (a personal workspace's person is its
-//     owner), or has no local account;
-//  4. giver_not_reader (Read only): the giver cannot read the number now: the
-//     flag, a grant at the current epoch, an active membership and account;
+//  3. local_role (before enforce only; at enforce the platform's documents
+//     say who is what): the giver or the creator is not a local owner or
+//     admin of the workspace (a personal workspace's person is its owner),
+//     or has no local account;
+//  4. giver_not_reader (Read only): the giver cannot read the number now: an
+//     account here, the flag, a grant at the current epoch, an active
+//     membership and account;
 //  5. reading_key_changed (Read only): the token's reading key changed.
 //
 // Otherwise the perm is applied. Each verdict is a compare-and-set on the
@@ -64,7 +66,8 @@ type localPerson struct {
 func (t *Tokens) JudgeTokenGrants(ctx context.Context, now time.Time) (TokenJudgeResult, error) {
 	var out TokenJudgeResult
 	var gen *uuid.UUID
-	if err := t.pool.QueryRow(ctx, `SELECT generation FROM contract_state`).Scan(&gen); err != nil || gen == nil {
+	var enforcing bool
+	if err := t.pool.QueryRow(ctx, `SELECT generation, mode = 'enforce' FROM contract_state`).Scan(&gen, &enforcing); err != nil || gen == nil {
 		return out, err
 	}
 	var workspaces []uuid.UUID
@@ -78,7 +81,7 @@ func (t *Tokens) JudgeTokenGrants(ctx context.Context, now time.Time) (TokenJudg
 	for _, ws := range workspaces {
 		err := retryDeadlock(ctx, func() error {
 			return pg.InTenantTx(ctx, t.pool, ws.String(), func(tx pgx.Tx) error {
-				got, err := judgeWorkspaceTx(ctx, tx, ws, *gen, now)
+				got, err := judgeWorkspaceTx(ctx, tx, ws, *gen, enforcing, now)
 				if err == nil {
 					out.Applied += got.Applied
 					out.Refused += got.Refused
@@ -95,8 +98,8 @@ func (t *Tokens) JudgeTokenGrants(ctx context.Context, now time.Time) (TokenJudg
 }
 
 // judgeWorkspaceTx judges one workspace's pending and waiting perms in tx,
-// under its app.tenant_id.
-func judgeWorkspaceTx(ctx context.Context, tx pgx.Tx, ws, gen uuid.UUID, now time.Time) (TokenJudgeResult, error) {
+// under its app.tenant_id. enforcing is whether documents decide the roles.
+func judgeWorkspaceTx(ctx context.Context, tx pgx.Tx, ws, gen uuid.UUID, enforcing bool, now time.Time) (TokenJudgeResult, error) {
 	var out TokenJudgeResult
 	// The perms in key order (DB25 step 5), as the commit locks them.
 	rows, err := tx.Query(ctx, `SELECT p.token_id, p.device_id, p.perm, p.granted_by, p.granted_at, p.version, p.state,
@@ -155,8 +158,10 @@ func judgeWorkspaceTx(ctx context.Context, tx pgx.Tx, ws, gen uuid.UUID, now tim
 			v.state, v.code = tokenRefused, tokenRefusedUnknown
 		case (giverOK && !giver.doc) || (creatorOK && !creator.doc):
 			v.state = tokenWaiting
-		case !giverOK || !creatorOK || !giver.admin || !creator.admin:
+		case !enforcing && (!giverOK || !creatorOK || !giver.admin || !creator.admin):
 			v.state, v.code = tokenRefused, tokenRefusedRole
+		case g.perm == kc.CanRead && !giverOK:
+			v.state, v.code = tokenRefused, tokenRefusedGiver
 		case g.perm == kc.CanRead:
 			p, err := devicePermissionTx(ctx, tx, ws, giver.user, g.device)
 			switch {

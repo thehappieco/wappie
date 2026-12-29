@@ -236,3 +236,7 @@ const TrimEventsSQLForTest = trimEventsSQL
 func TrimIdentityRecordsForTest(ctx context.Context, pool *pgxpool.Pool, batch int64, budget time.Duration) (pins, events int64, err error) {
 	return trimIdentityRecords(ctx, pool, batch, budget)
 }
+
+// TokenSuspendedSQLForTest is the stops of a workspace's tokens, as (token,
+// cause).
+const TokenSuspendedSQLForTest = tokenSuspendedSQL

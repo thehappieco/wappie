@@ -86,6 +86,14 @@ func New(t testing.TB, pool *pgxpool.Pool, tenant uuid.UUID) *World {
 	return w
 }
 
+// Enforce turns the contract to enforce, as its switch leaves the state
+// once an operator read the change (DS63). Nothing here applies a document.
+func (w *World) Enforce() {
+	w.T.Helper()
+	w.Exec(`UPDATE contract_state SET mode = 'enforce', apply_read_generation = generation,
+		apply_read_at = clock_timestamp(), apply_read_by = 'test', apply_read_digest = sha256('test')`)
+}
+
 // Exec runs sql on the pool, failing the test on an error.
 func (w *World) Exec(sql string, args ...any) {
 	w.T.Helper()
