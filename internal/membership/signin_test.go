@@ -490,43 +490,32 @@ func TestRequireFresh(t *testing.T) {
 		t.Fatalf("both asked: the actor's document is not the actor's: %+v %v", v, err)
 	}
 	// Enforce turns the verdict into a refusal.
-	w.members.Enforce = true
+	w.enforce(t)
 	w.fake.RefuseAlways(contracttest.CallAccount, "unavailable")
-	if _, err := w.members.RequireFresh(ctx, "device.delete", tenant, Party{User: user, How: Always}); !errors.Is(err, ErrMembershipsUnconfirmed) {
-		t.Fatalf("enforce: %v", err)
-	}
-	// In a mode this release does not know (the enforce release's), the
-	// contract is on: the act is checked, never let through as off.
-	w.members.ModeCache = time.Hour
-	w.members.mu.Lock()
-	w.members.state, w.members.read = store.ContractState{Mode: "enforce"}, time.Now()
-	w.members.mu.Unlock()
 	if v, err := w.members.RequireFresh(ctx, "device.delete", tenant, Party{User: user, How: Always}); !v.Checked || !errors.Is(err, ErrMembershipsUnconfirmed) {
-		t.Fatalf("a mode past observe: %+v %v", v, err)
+		t.Fatalf("enforce: %+v %v", v, err)
 	}
-	w.members.ModeCache, w.members.read = -1, time.Time{}
 	w.fake.RefuseAlways(contracttest.CallAccount, "")
 	if _, err := w.members.RequireFresh(ctx, "device.delete", tenant, Party{User: user, How: IfStale}); err != nil {
 		t.Fatalf("enforce with a document: %v", err)
 	}
-	// A failure to read: refused with Enforce, allowed at observe (DB4).
-	w.members.ModeCache = time.Hour
-	if _, err := w.members.RequireFresh(ctx, "device.delete", tenant, Party{User: user, How: IfStale}); err != nil {
-		t.Fatal(err)
-	}
+	// A failure to read: refused at enforce, allowed at observe (DB4), by
+	// the mode last read.
 	gone, cancel := context.WithCancel(ctx)
 	cancel()
 	if v, err := w.members.RequireFresh(gone, "device.delete", tenant, Party{User: user, How: IfStale}); !errors.Is(err, ErrMembershipsUnconfirmed) || !v.Refuse {
 		t.Fatalf("enforce, the database unread: %+v %v", v, err)
 	}
-	w.members.Enforce = false
+	w.observe(t)
+	if _, err := w.members.RequireFresh(ctx, "device.delete", tenant, Party{User: user, How: IfStale}); err != nil {
+		t.Fatal(err)
+	}
 	if v, err := w.members.RequireFresh(gone, "device.delete", tenant, Party{User: user, How: IfStale}); err != nil || v.Refuse {
 		t.Fatalf("observe, the database unread: %+v %v", v, err)
 	}
 	if n := len(w.logs.Lines("freshness: could not check", "act=device.delete")); n != 2 {
 		t.Fatalf("%d could-not-check lines", n)
 	}
-	w.members.ModeCache, w.members.read = -1, time.Time{}
 	// Off after an observe: nothing is checked, and nothing is asked.
 	w.exec(ctx, t, `UPDATE contract_state SET mode = 'off', events_paused_at = clock_timestamp()`)
 	w.exec(ctx, t, `UPDATE contract_accounts SET fresh_at = clock_timestamp() - interval '2 hours' WHERE sub = $1`, sub)

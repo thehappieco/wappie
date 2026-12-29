@@ -19,6 +19,13 @@ It is read at most every 5 seconds. A console then sends people to the platform'
 API keys page. An external installation never says it, and keeps its own
 keys and its own key screen.
 
+An installation in a maintenance start (`whatserverd serve -maintenance`,
+[deployment](deployment.md#maintenance-start)) adds `"maintenance": true`:
+it answers a person's sign-in and reads only. It answers an API key, and
+any other write, `503` with code `maintenance` over HTTP and error
+`maintenance` on the WebSocket: a key is not revoked by it, so keep it and
+retry after the window. The field is absent otherwise.
+
 ### Remote MCP connector
 
 An installation that serves the hosted MCP connector advertises `mcp.remote.v1`

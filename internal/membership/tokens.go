@@ -59,9 +59,9 @@ const (
 	// Wappie" waits on it, so never the events' hour.
 	ackBackoffMin = time.Second
 	ackBackoffMax = 30 * time.Second
-	// usageEvery: the usage report goes at most this often (the design's
+	// tokenUsageEvery: the usage report goes at most this often (the design's
 	// 3.8); what does not fit one body follows at once.
-	usageEvery = time.Minute
+	tokenUsageEvery = time.Minute
 	// judgeEvery: the judge's pass when nothing woke it, for a document
 	// whose notice was lost.
 	judgeEvery = time.Minute
@@ -531,7 +531,7 @@ func maxTime(a, b time.Time) time.Time {
 // on a turn of the leader's pace. Both lists are absolute, so a report not
 // accepted is simply sent again the next time.
 func (tw *tokenWork) reporting(ctx context.Context) {
-	every := or(tw.l.UsageEvery, usageEvery)
+	every := or(tw.l.UsageEvery, tokenUsageEvery)
 	run := &usageRun{}
 	for ctx.Err() == nil {
 		for tw.report(ctx, run) && ctx.Err() == nil {

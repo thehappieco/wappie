@@ -2,6 +2,7 @@ package wa
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -35,8 +36,9 @@ type Locker interface {
 
 // RegistryConfig configures a Registry.
 type RegistryConfig struct {
-	// LinkedDeviceName identifies new links on the phone. It defaults to whappie;
-	// managed hosting sets whappie cloud. The name is fixed for this process.
+	// LinkedDeviceName identifies new links on the phone. Empty means wappie,
+	// which is also the only accepted value. It is sent only when a number is
+	// paired; existing links keep the name they registered with.
 	LinkedDeviceName string
 	// CheckStart enforces installation storage policy before connecting a device.
 	CheckStart func(context.Context, string) error
@@ -67,6 +69,10 @@ type RegistryConfig struct {
 	// test passes fakes.
 	NewPairingDevice func() *store.Device
 	NewPairingClient func(ds *store.Device, log waLog.Logger) Client
+	// Versions answers a device's 405 (DeviceConfig.Versions); one for the
+	// process, since the advertised version is whatsmeow's global. Nil
+	// leaves a refused device offline.
+	Versions *Versions
 }
 
 // Registry owns every supervised device in this process.
@@ -165,6 +171,18 @@ func OpenContainer(ctx context.Context, dsn string, lg *slog.Logger) (*sqlstore.
 	return c, nil
 }
 
+// OpenContainerAsIs connects whatsmeow's session store without upgrading
+// its schema: a maintenance start's, which changes no table and claims no
+// session, so nothing it does reads a session either. Nothing is asked of
+// the database until something reads a session.
+func OpenContainerAsIs(dsn string, lg *slog.Logger) (*sqlstore.Container, error) {
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("wa: open session store: %w", err)
+	}
+	return sqlstore.NewWithDB(db, "pgx", NewWALogger(lg, "wastore")), nil
+}
+
 // ErrAlreadyRunning is returned when a device is supervised elsewhere.
 var ErrAlreadyRunning = errors.New("wa: device is already supervised, possibly by another instance")
 
@@ -253,6 +271,13 @@ func applyClientPolicy(c *whatsmeow.Client) {
 	// the contacts table never gets written — the exact failure the v1 server
 	// shipped with, where contacts was created, queried, and always empty.
 	c.EmitAppStateEventsOnFullSync = true
+
+	// The QR code ends in a client-type suffix that whatsmeow otherwise derives
+	// from the registered platform type. The branding registers DESKTOP, which
+	// the pinned whatsmeow maps to "other web client", the suffix every link
+	// used before; fixing it here keeps that suffix if a whatsmeow bump ever
+	// gives DESKTOP a mapping of its own (TestLinkedDeviceBrandingPayload).
+	c.QRClientType = whatsmeow.PairClientOtherWebClient
 }
 
 // Get returns a supervised device.
@@ -638,6 +663,10 @@ func (r *Registry) unlink(ctx context.Context, deviceID string, jid types.JID,
 	return logoutOn(ctx, client, nil, record)
 }
 
+// DeviceLockKey is the advisory lock a registry holds a number by, across
+// processes, while it runs, pairs or keeps it.
+func DeviceLockKey(deviceID string) string { return "device:" + deviceID }
+
 // reserveLocked, called with r.mu held, which it releases, reserves a device
 // this process does not hold and takes its device lock: ErrAlreadyRunning
 // while another process or a recovery holds it. done releases the lock, then
@@ -656,7 +685,7 @@ func (r *Registry) reserveLocked(ctx context.Context, deviceID string) (done fun
 	if r.cfg.Locker == nil {
 		return unreserve, nil
 	}
-	release, ok, err := r.cfg.Locker.TryLock(ctx, "device:"+deviceID)
+	release, ok, err := r.cfg.Locker.TryLock(ctx, DeviceLockKey(deviceID))
 	if err != nil {
 		unreserve()
 		return nil, fmt.Errorf("wa: lock device: %w", err)

@@ -35,6 +35,7 @@ import (
 	"whatserver2/internal/migrate"
 	"whatserver2/internal/pg"
 	"whatserver2/internal/pgtest"
+	"whatserver2/internal/relink"
 	"whatserver2/internal/restapi"
 	"whatserver2/internal/store"
 	"whatserver2/internal/wa"
@@ -142,6 +143,10 @@ type deletionOptions struct {
 	ledger string
 	// fresh is the contract's freshness hook.
 	fresh membership.Freshness
+	// relinks are the process's console relinks.
+	relinks *relink.Running
+	// links are the contract's link hooks (E0 slice 19).
+	links wsapi.LinkHooks
 }
 
 func newDeletionConsole(t *testing.T) *deletionConsole {
@@ -179,8 +184,12 @@ func newDeletionConsoleWith(t *testing.T, opt deletionOptions) *deletionConsole 
 	var registry *wa.Registry
 	if opt.registry {
 		var err error
+		// Pairings too run on the fake client, which shows one QR code:
+		// whatsmeow's own would dial WhatsApp (internal/nonet).
 		registry, err = wa.NewRegistry(wa.RegistryConfig{Container: &sqlstore.Container{}, Store: devices, Log: slog.New(slog.DiscardHandler),
-			NewClient: func(*waStore.Device, waLog.Logger) wa.Client { return fakewa.New() },
+			NewPairingDevice: func() *waStore.Device { return (&sqlstore.Container{}).NewDevice() },
+			NewPairingClient: func(*waStore.Device, waLog.Logger) wa.Client { return qrFake{fakewa.New()} },
+			NewClient:        func(*waStore.Device, waLog.Logger) wa.Client { return fakewa.New() },
 			// A session is stored while its row is in the session store's
 			// table, so a start runs, on a fake client, until that row goes.
 			LoadSession: func(ctx context.Context, jid types.JID) (*waStore.Device, error) {
@@ -204,6 +213,8 @@ func newDeletionConsoleWith(t *testing.T, opt deletionOptions) *deletionConsole 
 	if opt.fresh != nil {
 		cfg.Membership = opt.fresh
 	}
+	cfg.Relinks = opt.relinks
+	cfg.Links = opt.links
 	if opt.transfer != nil {
 		wsapi.SetTransferHook(&cfg, opt.transfer)
 	}
@@ -1297,11 +1308,6 @@ func TestRecoverRefusalCodes(t *testing.T) {
 			}
 			return release
 		}},
-		{"a full plan", wsapi.ErrCodeCapacityReached, func(uuid.UUID) func() {
-			c.linkedDevice(t, "live")
-			exec(`INSERT INTO workspace_capacity(tenant_id, max_devices) VALUES ($1, (SELECT count(*) FROM devices WHERE deleted_at IS NULL))`, c.tenant)
-			return func() { exec(`DELETE FROM workspace_capacity WHERE tenant_id=$1`, c.tenant) }
-		}},
 		{"its phone linked again", wsapi.ErrCodeIdentityInUse, func(device uuid.UUID) func() {
 			var pn string
 			c.scoped(ctx, t, func(tx pgx.Tx) error {
@@ -1331,6 +1337,102 @@ func TestRecoverRefusalCodes(t *testing.T) {
 		if deleted, _, _, _ := c.row(t, device); !deleted {
 			t.Fatalf("%s: a refused recovery changed the row", tc.name)
 		}
+	}
+}
+
+// TestRecoverWithNoPlace: with the plan full, a recovery goes through and the
+// wire says the number waits: in the deleted list, the preflight, the answer
+// and both device lists, on that number only. It is not started
+// until there is a place, and a start then ends the wait.
+func TestRecoverWithNoPlace(t *testing.T) {
+	c := newDeletionConsoleWith(t, deletionOptions{registry: true})
+	ctx := context.Background()
+	owner := wsapi.Hello{Session: c.token}
+	limit := func(max int) {
+		t.Helper()
+		c.scoped(ctx, t, func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO workspace_capacity(tenant_id, max_devices) VALUES ($1, $2)
+				ON CONFLICT (tenant_id) DO UPDATE SET max_devices = excluded.max_devices`, c.tenant, max)
+			return err
+		})
+	}
+	live, device := c.linkedDevice(t, "Vendas"), c.linkedDevice(t, "Suporte")
+	c.reads(t, c.owner, device)
+	// WhatsApp does not confirm the logout: the session is left.
+	c.unlinker.onUnlink = func(context.Context, string) error { return errors.New("no answer") }
+	if f := ask(t, c.console, owner, wsapi.TypeDeviceDelete, deleteFrame(device)); f.Type != wsapi.TypeDeviceGone {
+		t.Fatalf("delete: %s", f.Payload)
+	}
+	ref := wsapi.DeviceRef{DeviceID: device.String()}
+	before := func(step, place string, resume bool) {
+		t.Helper()
+		if n := c.listed(t, device); n.Place != place || n.CanResume != resume || !n.Recoverable || n.LoggedOut {
+			t.Fatalf("%s: the deleted list says %+v", step, n)
+		}
+		check := payload[wsapi.DeviceRecoverChecked](t, ask(t, c.console, owner, wsapi.TypeDeviceRecoverCheck, ref))
+		if check.Place != place || check.CanResume != resume || !check.Recoverable {
+			t.Fatalf("%s: the preflight says %+v", step, check)
+		}
+	}
+	listed := func(step string, want map[uuid.UUID]string) {
+		t.Helper()
+		list := payload[wsapi.Devices](t, ask(t, c.console, owner, wsapi.TypeDevicesList, nil))
+		for id, place := range want {
+			found := false
+			for _, d := range list.Devices {
+				if d.ID == id.String() {
+					if found = true; d.Place != place {
+						t.Fatalf("%s: the list says %q of %s, want %q", step, d.Place, d.Label, place)
+					}
+				}
+			}
+			if h := listedOverHTTP(t, c, c.token, id); !found || h.Place != place {
+				t.Fatalf("%s: listed %v, and over HTTP %q, want %q", step, found, h.Place, place)
+			}
+		}
+	}
+	before("no limit", "", true)
+	limit(1)
+	before("a full plan", store.PlaceWaiting, false)
+	recovers := func() wsapi.DeviceRecovered {
+		t.Helper()
+		f := ask(t, c.console, owner, wsapi.TypeDeviceRecover, wsapi.RecoverRequest{DeviceID: device.String(), Confirm: device.String()})
+		if f.Type != wsapi.TypeDeviceRecovered {
+			t.Fatalf("recover: %s", f.Payload)
+		}
+		return payload[wsapi.DeviceRecovered](t, f)
+	}
+	if r := recovers(); r.Already || r.Place != store.PlaceWaiting || r.Device.Place != store.PlaceWaiting || r.CanResume || !r.Device.Paused || r.LoggedOut {
+		t.Fatalf("the recovery: %+v", r)
+	}
+	listed("it waits", map[uuid.UUID]string{device: store.PlaceWaiting, live: ""})
+	refused := func(step string) {
+		t.Helper()
+		if e := wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceStart, ref), wsapi.ErrCodeCapacityReached); e.Message == "" {
+			t.Fatalf("%s: no message", step)
+		}
+		if _, running := c.registry.Get(device.String()); running {
+			t.Fatalf("%s: a number with no place runs", step)
+		}
+	}
+	refused("a start")
+	if f := ask(t, c.console, owner, wsapi.TypeDeviceStop, ref); f.Type == wsapi.TypeError {
+		t.Fatalf("a stop: %s", f.Payload)
+	}
+	refused("a stop, then a start")
+	listed("still", map[uuid.UUID]string{device: store.PlaceWaiting, live: ""})
+
+	limit(2)
+	listed("a place", map[uuid.UUID]string{device: store.PlaceFree, live: ""})
+	if r := recovers(); !r.Already || r.Place != store.PlaceFree || !r.CanResume {
+		t.Fatalf("a retried recovery with a place: %+v", r)
+	}
+	if f := ask(t, c.console, owner, wsapi.TypeDeviceStart, ref); f.Type != wsapi.TypeDeviceStatus {
+		t.Fatalf("a start with a place: %s", f.Payload)
+	}
+	listed("started", map[uuid.UUID]string{device: "", live: ""})
+	if _, running := c.registry.Get(device.String()); !running {
+		t.Fatal("a start with a place runs nothing")
 	}
 }
 

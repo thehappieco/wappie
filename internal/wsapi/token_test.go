@@ -582,8 +582,11 @@ func waitChecks(t *testing.T, ts *tokenSocket, n int64) {
 	}
 }
 
-// refusingFreshness refuses every act it is asked about.
+// refusingFreshness refuses every act it is asked about, and its refusals
+// bind, as at enforce.
 type refusingFreshness struct{ asked atomic.Int64 }
+
+func (r *refusingFreshness) Binding(context.Context) bool { return true }
 
 func (r *refusingFreshness) RequireFresh(context.Context, string, uuid.UUID, ...membership.Party) (membership.Verdict, error) {
 	r.asked.Add(1)

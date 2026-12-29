@@ -67,7 +67,7 @@ func defaultSecretCommand() secretCommand {
 		stdin:       os.Stdin,
 		stdinTTY:    func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }, //nolint:gosec // G115: a file descriptor fits an int
 		stdout:      os.Stdout,
-		stderr:      os.Stderr,
+		stderr:      stderr,
 		openWrapper: openKMS,
 		exchange:    exchangeFiles,
 		noCore: func() error {

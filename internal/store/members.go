@@ -52,7 +52,8 @@ type Member struct {
 	LastKeyHolderOfDeletedAny bool `json:"last_key_holder_of_deleted_any,omitempty"`
 	// StrandOverride, for an owner who reads the list, is the override's
 	// gate (ownersMailedTx): the platform will mail the other owners, so
-	// strand_deleted would go on. False for anyone else.
+	// strand_deleted would go on. False for anyone else, and where the
+	// platform manages the members (managedTx).
 	StrandOverride bool `json:"strand_override,omitempty"`
 }
 
@@ -88,12 +89,18 @@ func (u *Users) Members(ctx context.Context, tenant, actor uuid.UUID) ([]Member,
 	out := []Member{}
 	err := pg.InTenantTx(ctx, u.pool, tenant.String(), func(tx pgx.Tx) error {
 		// The strand override's gate, read without a lock and before the
-		// workspace's, as every reader of contract_state does (DB23).
+		// workspace's, where a transaction that locks contract_state takes
+		// it (DB23). managedTx's plain read below comes after the
+		// workspace's lock on purpose: it needs the mode as it is then.
 		mailed, err := ownersMailedTx(ctx, tx, tenant)
 		if err != nil {
 			return err
 		}
 		role, err := lockWorkspaceManager(ctx, tx, tenant, actor)
+		if err != nil {
+			return err
+		}
+		managed, err := managedTx(ctx, tx, tenant)
 		if err != nil {
 			return err
 		}
@@ -146,7 +153,7 @@ func (u *Users) Members(ctx context.Context, tenant, actor uuid.UUID) ([]Member,
 					out[i].LastKeyHolderOfDeletedAny = true
 				}
 			}
-			out[i].StrandOverride = role == "owner" && mailed
+			out[i].StrandOverride = role == "owner" && mailed && !managed
 		}
 		return nil
 	})
@@ -155,7 +162,7 @@ func (u *Users) Members(ctx context.Context, tenant, actor uuid.UUID) ([]Member,
 
 // memberStrandsTx is, for each member of the workspace whose removal or
 // disable strandCheckTx would refuse with ErrLastReaderOfDeleted, the
-// deleted numbers it names: one sole_key_holders read, classified with
+// deleted numbers it names: one read of lastHoldersSQL, classified with
 // the quarantine scope open as strandCheckTx classifies one member's. A
 // member who would strand a live number, or one this workspace cannot see
 // (failing closed, as there), is left out: that act is
@@ -165,8 +172,8 @@ func memberStrandsTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) (map[uuid
 	live := map[uuid.UUID]bool{}
 	err := withQuarantine(ctx, tx, func() error {
 		rows, err := tx.Query(ctx, `SELECT h.user_id, h.device_id, d.id IS NOT NULL AND d.deleted_at IS NOT NULL,
-			coalesce(d.label, ''), coalesce(d.push_name, ''), coalesce(d.pn, ''), d.purge_after
-			FROM sole_key_holders($1) h LEFT JOIN devices d ON d.id = h.device_id
+			coalesce(d.label, ''), coalesce(d.push_name, ''), coalesce(d.pn, ''), `+purgeShownSQL("d")+`
+			FROM `+lastHoldersSQL+` h LEFT JOIN devices d ON d.id = h.device_id
 			ORDER BY h.user_id, h.device_id`, tenant)
 		if err != nil {
 			return err
@@ -197,7 +204,9 @@ func memberStrandsTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) (map[uuid
 
 // UpdateMember changes a complete role/status pair. Service identities cannot
 // be converted into people, or vice versa. Disabling strips grants and machine
-// credentials; re-enabling never silently restores them.
+// credentials; re-enabling never silently restores them. Where the platform
+// manages the members a person's change is ErrManagedElsewhere, whatever it
+// asks for (refuseManagedTx).
 func (u *Users) UpdateMember(ctx context.Context, tenant, actor, target uuid.UUID, role, status string) error {
 	return u.updateMember(ctx, tenant, actor, target, role, status, false)
 }
@@ -238,6 +247,9 @@ func (u *Users) updateMember(ctx context.Context, tenant, actor, target uuid.UUI
 			return ErrNotFound
 		}
 		if err != nil {
+			return err
+		}
+		if err := refuseManagedTx(ctx, tx, tenant, oldRole, strandDeleted); err != nil {
 			return err
 		}
 		if (oldRole == RoleService) != (role == RoleService) {
@@ -297,6 +309,24 @@ func (u *Users) updateMember(ctx context.Context, tenant, actor, target uuid.UUI
 	}))
 }
 
+// refuseManagedTx refuses a change of a membership the platform decides
+// (ErrManagedElsewhere): a person's, by the role stored, and any strand
+// override. A service account's stays Wappie's. The caller holds the
+// workspace's row lock.
+func refuseManagedTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, role string, strandDeleted bool) error {
+	if role == RoleService && !strandDeleted {
+		return nil
+	}
+	managed, err := managedTx(ctx, tx, tenant)
+	if err != nil {
+		return err
+	}
+	if managed {
+		return ErrManagedElsewhere
+	}
+	return nil
+}
+
 // strandGateTx is holdOwnersMailedTx for an act that asks for the strand
 // override, and false, reading nothing, for one that does not.
 func strandGateTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, strandDeleted bool) (bool, error) {
@@ -309,9 +339,8 @@ func strandGateTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, strandDelete
 // requireOtherOwner runs under the workspace lock, before access is removed.
 // The personal owner is covered too: a personal space has no other human owner.
 func requireOtherOwner(ctx context.Context, tx pgx.Tx, tenant, target uuid.UUID) error {
-	var backup bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workspace_memberships m JOIN users u ON u.id=m.user_id
-		WHERE m.tenant_id=$1 AND m.user_id<>$2 AND m.role='owner' AND m.status='active' AND u.status='active')`, tenant, target).Scan(&backup); err != nil {
+	backup, err := otherActiveOwnerTx(ctx, tx, tenant, []uuid.UUID{target})
+	if err != nil {
 		return err
 	}
 	if !backup {
@@ -323,6 +352,7 @@ func requireOtherOwner(ctx context.Context, tx pgx.Tx, tenant, target uuid.UUID)
 // RemoveMember deletes only this workspace membership. The identity, personal
 // workspace and other memberships remain. Unlike disabling, removal requires a
 // fresh invitation to join again and never restores previous credentials.
+// A person where the platform manages the members is ErrManagedElsewhere.
 func (u *Users) RemoveMember(ctx context.Context, tenant, actor, target uuid.UUID) error {
 	return u.removeMember(ctx, tenant, actor, target, false)
 }
@@ -356,6 +386,9 @@ func (u *Users) removeMember(ctx context.Context, tenant, actor, target uuid.UUI
 		if err != nil {
 			return err
 		}
+		if err := refuseManagedTx(ctx, tx, tenant, role, strandDeleted); err != nil {
+			return err
+		}
 		if actorRole != "owner" && (role == "owner" || role == "admin") {
 			return ErrMembershipForbidden
 		}
@@ -372,40 +405,57 @@ func (u *Users) removeMember(ctx context.Context, tenant, actor, target uuid.UUI
 		if err := strandTx(ctx, tx, tenant, actor, target, strandRevoked, stranded); err != nil {
 			return err
 		}
-		// A consent does not outlive the person who gave it in this
-		// workspace, and a connection does not outlive its service account.
-		if err := endConnectionsOfMemberTx(ctx, tx, tenant, target, true); err != nil {
-			return err
-		}
-		// Keep attribution for previously issued tokens and other members' key
-		// grants. A snapshot avoids granting access to the former member's profile.
-		if _, err := tx.Exec(ctx, `INSERT INTO workspace_member_history(tenant_id,user_id,email) VALUES($1,$2,$3)
-			ON CONFLICT(tenant_id,user_id) DO UPDATE SET email=excluded.email,removed_at=now()`, tenant, target, email); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL`, tenant, target); err != nil {
-			return err
-		}
-		// An old invitation must not silently undo the removal. Accepted and
-		// unrelated invitations remain historical records, managed separately.
-		if _, err := tx.Exec(ctx, `UPDATE invites SET revoked_at=now() WHERE tenant_id=$1
-			AND (created_by=$2 OR email=$3) AND completed_at IS NULL AND revoked_at IS NULL`, tenant, target, email); err != nil {
-			return err
-		}
-		// Unbound workspace tokens may also have been created by this person.
-		// Revoking only acts_as would leave those known credentials usable.
-		if _, err := tx.Exec(ctx, `UPDATE api_keys SET revoked_at=now() WHERE tenant_id=$1
-			AND (acts_as=$2 OR created_by=$2) AND revoked_at IS NULL`, tenant, target); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM device_key_grants WHERE tenant_id=$1 AND user_id=$2`, tenant, target); err != nil {
-			return err
-		}
-		// Membership foreign keys also remove device permissions and reading
-		// preferences; no credentials or settings in another workspace cascade.
-		_, err = tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE tenant_id=$1 AND user_id=$2`, tenant, target)
+		_, err = removeMembershipTx(ctx, tx, tenant, target, email)
 		return err
 	}))
+}
+
+// removeMembershipTx is a removal's effects, after its refusals and its
+// strandings: the connections the member is part of end, the history keeps
+// the address, the member's sessions in the workspace end, their pending
+// invitations (and those to their address) are revoked, every key they
+// created or that acts as them is revoked, their grants go, and the
+// membership goes with what its foreign keys cascade (permissions, reading
+// preferences). It returns the connections it ended, for their readers to
+// be told. The caller holds app.tenant_id = tenant and the workspace's row
+// lock.
+func removeMembershipTx(ctx context.Context, tx pgx.Tx, tenant, target uuid.UUID, email string) ([]EndedConnection, error) {
+	// A consent does not outlive the person who gave it in this
+	// workspace, and a connection does not outlive its service account.
+	ended, err := endConnectionsOfMemberListTx(ctx, tx, tenant, target, true)
+	if err != nil {
+		return nil, err
+	}
+	// Keep attribution for previously issued tokens and other members' key
+	// grants. A snapshot avoids granting access to the former member's profile.
+	if _, err := tx.Exec(ctx, `INSERT INTO workspace_member_history(tenant_id,user_id,email) VALUES($1,$2,$3)
+		ON CONFLICT(tenant_id,user_id) DO UPDATE SET email=excluded.email,removed_at=now()`, tenant, target, email); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL`, tenant, target); err != nil {
+		return nil, err
+	}
+	// An old invitation must not silently undo the removal. Accepted and
+	// unrelated invitations remain historical records, managed separately.
+	if _, err := tx.Exec(ctx, `UPDATE invites SET revoked_at=now() WHERE tenant_id=$1
+		AND (created_by=$2 OR email=$3) AND completed_at IS NULL AND revoked_at IS NULL`, tenant, target, email); err != nil {
+		return nil, err
+	}
+	// Unbound workspace tokens may also have been created by this person.
+	// Revoking only acts_as would leave those known credentials usable.
+	if _, err := tx.Exec(ctx, `UPDATE api_keys SET revoked_at=now() WHERE tenant_id=$1
+		AND (acts_as=$2 OR created_by=$2) AND revoked_at IS NULL`, tenant, target); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM device_key_grants WHERE tenant_id=$1 AND user_id=$2`, tenant, target); err != nil {
+		return nil, err
+	}
+	// Membership foreign keys also remove device permissions and reading
+	// preferences; no credentials or settings in another workspace cascade.
+	if _, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE tenant_id=$1 AND user_id=$2`, tenant, target); err != nil {
+		return nil, err
+	}
+	return ended, nil
 }
 
 // removeServiceAccountTx revokes every key acting as a service account and

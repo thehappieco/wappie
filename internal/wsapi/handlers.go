@@ -206,6 +206,11 @@ func (s *session) handlePair(ctx context.Context, f Frame) {
 						"a grant names an assistant connection's account, which takes only the numbers it was consented to")
 					return
 				}
+				if errors.Is(err, store.ErrServiceKept) {
+					s.cleanupFailedPairing(ctx, tenant, dev.ID)
+					s.replyError(f.ReqID, ErrCodeConflict, serviceKept)
+					return
+				}
 				s.log.Error("could not record a key grant", "device", dev.ID, "error", err)
 				s.cleanupFailedPairing(ctx, tenant, dev.ID)
 				s.replyError(f.ReqID, ErrCodeInternal, "could not record a key grant")
@@ -239,6 +244,20 @@ func (s *session) handlePair(ctx context.Context, f Frame) {
 			s.log.Warn("could not mark a resumed registration's notices", "device", dev.ID, "error", err)
 		}
 		cancel()
+	}
+	if links := s.srv.cfg.Links; links != nil {
+		// The link, once WhatsApp completed it: item.linked, placed_at and
+		// the link check, in the background (E0 slice 19). A person's
+		// pairing is theirs; a full key's has nobody behind it.
+		var actor *uuid.UUID
+		if who := s.actor(); who.person {
+			id := who.userID
+			actor = &id
+		}
+		tenantID, deviceID := uuid.MustParse(tenant), uuid.MustParse(dev.ID)
+		opts.OnLinked = func(ctx context.Context, linked wa.Identity) {
+			links.Linked(ctx, tenantID, deviceID, actor, linked)
+		}
 	}
 	pair, err := s.srv.cfg.Registry.StartPairing(ctx, tenant, dev.ID,
 		wa.ReceiptPolicy{Mode: mode, Recorder: s.recordReceipt}, opts)

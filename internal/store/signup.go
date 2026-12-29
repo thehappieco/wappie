@@ -124,9 +124,9 @@ func lockSignupInvite(ctx context.Context, tx pgx.Tx, secret, email string, serv
 	if (inv.Role == RoleService) != service {
 		return inv, nil, ErrInviteInvalid
 	}
-	// A person invitation into a team the platform names is refused before
-	// anything is spent, an invitation issued before the record included:
-	// its code stays unspent (the plan's DB6).
+	// A person invitation into a team the platform names, or anywhere at
+	// enforce, is refused before anything is spent, one issued before
+	// included: its code stays unspent (the plan's DB6).
 	if err = invitationsPausedTx(ctx, tx, inv.TenantID, inv.Role); err != nil {
 		return inv, nil, err
 	}
@@ -192,7 +192,7 @@ func (u *Users) Signup(ctx context.Context, in NewUser, invite, verification str
 				return e
 			}
 			if _, e = tx.Exec(ctx, `INSERT INTO workspace_memberships(tenant_id,user_id,role) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, inv.TenantID, out.ID, inv.Role); e != nil {
-				return e
+				return membershipHeld(e)
 			}
 			if _, e = tx.Exec(ctx, `UPDATE invites SET completed_at=now(),claimed_by=$2 WHERE invite_id=$1`, digest, out.ID); e != nil {
 				return e
@@ -231,11 +231,28 @@ func (u *Users) SignupService(ctx context.Context, secret, name string, pub []by
 				return e
 			}
 		}
-		_, e = tx.Exec(ctx, `UPDATE invites SET completed_at=now(),claimed_by=$2 WHERE invite_id=$1`, digest, out.ID)
-		return e
+		var inviter *uuid.UUID
+		var invitedAt time.Time
+		if e = tx.QueryRow(ctx, `UPDATE invites SET completed_at=now(),claimed_by=$2 WHERE invite_id=$1 RETURNING created_by,created_at`,
+			digest, out.ID).Scan(&inviter, &invitedAt); e != nil || inv.Provisional {
+			return e
+		}
+		return recordServiceInviterTx(ctx, tx, inv.TenantID, out.ID, inviter, invitedAt)
 	})
 	return out, err
 }
+
+// recordServiceInviterTx keeps who invited a standing service account, for
+// good: invites says so for 30 days only (Housekeeping). inviter is nil for
+// the operator's own invitation, and at is when the invitation was made, not
+// when it was redeemed. A content consent's provisional account ends with
+// its connection and has no record.
+func recordServiceInviterTx(ctx context.Context, tx pgx.Tx, tenant, service uuid.UUID, inviter *uuid.UUID, at time.Time) error {
+	_, err := tx.Exec(ctx, `INSERT INTO contract_service_inviters (tenant_id, user_id, invited_by, invited_at, known_by)
+		VALUES ($1, $2, $3, $4, 'signup')`, tenant, service, inviter, at)
+	return err
+}
+
 func (u *Users) CreateSignupVerification(ctx context.Context, email string) (string, error) {
 	email, err := signupEmail(email)
 	if err != nil {

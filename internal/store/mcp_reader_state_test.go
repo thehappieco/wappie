@@ -207,10 +207,7 @@ func TestMigration0041DownStep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Plan order: 0053 (the tokens), 0052 (the settings) and 0051 (the
-	// contract) come down first, then 0050 (deleted numbers), 0049 (the end
-	// of the sign-in's rollback window, its ledger row only), 0048 (platform
-	// sign-in), 0047 (fewer steps), 0046, 0045, 0044, 0043, 0042 and 0041.
+	// Every later migration comes down first, the newest first.
 	downAbove(t, f.pool, 40)
 	var version int
 	if err := f.pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 40 {

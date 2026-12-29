@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -141,11 +142,13 @@ func actorRolesTx(ctx context.Context, tx pgx.Tx, run ContractRun, device *uuid.
 }
 
 // actWrite is what an act's own part decided: the result (its seq filled
-// in after), whether it shows in the snapshot, or open, a judgement that
-// writes nothing.
+// in after), whether it shows in the snapshot, the sections it changed
+// beside its act's own (a flags drop that ended connections changes
+// integrations and mcp too), or open, a judgement that writes nothing.
 type actWrite struct {
 	result   CommandResult
 	snapshot bool
+	sections []string
 	open     bool
 }
 
@@ -172,25 +175,54 @@ func lockOpenCommandTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	return nil
 }
 
-// lockWSeqTx locks the workspace's wseq memory of Wappie's producer, when
-// it has one, before the tenants row: the result's transaction writes it
+// lockWSeqTx locks the workspace's wseq memory of producer (the act's row's:
+// ProducerWappie, or ProducerWappieCloud for Wappie Cloud's acts), when it
+// has one, before the tenants row: the result's transaction writes it
 // (finishCommandTx), and 3.4's order puts it there.
-func lockWSeqTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) error {
+func lockWSeqTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, producer string) error {
 	_, err := tx.Exec(ctx, `SELECT 1 FROM contract_command_wseq WHERE workspace_id = $1 AND producer = $2 FOR UPDATE`,
-		workspace, ProducerWappie)
+		workspace, producer)
 	return err
 }
 
-// numbersAct runs one act of a numbers kind in one transaction in 3.4's
-// order: the record (the act's seq), the ledger row, the wseq memory, the
-// workspace's tenants row (not_found when Wappie has no workspace of that
-// id), then body, then the result at the act's seq, and the numbers
-// section, and for a write the snapshot shows the snapshot, due now. A team
-// the record holds closed is team_closed before body: the executor's R3
-// read it open outside this transaction, and a document stored since (R4's
-// freshness keeps the actor's) may have closed it. A body that leaves the
-// act open rolls back: a judgement writes nothing.
+// numbersAct runs one act of a numbers kind: workspaceAct with the numbers
+// section, and not_found in a workspace Wappie has no tenants row of.
 func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx pgx.Tx) (actWrite, error)) (ContractAct, error) {
+	return c.workspaceAct(ctx, run, []string{SectionNumbers}, false, body)
+}
+
+// workspaceAct runs one act of a workspace's kind in one transaction in
+// 3.4's order: the record (the act's seq), the ledger row, the wseq memory,
+// the workspace's tenants row, then body, then the result at the act's
+// seq, and last the sections (the act's own, sections, and those body
+// names) due now in one sorted statement (actSectionsDueTx), and for a
+// write the snapshot shows the snapshot. With no tenants row of that id
+// the answer is not_found, but for a tightening, which is ran with nothing
+// written (the platform's conformance fix 1: a tightening is never
+// blocked, and in a workspace Wappie holds nothing of there is nothing to
+// take away); its sections still go due, so a document at or above the
+// result's seq shows it. A team the record holds closed is team_closed
+// before body, and before that tightening's ran, as R3 judges it (so a
+// kind answers the same whether Wappie ever had a tenants row of the
+// workspace or not): the executor's R3 read it open outside this
+// transaction, and a document stored since (R4's freshness keeps the
+// actor's) may have closed it. A body that leaves the act open rolls back:
+// a judgement writes nothing.
+func (c *Contract) workspaceAct(ctx context.Context, run ContractRun, sections []string, tightening bool,
+	body func(tx pgx.Tx) (actWrite, error)) (ContractAct, error) {
+	var gone *actWrite
+	if tightening {
+		w := ran()
+		gone = &w
+	}
+	return c.workspaceActOr(ctx, run, sections, gone, body)
+}
+
+// workspaceActOr is workspaceAct with gone the write of a workspace Wappie
+// has no tenants row of: nil for not_found, else a tightening's ran, which
+// carries what its kind's ran must (an mcp.switch_off's also_off).
+func (c *Contract) workspaceActOr(ctx context.Context, run ContractRun, sections []string, gone *actWrite,
+	body func(tx pgx.Tx) (actWrite, error)) (ContractAct, error) {
 	var out ContractAct
 	err := retryDeadlock(ctx, func() error {
 		out = ContractAct{}
@@ -202,7 +234,7 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 			if err := lockOpenCommandTx(ctx, tx, run.ID); err != nil {
 				return err
 			}
-			if err := lockWSeqTx(ctx, tx, run.Workspace); err != nil {
+			if err := lockWSeqTx(ctx, tx, run.Workspace, ProducerWappie); err != nil {
 				return err
 			}
 			// The record is this transaction's (actSeqTx): its status
@@ -221,9 +253,11 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 			}
 			w := refusedWith(kc.CodeNotFound)
 			switch {
-			case tag.RowsAffected() == 0:
+			case tag.RowsAffected() == 0 && gone == nil:
 			case status == "closed":
 				w = refusedWith(kc.CodeTeamClosed)
+			case tag.RowsAffected() == 0:
+				w = *gone
 			default:
 				if w, err = body(tx); err != nil {
 					return err
@@ -239,7 +273,7 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 			if err := finishCommandTx(ctx, tx, run.ID, w.result); err != nil {
 				return err
 			}
-			if err := actSectionDueTx(ctx, tx, run.Workspace); err != nil {
+			if err := actSectionsDueTx(ctx, tx, run.Workspace, append(slices.Clone(sections), w.sections...)...); err != nil {
 				return err
 			}
 			if w.snapshot {
@@ -255,15 +289,24 @@ func (c *Contract) numbersAct(ctx context.Context, run ContractRun, body func(tx
 	return out, err
 }
 
-// actSectionDueTx makes the workspace's numbers section due now after an
-// act, a parked one's included, for one try (its not_found run stays), as
-// a leader's start does (SectionsDue): the console shows an act's result
+// actSectionsDueTx makes the workspace's sections due now after an act,
+// parked ones included, for one try (their not_found runs stay), as a
+// leader's start does (SectionsDue): the console shows an act's result
 // once a section at or above its seq is accepted, and a parked one is
-// never sent (the spec's 14.2: at once for a change a command made). The
-// trigger wakes the leader's sender, whichever process acted.
-func actSectionDueTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) error {
-	_, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section) VALUES ($1, $2)
-		ON CONFLICT (workspace_id, section) DO UPDATE SET due_at = clock_timestamp(), parked_at = NULL`, workspace, SectionNumbers)
+// never sent (the spec's 14.2: at once for a change a command made). One
+// statement, its rows in key order (each named once), so an act locks
+// contract_sections as SectionsDirty does and in no other shape. 0052's
+// trigger wakes the leader's sender, whichever process acted. A row
+// missing is written.
+func actSectionsDueTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, sections ...string) error {
+	names := slices.Clone(sections)
+	slices.Sort(names)
+	names = slices.Compact(names)
+	if len(names) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section) SELECT $1, s FROM unnest($2::text[]) AS s ORDER BY s
+		ON CONFLICT (workspace_id, section) DO UPDATE SET due_at = clock_timestamp(), parked_at = NULL`, workspace, names)
 	return err
 }
 
@@ -271,10 +314,11 @@ func actSectionDueTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) error 
 // the number live, the actor's RuleManage, params.before against the label
 // Wappie publishes (label.Contract, never the one stored: state_changed),
 // a label Wappie would set aside, as typed or as cleaned (a placeholder,
-// an id, the number itself: not_authorized, nothing stored, DS10), the new
-// label as the contract cleans it (label_changed with the cleaned text
-// otherwise), then the label stored as the frame stores it. The snapshot
-// and the numbers section are due now.
+// an id, the number itself: label_changed with a null cleaned, nothing
+// stored, kit v0.11.0; DS10's not_authorized before it), the new label as
+// the contract cleans it (label_changed with the cleaned text otherwise),
+// then the label stored as the frame stores it. The snapshot and the
+// numbers section are due now.
 func (c *Contract) RunRename(ctx context.Context, run ContractRun, item uuid.UUID, before *string, after string) (ContractAct, error) {
 	return c.numbersAct(ctx, run, func(tx pgx.Tx) (actWrite, error) {
 		var stored, pn string
@@ -307,13 +351,15 @@ func (c *Contract) RunRename(ctx context.Context, run ContractRun, item uuid.UUI
 			// the rename done and the number unnamed. As typed first, as
 			// the spec's 8.1 sets aside before the cleaning: the number
 			// itself ("+55 11 90000-0001") and an id of digits clean to
-			// "…" and four digits ("…0001"), which a label_changed would
-			// offer where the frame's copy of the same text publishes
-			// null. label_changed cannot say null (its detail.cleaned is
-			// a label the kit's ValidLabel takes), so it is Wappie's rule
-			// that refuses it (the spec's 8.1 and 14.9, DS10), before a
-			// label_changed that would offer it.
-			return refusedWith(kc.CodeNotAuthorized), nil
+			// "…" and four digits ("…0001"), which a label_changed with
+			// that text would offer where the frame's copy of the same
+			// text publishes null. Since kit v0.11.0 label_changed says so
+			// with a null cleaned (the spec's 14.9: the app keeps no name
+			// of the one asked for), which ValidateFor allows on an
+			// item.rename only.
+			w := refusedWith(kc.CodeLabelChanged)
+			w.result.Detail = json.RawMessage(`{"cleaned":null}`)
+			return w, nil
 		case cleaned != after:
 			w := refusedWith(kc.CodeLabelChanged)
 			w.result.Detail, err = json.Marshal(map[string]string{"cleaned": cleaned})
@@ -382,7 +428,8 @@ func (c *Contract) RunSyncStop(ctx context.Context, run ContractRun, item uuid.U
 // it. A paused one counts the stop and becomes the person's pause, telling
 // nobody. When the stop paused it or changed its cause, a statement of its
 // own names the actor (DS7: the trigger cleared it for a new pause); a
-// second stop with the same cause keeps the first pause's actor.
+// second stop with the same cause keeps the first pause's actor. A pause
+// for no reader or no place keeps its cause, and stays Wappie's.
 func consolePauseTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid.UUID, was bool, cause string) (Paused, error) {
 	var out Paused
 	name := func() error {
@@ -390,10 +437,10 @@ func consolePauseTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid.U
 		return err
 	}
 	if was {
-		if _, err := tx.Exec(ctx, `UPDATE devices SET pause_cause = 'person', pause_seq = pause_seq + 1 WHERE id = $1`, device); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE devices SET pause_cause = `+stoppedCauseSQL("'person'")+`, pause_seq = pause_seq + 1 WHERE id = $1`, device); err != nil {
 			return out, err
 		}
-		if cause != PauseByPerson {
+		if cause != PauseByPerson && !keepsCause(cause) {
 			return out, name()
 		}
 		return out, nil
@@ -471,7 +518,10 @@ func consolePauseTx(ctx context.Context, tx pgx.Tx, tenant, device, actor uuid.U
 // RunSyncResume is item.sync_resume (the frame is device.start on a paused
 // number): the number live and the actor's RulePause; not paused, or one
 // that cannot run (its identity not known, logged out or banned:
-// can_resume was false, the relink is its way) is state_changed. A move's
+// can_resume was false, the relink is its way) is state_changed, and so is
+// one paused for no reader while no person holds its key. One that waits for
+// a place is capacity_reached while there is none for it, asked under the
+// workspace's row, which the act holds. A move's
 // pause is lifted as any other, as the frame lifts it. The pause is lifted
 // and its open notices marked resumed in the same transaction, as the
 // relink's attach marks them (DS17), and the number is returned for the
@@ -497,6 +547,16 @@ func (c *Contract) RunSyncResume(ctx context.Context, run ContractRun, item uuid
 		case !dev.Paused, !dev.Identity.Known(), dev.Status == wa.StatusLoggedOut, dev.Status == wa.StatusBanned:
 			return refusedWith(kc.CodeStateChanged), nil
 		}
+		if none, err := noReaderTx(ctx, tx, dev.ID, dev.PauseCause); err != nil {
+			return actWrite{}, err
+		} else if none {
+			return refusedWith(kc.CodeStateChanged), nil
+		}
+		if none, err := noPlaceTx(ctx, tx, run.Workspace, item, dev.PauseCause); err != nil {
+			return actWrite{}, err
+		} else if none {
+			return refusedWith(kc.CodeCapacityReached), nil
+		}
 		if _, err := tx.Exec(ctx, `UPDATE devices SET paused = false WHERE id = $1 AND paused`, item); err != nil {
 			return actWrite{}, err
 		}
@@ -513,11 +573,14 @@ func (c *Contract) RunSyncResume(ctx context.Context, run ContractRun, item uuid
 }
 
 // JudgeSyncNow is item.sync_now's judgement (the frame is device.start on
-// a number not paused), in the frame's order: the number live, the actor's
-// RuleRead, then paused (a move's pause included), the storage verdict,
-// its identity not known (not_linked), logged out or banned (read_only),
-// and a pairing of it in this process (item_busy, busy's retry_after in
-// seconds). A refusal is written there; a number that may connect is
+// a number not paused): the number live, then a pairing of a linked
+// number in this process, a relink (item_busy, busy's retry_after in
+// seconds: the spec's 14.6 holds the number for its relink, judged before
+// the role as item.relink's is and as the reference app judges both), the
+// actor's RuleRead, then in the frame's order paused (a move's
+// pause included), the storage verdict, its identity not known
+// (not_linked), logged out or banned (read_only). A refusal is written
+// there; a number that may connect is
 // returned with the act open, written nothing, and FinishSyncNow answers
 // it once the start is tried.
 func (c *Contract) JudgeSyncNow(ctx context.Context, run ContractRun, item uuid.UUID, busy func(uuid.UUID) (int, bool)) (ContractAct, Device, error) {
@@ -530,6 +593,15 @@ func (c *Contract) JudgeSyncNow(ctx context.Context, run ContractRun, item uuid.
 		}
 		if err != nil {
 			return actWrite{}, err
+		}
+		// The relink holds its number before the role, as JudgeRelink
+		// judges it and the reference app does (the spec's 14.6).
+		if busy != nil && dev.Identity.Known() {
+			if wait, ok := busy(item); ok {
+				w := refusedWith(kc.CodeItemBusy)
+				w.result.RetryAfter = min(max(wait, 1), kc.MaxRetryAfter)
+				return w, nil
+			}
 		}
 		roles, err := actorRolesTx(ctx, tx, run, &item)
 		if err != nil {
@@ -552,13 +624,6 @@ func (c *Contract) JudgeSyncNow(ctx context.Context, run ContractRun, item uuid.
 		case dev.Status == wa.StatusLoggedOut, dev.Status == wa.StatusBanned:
 			return refusedWith(kc.CodeReadOnly), nil
 		}
-		if busy != nil {
-			if wait, ok := busy(item); ok {
-				w := refusedWith(kc.CodeItemBusy)
-				w.result.RetryAfter = min(max(wait, 1), kc.MaxRetryAfter)
-				return w, nil
-			}
-		}
 		return actWrite{open: true}, nil
 	})
 	return act, dev, err
@@ -569,6 +634,14 @@ func (c *Contract) JudgeSyncNow(ctx context.Context, run ContractRun, item uuid.
 // spec's 14.6), at a new seq, the numbers section due now. ErrCommandFinished
 // when another leader answered it meanwhile.
 func (c *Contract) FinishSyncNow(ctx context.Context, run ContractRun, r CommandResult) (ContractAct, error) {
+	return c.FinishAct(ctx, run, r)
+}
+
+// FinishAct answers a row an act's judgement left open with r, at a new
+// seq (its state_seq), the numbers section due now: a sync now once its
+// start was tried, a relink refused by its checks before the pairing.
+// ErrCommandFinished when another leader answered it meanwhile.
+func (c *Contract) FinishAct(ctx context.Context, run ContractRun, r CommandResult) (ContractAct, error) {
 	var out ContractAct
 	err := retryDeadlock(ctx, func() error {
 		out = ContractAct{}
@@ -580,7 +653,7 @@ func (c *Contract) FinishSyncNow(ctx context.Context, run ContractRun, r Command
 			if err := lockOpenCommandTx(ctx, tx, run.ID); err != nil {
 				return err
 			}
-			if err := lockWSeqTx(ctx, tx, run.Workspace); err != nil {
+			if err := lockWSeqTx(ctx, tx, run.Workspace, ProducerWappie); err != nil {
 				return err
 			}
 			r.StateSeq = &seq
@@ -588,7 +661,7 @@ func (c *Contract) FinishSyncNow(ctx context.Context, run ContractRun, r Command
 			if err := finishCommandTx(ctx, tx, run.ID, r); err != nil {
 				return err
 			}
-			return actSectionDueTx(ctx, tx, run.Workspace)
+			return actSectionsDueTx(ctx, tx, run.Workspace, SectionNumbers)
 		})
 	})
 	return out, err
@@ -673,8 +746,10 @@ type ContractCommandFacts struct {
 	// Followed: Wappie follows the actor with a document.
 	User     *uuid.UUID
 	Followed bool
-	// Versions are the stored document versions of the current
-	// generation, of the subs asked.
+	// Versions are, of the subs asked, the stored document versions of the
+	// current generation; at enforce the applied ones, without the subs whose
+	// apply waits for a workspace, or whose return waits for the generation
+	// to settle: the tables an act is judged against are behind those.
 	Versions map[uuid.UUID]int64
 	// Subs are the actor's and each sub asked's link and document, as
 	// User and Followed are the actor's (step 12b: R1 for a target person).
@@ -694,7 +769,7 @@ type ContractSubFacts struct {
 }
 
 // CommandFacts reads what R1 to R3 judge a row by: the link and document
-// of actor and of each of subs, the stored versions of subs, and
+// of actor and of each of subs, the versions of subs, and
 // workspace's record (nil for a person's kind).
 func (c *Contract) CommandFacts(ctx context.Context, actor uuid.UUID, subs []uuid.UUID, workspace *uuid.UUID) (ContractCommandFacts, error) {
 	out := ContractCommandFacts{Versions: map[uuid.UUID]int64{}, Subs: map[uuid.UUID]ContractSubFacts{}}
@@ -717,8 +792,13 @@ func (c *Contract) CommandFacts(ctx context.Context, actor uuid.UUID, subs []uui
 			return err
 		}
 		out.User, out.Followed = out.Subs[actor].User, out.Subs[actor].Followed
-		rows, err = tx.Query(ctx, `SELECT a.sub, a.version FROM contract_accounts a JOIN contract_state s ON a.generation = s.generation
-			WHERE a.sub = ANY ($1) AND a.version IS NOT NULL`, subs)
+		rows, err = tx.Query(ctx, `SELECT a.sub, CASE WHEN s.mode = 'enforce' THEN a.applied_version ELSE a.version END
+			  FROM contract_accounts a JOIN contract_state s ON a.generation = s.generation
+			 WHERE a.sub = ANY ($1)
+			   AND CASE WHEN s.mode = 'enforce'
+			            THEN a.applied_version IS NOT NULL AND a.applied_generation = s.generation
+			                 AND (a.apply_held IS NULL OR a.apply_held NOT IN ('workspace_moving', 'workspace_busy', 'return_unsettled'))
+			            ELSE a.version IS NOT NULL END`, subs)
 		if err != nil {
 			return err
 		}

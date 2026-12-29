@@ -25,20 +25,65 @@ var ErrInviteNotRecoverable = errors.New("store: the original invitation code is
 // there. Service invitations stay open.
 var ErrInvitationsPaused = errors.New("store: person invitations into this team are paused: its people join through The Happie Co")
 
-// ErrManagedElsewhere refuses a person invitation that a platform account
-// would issue in the hosted build (DS53): the platform's console manages
-// its workspaces and members. The caller decides who that is; the store
-// only refuses before anything changes.
-var ErrManagedElsewhere = errors.New("store: the platform's console manages this account's workspaces and members")
+// ErrManagedElsewhere refuses an act that is made in the platform's console
+// instead, before anything changes: a person invitation by a platform
+// account in the hosted build, in every mode (DS53; the caller decides who
+// that is), and, with the contract at enforce, any person invitation, any
+// new workspace (peopleManagedTx) and any change of a recorded workspace's
+// people or profile (managedTx).
+var ErrManagedElsewhere = errors.New("store: the platform's console manages this workspace's name, people and invitations")
 
-// invitationsPausedTx is ErrInvitationsPaused's one predicate: a person's
-// role, and a team recorded as a platform workspace. The record is the
-// key, in every mode and with or without a transport, so neither a
-// configuration nor a return to off reopens these invitations; only the
-// 0051 down-step, which drops the record, does.
+// managedFrom and managedTo hold managedTx's expression, around the
+// workspace's id.
+const (
+	managedFrom = `SELECT s.mode = 'enforce' AND EXISTS (SELECT 1 FROM contract_workspaces w WHERE w.workspace_id = `
+	managedTo   = `) FROM contract_state s`
+	managedSQL  = managedFrom + `$1` + managedTo
+)
+
+// managedTx reports whether the platform decides tenant's members, roles
+// and name now: the contract at enforce and the workspace recorded. The
+// caller holds tenant's row lock, or accepts an answer that may be a moment
+// old. It locks nothing itself: under the row's lock an act either reads
+// enforce and is refused, or commits before the switch's first pass, which
+// needs the same lock and repairs it.
+func managedTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) (bool, error) {
+	var managed bool
+	err := tx.QueryRow(ctx, managedSQL, tenant).Scan(&managed)
+	return managed, err
+}
+
+// MembersManaged reads managedTx without a lock.
+func (u *Users) MembersManaged(ctx context.Context, tenant uuid.UUID) (bool, error) {
+	var managed bool
+	err := u.pool.QueryRow(ctx, managedSQL, tenant).Scan(&managed)
+	return managed, err
+}
+
+// peopleManagedTx reports whether new people and new workspaces come from
+// the platform only: the contract at enforce, whatever the workspace.
+func peopleManagedTx(ctx context.Context, tx pgx.Tx) (bool, error) {
+	var managed bool
+	err := tx.QueryRow(ctx, `SELECT mode = 'enforce' FROM contract_state`).Scan(&managed)
+	return managed, err
+}
+
+// invitationsPausedTx is the one predicate that closes person invitations.
+// At enforce every one is ErrManagedElsewhere. Below it, one into a team
+// recorded as a platform workspace is ErrInvitationsPaused: the record is
+// the key, in every mode and with or without a transport, so neither a
+// configuration nor a return to observe or off reopens these invitations;
+// only the 0051 down-step, which drops the record, does.
 func invitationsPausedTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, role string) error {
 	if role == RoleService {
 		return nil
+	}
+	managed, err := peopleManagedTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if managed {
+		return ErrManagedElsewhere
 	}
 	var paused bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM contract_workspaces WHERE workspace_id = $1 AND kind = 'team')`,
@@ -123,9 +168,9 @@ func (u *Users) createInviteTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID,
 // createInviteKindTx is createInviteTx for either kind of invitation;
 // provisional is the thirty-minute service invitation of a content consent.
 // It is the one writer of invites, so a person invitation into a recorded
-// team, and a standing service account's while keys are narrowed, are
-// refused here for every route: a member's, a regenerated one and the
-// operator's whatserverd invite.
+// team, or at enforce, and a standing service account's while keys are
+// narrowed, are refused here for every route: a member's, a regenerated one
+// and the operator's whatserverd invite.
 func (u *Users) createInviteKindTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, role, email string, creator *uuid.UUID, ttl time.Duration, provisional bool) (string, Invitation, error) {
 	if err := invitationsPausedTx(ctx, tx, tenant, role); err != nil {
 		return "", Invitation{}, err
@@ -207,12 +252,24 @@ func (u *Users) Invitations(ctx context.Context, tenant, actor uuid.UUID) ([]Inv
 	})
 	return out, err
 }
+
+// RevealInvitation answers a pending invitation's code. A person's is
+// refused at enforce (ErrManagedElsewhere): it opens nothing.
 func (u *Users) RevealInvitation(ctx context.Context, tenant, actor, id uuid.UUID) (string, error) {
 	var secret string
 	err := pg.InTenantTx(ctx, u.pool, tenant.String(), func(tx pgx.Tx) error {
 		inv, sealed, e := u.managerInvite(ctx, tx, tenant, actor, id)
 		if e != nil {
 			return e
+		}
+		if inv.Role != RoleService {
+			managed, e := peopleManagedTx(ctx, tx)
+			if e != nil {
+				return e
+			}
+			if managed {
+				return ErrManagedElsewhere
+			}
 		}
 		if inv.Status != "pending" {
 			return ErrInviteInvalid
@@ -254,13 +311,20 @@ func (u *Users) RevokeInvitation(ctx context.Context, tenant, actor, id uuid.UUI
 // issues a fresh one of the same role and address. With refusePeople (a
 // platform account in the hosted build, DS53) a person's invitation is
 // refused with ErrManagedElsewhere before the old code is revoked, so it
-// stays as it was; a service's is regenerated.
-func (u *Users) RegenerateInvitation(ctx context.Context, tenant, actor, id uuid.UUID, refusePeople bool) (string, Invitation, error) {
+// stays as it was; a service's is regenerated. session is the actor's,
+// which must still be live (ErrNoSession).
+func (u *Users) RegenerateInvitation(ctx context.Context, tenant, actor, session, id uuid.UUID, refusePeople bool) (string, Invitation, error) {
+	if session == uuid.Nil {
+		return "", Invitation{}, ErrNoSession
+	}
 	var secret string
 	var out Invitation
 	err := pg.InTenantTx(ctx, u.pool, tenant.String(), func(tx pgx.Tx) error {
 		old, _, e := u.managerInvite(ctx, tx, tenant, actor, id)
 		if e != nil {
+			return e
+		}
+		if e = liveSessionTx(ctx, tx, tenant, actor, session); e != nil {
 			return e
 		}
 		if old.Status == "accepted" {
@@ -269,12 +333,10 @@ func (u *Users) RegenerateInvitation(ctx context.Context, tenant, actor, id uuid
 		if refusePeople && old.Role != RoleService {
 			return ErrManagedElsewhere
 		}
+		// Refused before the old code is revoked: a paused or managed
+		// invitation stays as it was (a rollback to release A could still
+		// use it).
 		if e = canInviteHuman(ctx, tx, tenant, old.Role); e != nil {
-			return e
-		}
-		// Refused before the old code is revoked: a paused invitation stays
-		// as it was (a rollback to release A could still use it).
-		if e = invitationsPausedTx(ctx, tx, tenant, old.Role); e != nil {
 			return e
 		}
 		if _, e = tx.Exec(ctx, `UPDATE invites SET revoked_at=coalesce(revoked_at,now()),secret_ciphertext=NULL WHERE id=$1 AND tenant_id=$2`, id, tenant); e != nil {
@@ -285,7 +347,14 @@ func (u *Users) RegenerateInvitation(ctx context.Context, tenant, actor, id uuid
 	})
 	return secret, out, err
 }
+
+// canInviteHuman refuses a person's invitation where none is issued: while
+// they are paused or managed elsewhere, asked first so that nobody is sent
+// to make a team that enforce refuses too, and in a personal workspace.
 func canInviteHuman(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, role string) error {
+	if e := invitationsPausedTx(ctx, tx, tenant, role); e != nil {
+		return e
+	}
 	var kind string
 	if e := tx.QueryRow(ctx, `SELECT kind FROM tenants WHERE id=$1`, tenant).Scan(&kind); e != nil {
 		return e
@@ -296,6 +365,20 @@ func canInviteHuman(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, role strin
 	return nil
 }
 func (u *Users) NewMemberInvitation(ctx context.Context, tenant, actor uuid.UUID, role, email string) (string, Invitation, error) {
+	return u.newMemberInvitation(ctx, tenant, actor, uuid.Nil, role, email)
+}
+
+// NewMemberInvitationInSession is NewMemberInvitation for the actor's own
+// request: the invitation is issued only while session, the one that asked,
+// is live (ErrNoSession).
+func (u *Users) NewMemberInvitationInSession(ctx context.Context, tenant, actor, session uuid.UUID, role, email string) (string, Invitation, error) {
+	if session == uuid.Nil {
+		return "", Invitation{}, ErrNoSession
+	}
+	return u.newMemberInvitation(ctx, tenant, actor, session, role, email)
+}
+
+func (u *Users) newMemberInvitation(ctx context.Context, tenant, actor, session uuid.UUID, role, email string) (string, Invitation, error) {
 	if role != "owner" && role != "admin" && role != "member" && role != RoleService {
 		return "", Invitation{}, ErrInvalidMembership
 	}
@@ -311,6 +394,9 @@ func (u *Users) NewMemberInvitation(ctx context.Context, tenant, actor uuid.UUID
 	err := pg.InTenantTx(ctx, u.pool, tenant.String(), func(tx pgx.Tx) error {
 		actorRole, e := lockWorkspaceManager(ctx, tx, tenant, actor)
 		if e != nil {
+			return e
+		}
+		if e = liveSessionTx(ctx, tx, tenant, actor, session); e != nil {
 			return e
 		}
 		if actorRole != "owner" && (role == "owner" || role == "admin") {
@@ -359,10 +445,27 @@ const ProvisionalServiceTTL = 30 * time.Minute
 // the account it registers gets a membership with the same deadline.
 // ExpireServiceAccounts removes it if no connection takes it in time.
 func (u *Users) NewProvisionalServiceInvitation(ctx context.Context, tenant, actor uuid.UUID) (string, Invitation, error) {
+	return u.newProvisionalServiceInvitation(ctx, tenant, actor, uuid.Nil)
+}
+
+// NewProvisionalServiceInvitationInSession is NewProvisionalServiceInvitation
+// for the actor's own request, as NewMemberInvitationInSession is
+// NewMemberInvitation's.
+func (u *Users) NewProvisionalServiceInvitationInSession(ctx context.Context, tenant, actor, session uuid.UUID) (string, Invitation, error) {
+	if session == uuid.Nil {
+		return "", Invitation{}, ErrNoSession
+	}
+	return u.newProvisionalServiceInvitation(ctx, tenant, actor, session)
+}
+
+func (u *Users) newProvisionalServiceInvitation(ctx context.Context, tenant, actor, session uuid.UUID) (string, Invitation, error) {
 	var secret string
 	var inv Invitation
 	err := pg.InTenantTx(ctx, u.pool, tenant.String(), func(tx pgx.Tx) error {
 		if _, e := lockWorkspaceManager(ctx, tx, tenant, actor); e != nil {
+			return e
+		}
+		if e := liveSessionTx(ctx, tx, tenant, actor, session); e != nil {
 			return e
 		}
 		var e error

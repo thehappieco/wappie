@@ -682,6 +682,10 @@ func TestAIJobRelay(t *testing.T) {
 			var e *mcpauth.AIJobError
 			return errors.As(err, &e) && e.Code == "ai_paused"
 		}},
+		{http.StatusConflict, map[string]any{"code": "see you at eight"}, func(_ mcpauth.AIJobStarted, err error) bool {
+			var e *mcpauth.AIJobError
+			return errors.As(err, &e) && e.Code == "unspecified"
+		}},
 		{http.StatusTooManyRequests, map[string]any{"code": "ai_busy", "retry_after_s": 10}, func(_ mcpauth.AIJobStarted, err error) bool {
 			var e *mcpauth.AIJobError
 			return errors.As(err, &e) && e.Code == "ai_busy" && e.RetryAfter == 10

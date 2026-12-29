@@ -63,7 +63,7 @@ func TestAnUnknownAPIRouteIsAJSON404(t *testing.T) {
 		if unset.Code != http.StatusNotFound || unset.Body.String() != noSuchRoute {
 			t.Errorf("the unset OpenAI challenge: %d %q", unset.Code, unset.Body.String())
 		}
-		for _, host := range []string{"api.wappie.thehappie.co", "app.wappie.thehappie.co", "console.wappie.thehappie.co"} {
+		for _, host := range []string{"api.wappie.thehappie.co", "app.wappie.thehappie.co"} {
 			for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodDelete} {
 				for _, route := range []string{
 					"/v1", "/v1/", "/v1/nope", "/v1/mcp/nope", "/v1/mcp/enclave/nope", "/v1/mcp/enclave/cimd",
@@ -99,6 +99,10 @@ func TestARouteKeepsItsMethodNotAllowed(t *testing.T) {
 			{http.MethodGet, "/v1/auth/login", "POST"},
 			{http.MethodHead, "/v1/mcp/token-requests", "POST"},
 			{http.MethodPost, "/.well-known/wappie", "GET, HEAD"},
+			// An owner's purge at once, beside the archive's read-only
+			// device routes, and neither of them changed by it.
+			{http.MethodGet, "/v1/devices/01a08e0e-c546-7db3-9c44-e6352636d330/purge", "POST"},
+			{http.MethodPost, "/v1/devices/01a08e0e-c546-7db3-9c44-e6352636d330/chats", "GET, HEAD"},
 		} {
 			rec := ask(h, tc.method, "https://app.wappie.thehappie.co"+tc.route)
 			if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != tc.allow {

@@ -169,6 +169,9 @@ type Handler struct {
 	// MailRenewal sends a renewal notice to one address (renewals.go); nil
 	// sends none, and the console's banner alone says it.
 	MailRenewal func(ctx context.Context, to string, n mailer.MCPRenewal) error
+	// ClockAlerts mails the operator when an attested reader cannot vouch
+	// for its clock (clock_alerts.go); nil mails nothing.
+	ClockAlerts *ClockAlerts
 	// LiveListLimits bounds the attested live list per workspace, and
 	// RevokeLinkLimits the revoke-only link per address. Nil allows
 	// everything, for tests.
@@ -197,6 +200,9 @@ type Handler struct {
 	requests *requestCache
 	replay   *replayCache
 	dropped  *refusalDrops
+	// clocks are the attested readers' clocks as their requests show them
+	// (skew.go).
+	clocks *readerClocks
 	// sendChecks are the sends' freshness checks (freshness.go).
 	sendChecks *sendChecks
 	// notices are the notice e-mails on their way, for WaitNotices.
@@ -214,6 +220,7 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	h.readers = h.configuredReaders()
 	h.requests = newRequestCache()
 	h.replay = newReplayCache(replayCap)
+	h.clocks = newReaderClocks()
 	h.dropped = newRefusalDrops()
 	h.sendChecks = newSendChecks()
 	mux.HandleFunc("GET /v1/mcp/requests/{id}", h.descriptor)
@@ -378,7 +385,7 @@ type connectionInfo struct {
 	// FirstUsedAt is the first status check that answered active.
 	FirstUsedAt *time.Time `json:"first_used_at"`
 	// CreatedByEmail is the address of the person who consented, null
-	// when the account is gone; Seen says the viewer marked the row seen,
+	// 13 months after they left the workspace ("a former member"); Seen says the viewer marked the row seen,
 	// for the console's new-assistant banner.
 	CreatedByEmail *string `json:"created_by_email"`
 	Seen           bool    `json:"seen"`
@@ -568,7 +575,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Kind == store.KindAI {
-		h.createAI(w, r, user, req)
+		h.createAI(w, r, session, user, req)
 		return
 	}
 	in, ok := checkCreate(w, req)
@@ -707,7 +714,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 	if !h.fresh(ctx, w, actConnect, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale}) {
 		return
 	}
-	conn, err := h.Connections.Create(ctx, user.TenantID, user.ID, in)
+	conn, err := h.Connections.CreateInSession(ctx, user.TenantID, user.ID, session.ID, in)
 	if err != nil {
 		h.connectionError(w, err)
 		return
@@ -833,14 +840,16 @@ func checkCreate(w http.ResponseWriter, req createRequest) (store.CreateMCPConne
 // the console's clock.
 const maxContentLifetime = 90*24*time.Hour + time.Hour
 
-// list shows every connection of the workspace, in every status. A member
-// may look: knowing which assistants reach the archive is not a privilege.
+// list shows the connections of the workspace, in every status: every one
+// to an owner or an admin, and to anyone else only those they consented to
+// (spec 14.2: who has which assistant, its hosts and its activity are not
+// a member's to see), in the same order and shape.
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
-	rows, err := h.Connections.ListFor(r.Context(), user.TenantID, user.ID)
+	rows, err := h.Connections.ListFor(r.Context(), user.TenantID, user.ID, manager(user))
 	if err != nil {
 		h.log().Error("could not list mcp connections", "error", err)
 		fail(w, http.StatusInternalServerError, "internal", "could not list the connections")
@@ -1127,6 +1136,9 @@ func (h *Handler) cimd(w http.ResponseWriter, r *http.Request) {
 // console knows.
 func (h *Handler) connectionError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, store.ErrNoSession):
+		// Ended between authenticate and the write.
+		fail(w, http.StatusUnauthorized, "unauthorized", "that session has expired")
 	case errors.Is(err, store.ErrMembershipForbidden):
 		fail(w, http.StatusForbidden, "not_authorized", "this action requires a workspace owner or an authorized administrator")
 	case errors.Is(err, store.ErrTooManyMCPConnections):
@@ -1178,6 +1190,11 @@ func (h *Handler) readerError(w http.ResponseWriter, err error) {
 // ---------------------------------------------------------------------------
 // Plumbing, as in authapi
 // ---------------------------------------------------------------------------
+
+// manager is whether the signed-in person is an owner or an admin of the
+// workspace, who see every connection; anyone else sees their own (spec
+// 14.2). The role is the membership's, read again with every session.
+func manager(user store.User) bool { return user.Role == "owner" || user.Role == "admin" }
 
 // authenticate resolves a bearer token to a session and its account.
 func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (store.Session, store.User, bool) {

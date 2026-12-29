@@ -41,11 +41,12 @@ func (s ContractStanding) Lists(workspace uuid.UUID) bool {
 // vouchedThroughSQL is the last trusted published_through as it vouches for
 // the sub of row a of contract_accounts, of contract_state s, or NULL: only
 // for a sub the platform follows in the stored generation (README 7.1; the
-// plan's DB8), and never while it is past the clock by more than $3
-// (ContractClockSkew). Standing and Vouched both read it, so one clause
-// decides what a page vouches for everywhere.
-const vouchedThroughSQL = `CASE WHEN a.version IS NOT NULL AND a.generation = s.generation
-	AND s.published_through <= clock_timestamp() + $3::interval THEN s.published_through END`
+// plan's DB8), and never while it is past the clock by more than
+// ContractClockSkew. Standing, Vouched and the gate on a closing's numbers
+// (closingAllowsSQL) all read it, so one clause decides what a page vouches
+// for everywhere.
+var vouchedThroughSQL = `CASE WHEN a.version IS NOT NULL AND a.generation = s.generation
+	AND s.published_through <= clock_timestamp() + ` + intervalSQL(ContractClockSkew) + ` THEN s.published_through END`
 
 // Standing says, for each sub, whether it is fresh within d on the
 // database's clock, with its stored document's status and workspaces: one
@@ -64,7 +65,7 @@ func (c *Contract) Standing(ctx context.Context, d time.Duration, subs ...uuid.U
 			ARRAY(SELECT (w->>'id')::uuid FROM jsonb_array_elements(coalesce(a.doc->'workspaces', '[]')) AS w)
 		FROM unnest($1::uuid[]) AS q(sub)
 		CROSS JOIN contract_state s
-		LEFT JOIN contract_accounts a ON a.sub = q.sub`, subs, d, ContractClockSkew)
+		LEFT JOIN contract_accounts a ON a.sub = q.sub`, subs, d)
 	if err != nil {
 		return nil, err
 	}

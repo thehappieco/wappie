@@ -78,6 +78,9 @@ func ExportLedger(ctx context.Context, pool *pgxpool.Pool, tenant uuid.UUID, fil
 // events it had to keep.
 type DeletionHousekeepingCounts struct {
 	Events, Notices int64
+	// FormerMembers counts the addresses of people who left the workspace
+	// FormerMemberRetention ago.
+	FormerMembers int64
 	// Unledgered counts the rows 30 days old that the ledger has not taken:
 	// they stay, and the oldest is named, until an export takes them.
 	Unledgered int64
@@ -95,13 +98,21 @@ type DeletionHousekeepingCounts struct {
 //     eligible, neither settled nor parked). A row the ledger has not taken
 //     stays, however old. An owed row whose 29 days are spent is parked as
 //     expired first, so none is kept past them, whether or not a leader
-//     sends;
+//     sends. A live number's newest item.linked or item.identity_updated
+//     row in its own workspace stays: the codes' catch-up reads it to send
+//     each number's codes once (slice 19). One of a number deleted, or moved
+//     out, goes by the 30 days as any other. In the workspace of an open
+//     closing the deletions and purges stay: a cancel tells by them which
+//     numbers are gone (goneNumbersTx);
 //   - a seen notice 30 days after it was seen; a pause notice still unseen
 //     30 days after its pause ended; a deletion notice still unseen 30 days
 //     after its number was purged;
 //   - an unseen pause notice whose person no longer reads the live number.
 //     A deletion notice goes only by its own timers or when it is seen:
-//     nobody reads an excluded or purged number.
+//     nobody reads an excluded or purged number;
+//   - the address of a person who left the workspace, FormerMemberRetention
+//     after they last left it. It is here, not in Housekeeping, because its
+//     table is read only inside its workspace.
 func DeletionHousekeeping(ctx context.Context, pool *pgxpool.Pool, tenant uuid.UUID) (DeletionHousekeepingCounts, error) {
 	var out DeletionHousekeepingCounts
 	err := pg.InTenantTx(ctx, pool, tenant.String(), func(tx pgx.Tx) error {
@@ -118,7 +129,11 @@ func DeletionHousekeeping(ctx context.Context, pool *pgxpool.Pool, tenant uuid.U
 		tag, err := tx.Exec(ctx, `DELETE FROM item_events e
 			WHERE e.ledgered_at IS NOT NULL AND e.created_at < clock_timestamp() - interval '30 days'
 			  AND NOT EXISTS (SELECT 1 FROM contract_state s JOIN contract_workspaces w ON w.workspace_id = e.tenant_id
-			                   WHERE `+eligibleEventSQL+`)`)
+			                   WHERE `+eligibleEventSQL+`)
+			  AND NOT (e.type IN ('deleted', 'purged') AND `+closingOpenSQL("e.tenant_id")+`)
+			  AND NOT (e.type IN ('linked', 'identity_updated') AND e.seq = (SELECT max(x.seq) FROM item_events x
+			           WHERE x.tenant_id = e.tenant_id AND x.item_id = e.item_id AND x.type IN ('linked', 'identity_updated'))
+			           AND EXISTS (SELECT 1 FROM devices d WHERE d.id = e.item_id AND d.tenant_id = e.tenant_id AND d.deleted_at IS NULL))`)
 		if err != nil {
 			return fmt.Errorf("store: event housekeeping: %w", err)
 		}
@@ -146,7 +161,8 @@ func DeletionHousekeeping(ctx context.Context, pool *pgxpool.Pool, tenant uuid.U
 			return fmt.Errorf("store: notice housekeeping: %w", err)
 		}
 		out.Notices = tag.RowsAffected()
-		return nil
+		out.FormerMembers, err = forgetFormerMembersTx(ctx, tx, tenant)
+		return err
 	})
 	return out, err
 }
@@ -184,4 +200,18 @@ func allTenantIDs(ctx context.Context, pool *pgxpool.Pool) ([]uuid.UUID, error) 
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
+// teamIDs are the workspaces that are no person's own.
+func teamIDs(ctx context.Context, pool *pgxpool.Pool) (map[uuid.UUID]bool, error) {
+	rows, err := pool.Query(ctx, `SELECT id FROM tenants WHERE kind <> 'personal'`)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	out := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		out[id] = true
+	}
+	return out, err
 }

@@ -30,6 +30,12 @@ const (
 	SnapshotNeedsReauth = "needs_reauth"
 	SnapshotQuota       = "quota"
 	SnapshotError       = "error"
+	// SnapshotTeamClosed: the platform closed the team, and the apply
+	// suspended its workspace (contract_workspaces.applied_status).
+	SnapshotTeamClosed = "team_closed"
+	// SnapshotNoReader: Wappie stopped the number, since nobody can read
+	// it (PauseForNoReader).
+	SnapshotNoReader = "no_reader"
 )
 
 // ContractSnapshot is what Wappie's own tables say of one platform
@@ -69,7 +75,7 @@ type ContractSnapshotItem struct {
 	// State is SnapshotActive, SnapshotSyncPaused or SnapshotDeleted; Reason
 	// is a paused item's, "" for any other.
 	State, Reason string
-	// PurgeAt is a deleted number's purge_after.
+	// PurgeAt is a deleted number's purge_after (purgeShownSQL).
 	PurgeAt *time.Time
 	// OtherBackups counts the key holders without a sub that Wappie's own
 	// rule counts as a backup.
@@ -206,29 +212,34 @@ func snapshotTx(ctx context.Context, tx pgx.Tx, out *ContractSnapshot) error {
 		return err
 	}
 	var status string
-	var quota bool
+	var quota, closed bool
 	if err := tx.QueryRow(ctx, `SELECT t.id IS NOT NULL, coalesce(t.status, ''), `+snapshotQuotaSQL+`,
+			coalesce((SELECT c.applied_status = 'closed' FROM contract_workspaces c WHERE c.workspace_id = w.id), false),
 			coalesce((SELECT mode = 'on' FROM contract_token_state), false)
 		FROM (SELECT $1::uuid AS id) w LEFT JOIN tenants t ON t.id = w.id`, out.Workspace).
-		Scan(&out.Local, &status, &quota, &out.TokenMode); err != nil {
+		Scan(&out.Local, &status, &quota, &closed, &out.TokenMode); err != nil {
 		return err
 	}
 	if !out.Local {
 		return nil
 	}
 	return withQuarantine(ctx, tx, func() error {
-		return snapshotItemsTx(ctx, tx, out.Workspace, out.MeasuredAt, status == "active", quota, out)
+		return snapshotItemsTx(ctx, tx, out.Workspace, out.MeasuredAt, status == "active", quota,
+			closed && status == "suspended", out)
 	})
 }
 
 // snapshotItemsTx fills out's items from the workspace's tables, read in
 // tx with deleted numbers visible; with the token mode on, their ordinals
-// and tokens too (snapshotTokensTx).
-func snapshotItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, at time.Time, active, quota bool, out *ContractSnapshot) error {
+// and tokens too (snapshotTokensTx). teamClosed is a workspace the apply
+// suspended because the platform closed its team: a number paused for that
+// alone says team_closed, where one of any other workspace not active says
+// error.
+func snapshotItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, at time.Time, active, quota, teamClosed bool, out *ContractSnapshot) error {
 	// The numbers. The predicate is exactly what 0051's devices trigger
 	// wakes on, so a number never enters the snapshot unannounced.
 	rows, err := tx.Query(ctx, `SELECT id, label, coalesce(pn, ''), status, paused, coalesce(pause_cause, ''),
-			deleted_at IS NOT NULL, purge_after, ordinal
+			deleted_at IS NOT NULL, `+purgeShownSQL("devices")+`, ordinal
 		FROM devices WHERE tenant_id = $1 AND (lid IS NOT NULL OR pn IS NOT NULL OR last_connected_at IS NOT NULL)
 		ORDER BY id`, workspace)
 	if err != nil {
@@ -251,6 +262,9 @@ func snapshotItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, at tim
 		it.Hint = label.HintFromPN(pn)
 		out.Labels[label.Classify(name, pn, it.ID.String())]++
 		it.State, it.Reason = snapshotState(deleted, paused, cause, status, active, quota)
+		if teamClosed && it.Reason == SnapshotError && status != "banned" {
+			it.Reason = SnapshotTeamClosed
+		}
 		if it.State == SnapshotDeleted {
 			if purgeAfter == nil {
 				// 0050's CHECK pairs them: a fault, not a deleted number.
@@ -429,11 +443,15 @@ func forEachRow(rows pgx.Rows, fn func(pgx.Rows) error) error {
 // until its purge; else paused whenever Wappie captures nothing for it (a
 // pause, a logged-out or banned session, a storage stop, a workspace that
 // is not active), with the first reason that holds of needs_reauth (logged
-// out), error (banned, or the workspace not active), quota, by_person (a
+// out), error (banned, or the workspace not active, which the caller names
+// team_closed for a team the platform closed), no_reader (Wappie's own
+// pause of a number nobody can read), by_person for a recovered number that
+// waits for a place, whether there is one now or not (a recovery's pause goes
+// before quota, and only a person ends it), quota, by_person (a
 // person's or a key's stop), and error for anything else (a move's pause
 // left over, an exclusion's on a live number): a paused number always has
-// a reason, and is never active. A number nobody can read is active:
-// Wappie does not pause capture for it.
+// a reason, and is never active. A number nobody can read is active until
+// the release of a held removal pauses it.
 func snapshotState(deleted, paused bool, cause, status string, active, quota bool) (string, string) {
 	switch {
 	case deleted:
@@ -442,6 +460,10 @@ func snapshotState(deleted, paused bool, cause, status string, active, quota boo
 		return SnapshotSyncPaused, SnapshotNeedsReauth
 	case status == "banned", !active:
 		return SnapshotSyncPaused, SnapshotError
+	case paused && cause == PauseForNoReader:
+		return SnapshotSyncPaused, SnapshotNoReader
+	case paused && cause == PauseForNoPlace:
+		return SnapshotSyncPaused, SnapshotByPerson
 	case quota:
 		return SnapshotSyncPaused, SnapshotQuota
 	case !paused:
@@ -530,6 +552,26 @@ func (c *Contract) SnapshotsDirty(ctx context.Context, ids []uuid.UUID, all bool
 			WHERE w.workspace_id = l.workspace_id`, all, ids, debounce)
 		return err
 	})
+}
+
+// SnapshotNow makes one recorded workspace's snapshot due now, whatever the
+// sender is at: it stamps one due already too, so that a snapshot measured
+// before is followed by another (SnapshotSent's Again), and a workspace
+// backing off gets a try at once. It returns that time. ErrNotFound for a
+// workspace no document recorded; a parked one stays parked, and parked is
+// since when.
+func (c *Contract) SnapshotNow(ctx context.Context, workspace uuid.UUID) (at time.Time, parked *time.Time, err error) {
+	err = pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT parked_at FROM contract_workspaces WHERE workspace_id = $1 FOR UPDATE`, workspace).Scan(&parked); err != nil || parked != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, `UPDATE contract_workspaces SET snapshot_due_at = clock_timestamp() WHERE workspace_id = $1 RETURNING snapshot_due_at`,
+			workspace).Scan(&at)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return at, parked, err
 }
 
 // ContractSnapshotOutcome is what became of a snapshot sent.

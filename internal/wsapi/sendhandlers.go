@@ -277,6 +277,7 @@ func (s *session) handleChatTimer(ctx context.Context, f Frame) {
 		s.replyError(f.ReqID, ErrCodeInternal, err.Error())
 		return
 	}
+	s.srv.cfg.Router.GroupChanging(t.deviceID, t.chat)
 	// Recorded only after WhatsApp accepted it, so the row says what the other
 	// side will actually do rather than what was asked for.
 	//nolint:gosec // G115: bounded above, and the column is a plain integer

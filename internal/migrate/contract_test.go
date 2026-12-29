@@ -424,22 +424,22 @@ func TestMigration0051Checks(t *testing.T) {
 
 	// contract_state: one row, and a mode its times agree with.
 	for name, sql := range map[string]string{
-		"a second row":                       `INSERT INTO contract_state(id) VALUES (false)`,
-		"a mode enforce has not widened yet": `UPDATE contract_state SET mode='enforce', events_from=clock_timestamp()`,
-		"observe that never started":         `UPDATE contract_state SET mode='observe'`,
-		"observe while paused":               `UPDATE contract_state SET mode='observe', events_from=clock_timestamp(), events_paused_at=clock_timestamp()`,
-		"off after observe, not paused":      `UPDATE contract_state SET events_from=clock_timestamp()`,
-		"a cursor below zero":                `UPDATE contract_state SET feed_cursor=-1`,
-		"a version and no generation":        `INSERT INTO contract_accounts(sub,version) VALUES (uuidv7(),1)`,
-		"a generation and no version":        `INSERT INTO contract_accounts(sub,generation) VALUES (uuidv7(),uuidv7())`,
-		"a document with no status":          `INSERT INTO contract_accounts(sub,doc) VALUES (uuidv7(),'{}')`,
-		"a document that is no object":       `INSERT INTO contract_accounts(sub,doc,status) VALUES (uuidv7(),'[]','active')`,
-		"an account status the doc lacks":    `INSERT INTO contract_accounts(sub,doc,status) VALUES (uuidv7(),'{}','suspended')`,
-		"a version below one":                `INSERT INTO contract_accounts(sub,generation,version) VALUES (uuidv7(),uuidv7(),0)`,
-		"a workspace of no kind":             `INSERT INTO contract_workspaces(workspace_id,kind) VALUES (uuidv7(),'mailbox')`,
-		"a workspace status the doc lacks":   `INSERT INTO contract_workspaces(workspace_id,kind,status) VALUES (uuidv7(),'team','archived')`,
-		"a negative wversion":                `INSERT INTO contract_workspaces(workspace_id,kind,wversion) VALUES (uuidv7(),'team',-1)`,
-		"a security event of no kind":        `INSERT INTO security_events(kind) VALUES ('platform_home_lost')`,
+		"a second row":                     `INSERT INTO contract_state(id) VALUES (false)`,
+		"enforce with no dry run read":     `UPDATE contract_state SET mode='enforce', events_from=clock_timestamp()`,
+		"observe that never started":       `UPDATE contract_state SET mode='observe'`,
+		"observe while paused":             `UPDATE contract_state SET mode='observe', events_from=clock_timestamp(), events_paused_at=clock_timestamp()`,
+		"off after observe, not paused":    `UPDATE contract_state SET events_from=clock_timestamp()`,
+		"a cursor below zero":              `UPDATE contract_state SET feed_cursor=-1`,
+		"a version and no generation":      `INSERT INTO contract_accounts(sub,version) VALUES (uuidv7(),1)`,
+		"a generation and no version":      `INSERT INTO contract_accounts(sub,generation) VALUES (uuidv7(),uuidv7())`,
+		"a document with no status":        `INSERT INTO contract_accounts(sub,doc) VALUES (uuidv7(),'{}')`,
+		"a document that is no object":     `INSERT INTO contract_accounts(sub,doc,status) VALUES (uuidv7(),'[]','active')`,
+		"an account status the doc lacks":  `INSERT INTO contract_accounts(sub,doc,status) VALUES (uuidv7(),'{}','suspended')`,
+		"a version below one":              `INSERT INTO contract_accounts(sub,generation,version) VALUES (uuidv7(),uuidv7(),0)`,
+		"a workspace of no kind":           `INSERT INTO contract_workspaces(workspace_id,kind) VALUES (uuidv7(),'mailbox')`,
+		"a workspace status the doc lacks": `INSERT INTO contract_workspaces(workspace_id,kind,status) VALUES (uuidv7(),'team','archived')`,
+		"a negative wversion":              `INSERT INTO contract_workspaces(workspace_id,kind,wversion) VALUES (uuidv7(),'team',-1)`,
+		"a security event of no kind":      `INSERT INTO security_events(kind) VALUES ('platform_home_lost')`,
 	} {
 		if _, err := pool.Exec(ctx, sql); sqlState(err) != "23514" && sqlState(err) != "23505" {
 			t.Errorf("%s: %v, want a check violation", name, err)
@@ -451,6 +451,9 @@ func TestMigration0051Checks(t *testing.T) {
 		{"off after observe, paused", `UPDATE contract_state SET mode='off', events_paused_at=clock_timestamp()`},
 		{"observe again, with the off period", `UPDATE contract_state SET mode='observe',
 			events_off = events_off + tstzmultirange(tstzrange(events_paused_at, clock_timestamp())), events_paused_at=NULL`},
+		{"enforce, with a dry run read (0057)", `UPDATE contract_state SET mode='enforce', apply_read_generation=uuidv7(),
+			apply_read_at=clock_timestamp(), apply_read_by='op', apply_read_digest=sha256('')`},
+		{"back to observe, the read mark kept", `UPDATE contract_state SET mode='observe'`},
 		{"an intent row", `INSERT INTO contract_accounts(sub) VALUES (uuidv7())`},
 		{"a home taken", `INSERT INTO security_events(kind,sub) VALUES ('platform_home_taken',uuidv7())`},
 	} {

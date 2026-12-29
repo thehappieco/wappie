@@ -100,11 +100,6 @@ func TestConsoleScreensNameTheRules(t *testing.T) {
 			t.Errorf("%s: Supports-Loading-Mode %q", target, got)
 		}
 	}
-	// The old console host's documents are a redirect, with no rules.
-	rec := serve(on, http.MethodGet, "https://console.wappie.thehappie.co/console/numbers?workspace="+shellTenant, shellConsole+"/")
-	if rec.Code != http.StatusTemporaryRedirect || rec.Header().Get("Speculation-Rules") != "" || rec.Header().Get("Supports-Loading-Mode") != "" {
-		t.Errorf("the console.wappie redirect: %d %v", rec.Code, rec.Header())
-	}
 }
 
 // A client whose document does not say its boot waits (one built before

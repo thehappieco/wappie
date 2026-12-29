@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 	"whatserver2/internal/wa"
 )
@@ -90,11 +91,30 @@ func (s *session) handleDeviceStart(ctx context.Context, f Frame) {
 		refuse(ErrCodeConflict, "the WhatsApp session is no longer available")
 		return
 	}
+	// A person's resume asks the freshness hook (freshness.go); an API key's
+	// and a sync now never do. The hook may wait on the platform for seconds,
+	// so the number is read again after it: one gone is not found, and one
+	// resumed meanwhile goes on as a sync now.
+	if who := s.actor(); dev.Paused && who.person {
+		if !s.fresh(ctx, f.ReqID, TypeDeviceStart, person(who, membership.IfStale)) {
+			return
+		}
+		if dev, err = s.srv.cfg.Devices.Get(ctx, tenant, ref.DeviceID); err != nil {
+			s.replyError(f.ReqID, ErrCodeNotFound, "no such device")
+			return
+		}
+	}
 	// A sync now (a number that was not paused) lifts nothing: a stop that
 	// lands meanwhile stays, and the check after the start below stops the
 	// connection it paused.
 	if dev.Paused {
-		if err = s.srv.cfg.Devices.SetPaused(ctx, tenant, ref.DeviceID, false); err != nil {
+		if err = s.srv.cfg.Devices.SetPaused(ctx, tenant, ref.DeviceID, false); errors.Is(err, store.ErrNoReader) {
+			refuse(ErrCodeConflict, "nobody holds this number's key, so it cannot be resumed; give a person access first")
+			return
+		} else if errors.Is(err, store.ErrCapacity) {
+			refuse(ErrCodeCapacityReached, "the plan has no free place for this number to sync; delete another number or change the plan")
+			return
+		} else if err != nil {
 			refuse(ErrCodeInternal, "could not resume the device")
 			return
 		}

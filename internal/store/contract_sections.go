@@ -28,10 +28,20 @@ import (
 // never moves the seq a snapshot in flight compares its outcome with
 // (DS3).
 
-// The sections of 12a and the names 0052 already allows.
+// The sections of 12a, and R4/R5's (0056), Wappie's own producer's: the
+// names 0052 already allows. Wappie Cloud's installations section is
+// contract_cloud.go's.
 const (
-	SectionNumbers = "numbers"
+	SectionNumbers      = "numbers"
+	SectionIntegrations = "integrations"
+	SectionMCP          = "mcp"
 )
+
+// coreSections are the sections Wappie's own producer sends of every
+// recorded workspace, in key order: the rows 0056's
+// contract_sections_named gives a workspace recorded, and SectionsDue's
+// backstop.
+var coreSections = []string{SectionIntegrations, SectionMCP, SectionNumbers}
 
 // The bounds of a numbers section (S 14.3): a list that does not fit is
 // sent empty with truncated, never cut.
@@ -60,7 +70,7 @@ type ContractPending struct {
 type ContractNumber struct {
 	ID uuid.UUID
 	// Status is devices.status; LogoutCause phone or deletion while it is
-	// logged_out; PauseCause person, move or deletion while paused.
+	// logged_out; PauseCause devices.pause_cause, while paused.
 	Status, LogoutCause, PauseCause string
 	Deleted, Paused                 bool
 	// Known: its identity (a LID or a phone number) is known.
@@ -75,6 +85,19 @@ type ContractNumber struct {
 	PausedByKind string
 	PausedBySub  *uuid.UUID
 	Epoch        int
+	// PN and LID are its identity as stored (device JIDs, "" for a half
+	// not known), what its can_relink and HoldsAccount judge it by.
+	PN, LID string
+	// KeyHeld is Devices.KeyHeld's answer, read only for a live number
+	// logged out, its can_relink, or paused for no reader, its can_resume
+	// (false for any other).
+	KeyHeld bool
+	// MoveRunning: a move out of the workspace ran when the section was
+	// measured (MoveHoldKey), the same for every row: its can_relink.
+	MoveRunning bool
+	// NoPlace: it waits for a place and there is none for it now
+	// (PlaceWaiting): neither its can_resume nor its can_relink.
+	NoPlace bool
 }
 
 // ContractNumbers is what Wappie's own tables say of one platform
@@ -124,7 +147,8 @@ const clockMillisSQL = `floor(extract(epoch FROM now.t) * 1000)::bigint`
 // section names one).
 //
 // CanLink is read before the quarantine scope, as check_device_capacity
-// counts (a deleted number takes no place); the items with deleted numbers
+// counts (a deleted number takes no place), and so are the places of the
+// waiting numbers; the items with deleted numbers
 // visible, by the snapshot's predicate (a number with a known identity or a
 // past connection); the pending registrations, newest first.
 func (c *Contract) NumbersOf(ctx context.Context, workspace uuid.UUID) (ContractNumbers, bool, error) {
@@ -184,8 +208,12 @@ func (c *Contract) NumbersOf(ctx context.Context, workspace uuid.UUID) (Contract
 			if len(out.Pending) > NumbersMaxPending {
 				out.Pending, out.PendingOver = out.Pending[:NumbersMaxPending], true
 			}
+			places, err := placesTx(ctx, tx, workspace)
+			if err != nil {
+				return err
+			}
 			return withQuarantine(ctx, tx, func() error {
-				return numbersItemsTx(ctx, tx, workspace, &out)
+				return numbersItemsTx(ctx, tx, workspace, places, &out)
 			})
 		})
 	})
@@ -193,14 +221,21 @@ func (c *Contract) NumbersOf(ctx context.Context, workspace uuid.UUID) (Contract
 }
 
 // numbersItemsTx fills out's items, read in tx with deleted numbers
-// visible. The predicate is the snapshot's (snapshotItemsTx), so a row and
+// visible; places is placesTx's answer, read before they were. The predicate is the snapshot's (snapshotItemsTx), so a row and
 // the snapshot's item join by id.
-func numbersItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, out *ContractNumbers) error {
+func numbersItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, places map[uuid.UUID]string, out *ContractNumbers) error {
+	moving, err := moveRunningTx(ctx, tx, workspace)
+	if err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, `SELECT d.id, d.status, coalesce(d.logout_cause, ''), coalesce(d.pause_cause, ''),
 			d.deleted_at IS NOT NULL, d.paused, d.lid IS NOT NULL OR d.pn IS NOT NULL,
-			coalesce(d.deleted_at IS NOT NULL AND d.purge_after > clock_timestamp() AND d.purge_started_at IS NULL, false),
+			coalesce(d.deleted_at IS NOT NULL AND d.purge_after > clock_timestamp() AND d.purge_started_at IS NULL, false)
+				AND NOT `+closingOpenSQL("d.tenant_id")+`,
 			d.last_connected_at, d.paused_at, coalesce(d.paused_by_kind, ''),
-			CASE WHEN d.paused_by_kind IN ('person', 'key') THEN pi.sub END, d.current_epoch
+			CASE WHEN d.paused_by_kind IN ('person', 'key') THEN pi.sub END, d.current_epoch,
+			coalesce(d.pn, ''), coalesce(d.lid, ''),
+			CASE WHEN d.deleted_at IS NULL AND (d.status = 'logged_out' OR d.pause_cause = 'no_reader') THEN `+keyHeldSQL("d")+` ELSE false END
 		FROM devices d LEFT JOIN platform_identities pi ON pi.user_id = d.paused_by_user
 		WHERE d.tenant_id = $1 AND (d.lid IS NOT NULL OR d.pn IS NOT NULL OR d.last_connected_at IS NOT NULL)
 		ORDER BY d.id LIMIT $2`, workspace, NumbersMaxItems+1)
@@ -210,9 +245,10 @@ func numbersItemsTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, out *Co
 	err = forEachRow(rows, func(row pgx.Rows) error {
 		var n ContractNumber
 		if err := row.Scan(&n.ID, &n.Status, &n.LogoutCause, &n.PauseCause, &n.Deleted, &n.Paused, &n.Known, &n.RecoveryOpen,
-			&n.LastConnectedAt, &n.PausedAt, &n.PausedByKind, &n.PausedBySub, &n.Epoch); err != nil {
+			&n.LastConnectedAt, &n.PausedAt, &n.PausedByKind, &n.PausedBySub, &n.Epoch, &n.PN, &n.LID, &n.KeyHeld); err != nil {
 			return err
 		}
+		n.MoveRunning, n.NoPlace = moving, places[n.ID] == PlaceWaiting
 		out.Items = append(out.Items, n)
 		return nil
 	})
@@ -242,19 +278,6 @@ func actSeqTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID) (int64, error
 		return 0, ErrNotFound
 	}
 	return seq, err
-}
-
-// sectionsDueNowTx makes the workspace's sections due now, in an act's
-// transaction after its writes (3.4: the sections come last but the
-// persons): 0052's trigger wakes the leader's sender at once, whichever
-// process acted. With none named, the numbers section.
-func sectionsDueNowTx(ctx context.Context, tx pgx.Tx, workspace uuid.UUID, sections ...string) error {
-	if len(sections) == 0 {
-		sections = []string{SectionNumbers}
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section) SELECT $1, s FROM unnest($2::text[]) AS s ORDER BY s
-		ON CONFLICT (workspace_id, section) DO UPDATE SET due_at = clock_timestamp()`, workspace, sections)
-	return err
 }
 
 // snapshotDueNowTx makes the workspace's snapshot due now, in an act's
@@ -307,37 +330,88 @@ func lockSectionsSQL(where string) string {
 	return `SELECT workspace_id, section FROM contract_sections WHERE ` + where + ` ORDER BY workspace_id, section FOR UPDATE`
 }
 
-// SectionsDue makes every recorded workspace's numbers section due now, a
-// parked one's included, for one try (its not_found_since stays): what a
-// leader's start does, as SnapshotsDue. A recorded workspace with no
-// numbers row gets one first (the trigger's backstop).
+// SectionsDue makes every recorded workspace's sections due now, a parked
+// one's included, for one try (its not_found_since stays): what a leader's
+// start does, as SnapshotsDue. A recorded workspace with no row of a core
+// section (integrations, mcp, numbers) gets one first (the trigger's
+// backstop).
 func (c *Contract) SectionsDue(ctx context.Context) error {
 	return retryDeadlock(ctx, func() error {
-		return pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section)
-				SELECT workspace_id, 'numbers' FROM contract_workspaces ORDER BY workspace_id ON CONFLICT DO NOTHING`); err != nil {
-				return err
-			}
-			_, err := tx.Exec(ctx, `UPDATE contract_sections s SET due_at = clock_timestamp(), parked_at = NULL
-				FROM (`+lockSectionsSQL(`true`)+`) l WHERE s.workspace_id = l.workspace_id AND s.section = l.section`)
-			return err
-		})
+		return pg.InTx(ctx, c.pool, func(tx pgx.Tx) error { return sectionsDueTx(ctx, tx, coreSections, nil) })
 	})
 }
 
-// SectionsDirty makes the sections of the workspaces ids (or of every
+// SectionsDueIn makes the named sections of every recorded workspace due
+// now, as SectionsDue does for all of them (a recorded workspace with no
+// row of one gets it): the leader's watcher after it adopted a new value
+// of the assistants switch (a send measured before it saw the switch may
+// have gone with the old accepts). Nothing for no section named.
+func (c *Contract) SectionsDueIn(ctx context.Context, sections []string) error {
+	if len(sections) == 0 {
+		return nil
+	}
+	return retryDeadlock(ctx, func() error {
+		return pg.InTx(ctx, c.pool, func(tx pgx.Tx) error { return sectionsDueTx(ctx, tx, sections, sections) })
+	})
+}
+
+// sectionsDueTx gives every recorded workspace a row of each section of
+// missing it has none of, then makes the rows of sections (every section
+// for nil) due now with their parks released, locked in key order
+// (lockSectionsSQL): after contract_settings_state, in 3.4's order, when
+// the transaction holds it.
+func sectionsDueTx(ctx context.Context, tx pgx.Tx, missing, sections []string) error {
+	if len(missing) > 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section)
+			SELECT w.workspace_id, s FROM contract_workspaces w, unnest($1::text[]) AS s ORDER BY 1, 2 ON CONFLICT DO NOTHING`,
+			missing); err != nil {
+			return err
+		}
+	}
+	where, args := `true`, []any{}
+	if sections != nil {
+		where, args = `section = ANY ($1)`, []any{sections}
+	}
+	_, err := tx.Exec(ctx, `UPDATE contract_sections s SET due_at = clock_timestamp(), parked_at = NULL
+		FROM (`+lockSectionsSQL(where)+`) l WHERE s.workspace_id = l.workspace_id AND s.section = l.section`, args...)
+	return err
+}
+
+// SectionsDirty makes every section of the workspaces ids (or of every
 // recorded workspace, with all) due within debounce: a change they show
 // was committed. A section due sooner stays due then; one backing off
 // keeps its backoff, and a parked one its park.
 func (c *Contract) SectionsDirty(ctx context.Context, ids []uuid.UUID, all bool, debounce time.Duration) error {
+	return c.sectionsDirty(ctx, ids, all, nil, debounce)
+}
+
+// SectionsDirtyIn is SectionsDirty for the named sections only (0056's
+// per-section notices, plan 5.1): a number's change re-measures numbers and
+// installations, never integrations or mcp, and an mcp_outbound row mcp
+// alone. Nothing for no section named.
+func (c *Contract) SectionsDirtyIn(ctx context.Context, ids []uuid.UUID, all bool, sections []string, debounce time.Duration) error {
+	if len(sections) == 0 {
+		return nil
+	}
+	return c.sectionsDirty(ctx, ids, all, sections, debounce)
+}
+
+// sectionsDirty is SectionsDirty's statement, over sections (every one for
+// nil).
+func (c *Contract) sectionsDirty(ctx context.Context, ids []uuid.UUID, all bool, sections []string, debounce time.Duration) error {
 	if len(ids) == 0 && !all {
 		return nil
 	}
+	where := `($1 OR workspace_id = ANY ($2)) AND parked_at IS NULL AND tries = 0 AND due_at > clock_timestamp() + $3::interval`
+	args := []any{all, ids, debounce}
+	if sections != nil {
+		where += ` AND section = ANY ($4)`
+		args = append(args, sections)
+	}
 	return retryDeadlock(ctx, func() error {
 		_, err := c.pool.Exec(ctx, `UPDATE contract_sections s SET due_at = clock_timestamp() + $3::interval
-			FROM (`+lockSectionsSQL(`($1 OR workspace_id = ANY ($2)) AND parked_at IS NULL AND tries = 0
-				AND due_at > clock_timestamp() + $3::interval`)+`) l
-			WHERE s.workspace_id = l.workspace_id AND s.section = l.section`, all, ids, debounce)
+			FROM (`+lockSectionsSQL(where)+`) l
+			WHERE s.workspace_id = l.workspace_id AND s.section = l.section`, args...)
 		return err
 	})
 }

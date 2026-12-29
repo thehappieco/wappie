@@ -38,7 +38,10 @@ func settingsTimes() SettingsConfig {
 		ResetFloor: 200 * time.Millisecond, SectionDebounce: 100 * time.Millisecond, ConnectionDebounce: 100 * time.Millisecond,
 		SectionBackoffMin: 20 * time.Millisecond, SectionBackoffMax: 200 * time.Millisecond, PairingLook: 100 * time.Millisecond,
 		ResultsBackoffMin: 20 * time.Millisecond, ResultsBackoffMax: 200 * time.Millisecond, Idle: 200 * time.Millisecond,
-		TrimEvery: time.Hour}
+		TrimEvery: time.Hour,
+		// The integrations section has its own tests (integrations_test.go),
+		// which pick it too.
+		sections: []string{kc.SectionNumbers, kc.SectionInstallations}}
 }
 
 // settingsLeader is w's leader with the settings part's cfg.
@@ -644,6 +647,9 @@ func TestSettingsModeOffStops(t *testing.T) {
 	if err != nil || !change.SettingsOff {
 		t.Fatalf("contract mode off: %+v %v", change, err)
 	}
+	// The leader sees the mode on its own clock: a request may still start
+	// between SetMode and the stop, so the quiet counts from the stop.
+	eventually(t, soon, "the settings stopped again", func() bool { return len(logs.Lines("contract: settings stopped")) > 1 })
 	quiet("contract off")
 	if s, err := w.contract.SettingsState(ctx); err != nil || s.Mode != store.SettingsOff {
 		t.Fatalf("the settings mode: %+v %v", s, err)
@@ -1007,7 +1013,7 @@ func TestSectionsRecoverWithPlatform(t *testing.T) {
 	w.exec(ctx, t, `UPDATE contract_sections SET due_at = clock_timestamp() WHERE workspace_id = $1`, w.team)
 	eventually(t, 10*time.Second, "a section and a command feed call failed", func() bool {
 		var tries int
-		if err := w.pool.QueryRow(ctx, `SELECT tries FROM contract_sections WHERE workspace_id = $1`, w.team).Scan(&tries); err != nil {
+		if err := w.pool.QueryRow(ctx, `SELECT tries FROM contract_sections WHERE workspace_id = $1 AND section = 'numbers'`, w.team).Scan(&tries); err != nil {
 			t.Fatal(err)
 		}
 		sst, err := w.contract.SettingsState(ctx)
@@ -1020,7 +1026,7 @@ func TestSectionsRecoverWithPlatform(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 		var capped bool
 		if err := w.pool.QueryRow(ctx, `SELECT due_at > clock_timestamp() + interval '30 minutes' AND tries = 12 FROM contract_sections
-			WHERE workspace_id = $1`, w.team).Scan(&capped); err != nil {
+			WHERE workspace_id = $1 AND section = 'numbers'`, w.team).Scan(&capped); err != nil {
 			t.Fatal(err)
 		}
 		return capped

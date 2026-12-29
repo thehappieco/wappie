@@ -100,14 +100,14 @@ func TestActShowsParkedDocuments(t *testing.T) {
 	user, sub := w.actor(t, "admin", "admin")
 	device := w.number(t, "Vendas")
 	w.execOne(t, `UPDATE contract_sections SET parked_at = clock_timestamp(), due_at = clock_timestamp() + interval '1 hour'
-		WHERE workspace_id = $1`, w.tenant)
+		WHERE workspace_id = $1 AND section = 'numbers'`, w.tenant)
 	before := "Vendas"
 	act, err := w.c.RunRename(ctx, w.command(t, kc.OpItemRename, user, sub), device, &before, "Vendas SP")
 	ranAct(t, "a rename", act, err)
 	var parked bool
 	var due time.Duration
 	if err := w.pool.QueryRow(ctx, `SELECT parked_at IS NOT NULL, extract(epoch FROM due_at - clock_timestamp()) * interval '1 second'
-		FROM contract_sections WHERE workspace_id = $1`, w.tenant).Scan(&parked, &due); err != nil {
+		FROM contract_sections WHERE workspace_id = $1 AND section = 'numbers'`, w.tenant).Scan(&parked, &due); err != nil {
 		t.Fatal(err)
 	}
 	if parked || due > 0 {

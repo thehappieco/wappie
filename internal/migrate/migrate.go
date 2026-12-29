@@ -126,6 +126,29 @@ func Run(ctx context.Context, pool *pgxpool.Pool, lg *slog.Logger) error {
 	return run(ctx, pool, lg, migrations)
 }
 
+// ErrNoSuchVersion is a version Through cannot stop at: no embedded
+// migration has it.
+var ErrNoSuchVersion = errors.New("migrate: no migration has that version")
+
+// Through returns a Run that applies the embedded migrations up to and
+// including version last and no later one: a database at an older schema,
+// such as a restored backup's, for the tests that must read one. A version
+// no migration has is ErrNoSuchVersion when it runs.
+func Through(last int) func(context.Context, *pgxpool.Pool, *slog.Logger) error {
+	return func(ctx context.Context, pool *pgxpool.Pool, lg *slog.Logger) error {
+		migrations, err := Load()
+		if err != nil {
+			return err
+		}
+		for i, m := range migrations {
+			if m.Version == last {
+				return run(ctx, pool, lg, migrations[:i+1])
+			}
+		}
+		return fmt.Errorf("%w: %d", ErrNoSuchVersion, last)
+	}
+}
+
 func run(ctx context.Context, pool *pgxpool.Pool, lg *slog.Logger, migrations []Migration) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {

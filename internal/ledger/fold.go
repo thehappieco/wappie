@@ -34,13 +34,19 @@ type Device struct {
 	Moved bool
 	State string
 	// DeletedAt, PurgeAfter, DeletedBy, EventID and OccurredAt are the
-	// unreversed deletion's (excluded) or the purge's (purged).
+	// unreversed deletion's (excluded) or the purge's (purged), whose
+	// DeletedBy is its deletion's, nil when that line is not there.
 	DeletedAt, PurgeAfter time.Time
 	DeletedBy             *uuid.UUID
 	EventID               uuid.UUID
 	OccurredAt            time.Time
-	// Reversed are the deletions recoveries undid.
+	// Reversed are the deletions recoveries undid, whether or not they have a
+	// deleted line: one that a replay's -leave-excluded made has none.
 	Reversed []Reversal
+	// PurgeUndone is that one of them had been purged: a restore had brought
+	// the number back, and a copy from between that purge and that restore has
+	// nothing of it.
+	PurgeUndone bool
 }
 
 // Problem is a number whose lines cannot be folded into one state: lines
@@ -56,9 +62,13 @@ func (p Problem) String() string { return p.DeviceID.String() + ": " + p.Reason 
 // and never by time: the database's clock steps back under load, and a
 // duplicated deleted line can follow the recovered line that undid it.
 //
-//   - A purged line is final.
-//   - Otherwise a deletion is reversed exactly when a recovered line names
-//     its deleted_at. With none left, the number is live; with one, it is
+//   - A deletion, and its purge, is reversed exactly when a recovered line
+//     names its deleted_at. A purged number is recovered only where a restore
+//     had brought it back and its account's closing then ended. So no replay
+//     leaves a number under a deletion that was reversed: its purge later
+//     would be one too.
+//   - A purged line not reversed is final.
+//   - Otherwise, with no deletion left, the number is live; with one, it is
 //     excluded with that deletion's dates; with more, lines were lost.
 //
 // Its workspace is the destination of its last move, followed from move to
@@ -93,42 +103,49 @@ func fold(id uuid.UUID, lines []Line) (Device, error) {
 	}
 	d.Workspace, d.Moved = workspace, moved
 
+	recovered := map[time.Time]bool{}
+	for _, l := range lines {
+		if l.Type != TypeRecovered || recovered[l.DeletedAt.UTC()] {
+			continue
+		}
+		at := l.DeletedAt.UTC()
+		recovered[at] = true
+		d.Reversed = append(d.Reversed, Reversal{DeletedAt: at, EventID: l.EventID, OccurredAt: l.OccurredAt})
+	}
 	var purged *Line
 	for i := range lines {
 		l := &lines[i]
-		if l.Type == TypePurged && (purged == nil || l.PurgeAfter.Before(*purged.PurgeAfter)) {
+		if l.Type != TypePurged {
+			continue
+		}
+		if recovered[l.DeletedAt.UTC()] {
+			d.PurgeUndone = true
+		} else if purged == nil || l.PurgeAfter.Before(*purged.PurgeAfter) {
 			purged = l
 		}
 	}
 	if purged != nil {
 		d.State, d.DeletedAt, d.PurgeAfter = StatePurged, *purged.DeletedAt, *purged.PurgeAfter
 		d.EventID, d.OccurredAt = purged.EventID, purged.OccurredAt
+		for _, l := range lines {
+			if l.Type == TypeDeleted && l.DeletedAt.Equal(d.DeletedAt) {
+				d.DeletedBy = l.DeletedBy
+			}
+		}
 		return d, nil
 	}
 
-	recovered := map[time.Time]Line{}
-	for _, l := range lines {
-		if l.Type == TypeRecovered {
-			recovered[l.DeletedAt.UTC()] = l
-		}
-	}
 	var open []Line
 	seen := map[time.Time]bool{}
 	for _, l := range lines {
 		if l.Type != TypeDeleted {
 			continue
 		}
-		at := l.DeletedAt.UTC()
-		if seen[at] {
-			// The same deletion twice, under two event ids.
-			continue
+		// seen is the same deletion twice, under two event ids.
+		if at := l.DeletedAt.UTC(); !recovered[at] && !seen[at] {
+			seen[at] = true
+			open = append(open, l)
 		}
-		seen[at] = true
-		if r, ok := recovered[at]; ok {
-			d.Reversed = append(d.Reversed, Reversal{DeletedAt: at, EventID: r.EventID, OccurredAt: r.OccurredAt})
-			continue
-		}
-		open = append(open, l)
 	}
 	switch len(open) {
 	case 0:

@@ -84,7 +84,8 @@ func newContractClient(cfg config.Contract, log *slog.Logger) *membership.Client
 // contract: mode=… transport=… secret=….
 func (a *app) startContract(ctx context.Context, hup <-chan os.Signal) {
 	if a.members == nil && a.pools != nil {
-		a.members = &membership.Members{Contract: store.NewContract(a.pools.API), Tokens: store.NewTokens(a.pools.API), Log: a.log}
+		a.members = &membership.Members{Contract: store.NewContract(a.pools.API), Tokens: store.NewTokens(a.pools.API),
+			Log: a.log, Trial: trialKeyConfig(a.cfg.Contract), NoApply: a.maintenance != nil, Ledger: a.exportLedger}
 	}
 	defer a.logContractStart(ctx)
 	if !a.cfg.Contract.Configured() {
@@ -107,22 +108,46 @@ func (a *app) startContract(ctx context.Context, hup <-chan os.Signal) {
 	a.secrets = &membership.Secrets{Config: a.cfg.Contract, Client: a.contract, OpenWrapper: openKMS, Class: kmsErrorClass, Log: a.log}
 	go a.secrets.Watch(ctx, hup)
 	go a.secrets.Run(ctx)
-	if a.members != nil {
-		a.leader = &membership.Leader{Members: a.members, Pool: a.pools.API, Log: a.log, Settings: a.settingsConfig()}
+	// A maintenance start follows no feed and runs no round or sweep: the
+	// leader's work writes. Sign-in still asks the contract through the
+	// transport.
+	if a.members != nil && a.maintenance == nil {
+		a.leader = &membership.Leader{Members: a.members, Pool: a.pools.API, Log: a.log, Settings: a.settingsConfig(),
+			Closings: a.closingsConfig()}
 		go a.leader.Run(ctx)
 	}
+}
+
+// closingsConfig is what the leader's closings use of this process: the
+// bucket, and whether the purges are on hold.
+func (a *app) closingsConfig() membership.ClosingsConfig {
+	cfg := membership.ClosingsConfig{Hold: a.cfg.Deletion.PurgeHold}
+	// Never a typed nil: with no bucket nobody's files are known.
+	if a.blob.Configured() {
+		cfg.Files = a.blob
+	}
+	return cfg
 }
 
 // logContractStart logs the contract's start line: the mode the database
 // holds (unknown when it cannot be read within seconds), the transport, and
 // the secret (loaded, pending, or missing: none installed, or no transport
-// to use one).
+// to use one). A mode lower than WS_CONTRACT_EXPECTED_MODE is one ERROR, and
+// never a reason not to start: the way back passes through it, and a
+// restored database can be put right only by a server that runs. At enforce
+// a maintenance start, which applies nothing, says how many documents wait.
 func (a *app) logContractStart(ctx context.Context) {
 	mode := "unknown"
+	waiting := 0
 	if a.members != nil {
 		read, cancel := context.WithTimeout(ctx, 5*time.Second)
 		if state, err := a.members.Contract.State(read); err == nil {
 			mode = state.Mode
+			if a.maintenance != nil && state.Enforcing() {
+				if waiting, err = a.members.Contract.CountPendingApply(read); err != nil {
+					a.log.Warn("contract: could not count the documents not applied", "error", err)
+				}
+			}
 		}
 		cancel()
 	}
@@ -131,6 +156,16 @@ func (a *app) logContractStart(ctx context.Context) {
 		secret = a.secrets.State()
 	}
 	a.log.Info(fmt.Sprintf("contract: mode=%s transport=%s secret=%s", mode, a.cfg.Contract.Transport(), secret))
+	if a.cfg.Contract.ModeBelow(mode) {
+		// A database restored from before the switch, or a way back that left
+		// the setting.
+		a.log.Error("contract: the mode is lower than WS_CONTRACT_EXPECTED_MODE", "mode", mode,
+			"expected", a.cfg.Contract.ExpectedMode, "see", "docs/deployment.md, Restoring with the contract")
+	}
+	if waiting > 0 {
+		a.log.Warn("contract: a maintenance start applies no document: whoever one of these takes something from is refused at sign-in until the next normal start",
+			"waiting", waiting)
+	}
 }
 
 // contractCommand is whatserverd contract, as the service user runs it
@@ -138,7 +173,9 @@ func (a *app) logContractStart(ctx context.Context) {
 // environment, the release as its working directory). check reads no .env
 // and no database; status, diff, mode, settings and tokens read the
 // database and never migrate it (contract_status.go, contract_settings.go,
-// contract_tokens.go).
+// contract_tokens.go), and so do the operator's commands
+// (contract_apply.go, contract_operator.go). mode enforce is the only one
+// that puts the contract at enforce.
 func contractCommand(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
 		return usageError{arg: "contract"}
@@ -156,6 +193,18 @@ func contractCommand(args []string, stdout io.Writer) error {
 		return contractSettingsCommand(args[1:], stdout)
 	case "tokens":
 		return contractTokensCommand(args[1:], stdout)
+	case "entitlements":
+		return contractEntitlementsCommand(args[1:], stdout)
+	case "trial-key":
+		return contractTrialKeyCommand(args[1:], stdout)
+	case "cloud":
+		return contractCloudCommand(args[1:], stdout)
+	case "assistants":
+		return contractAssistantsCommand(args[1:], stdout)
+	case "closings":
+		return contractClosingsCommand(args[1:], stdout)
+	case "apply", "ask", "holds", "member", "account", "team", "services", "snapshot", "recovery-notice":
+		return contractOperate(args, stdout)
 	}
 	return usageError{arg: "contract " + strings.Join(args, " ")}
 }
@@ -199,7 +248,7 @@ func contractCheck(args []string, stdout io.Writer, open membership.OpenWrapper)
 		return errors.New("contract check: no transport is configured (WS_CONTRACT_SOCKET)")
 	}
 	cfg.LoadedFile = ""
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	client := newContractClient(cfg, log)
 	secrets := &membership.Secrets{Config: cfg, Client: client, OpenWrapper: open}
 	ctx := context.Background()

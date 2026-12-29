@@ -16,7 +16,10 @@ import (
 
 	kc "github.com/thehappieco/kit/contract"
 
+	"whatserver2/internal/closingalert"
 	"whatserver2/internal/config"
+	"whatserver2/internal/holdalert"
+	"whatserver2/internal/mailer"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/membership/membershiptest"
 	"whatserver2/internal/numberacts"
@@ -172,6 +175,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 				"contract: published_through ahead of the clock; the last trusted one is kept",
 				"contract: a document cannot be stored",
 				"contract: workspace kind changed",
+				"contract: could not read the contract's state",
 				"contract: the platform's generation changed: every sub is subscribed again and the feed read from 0",
 				"contract: following the token feed",
 				"contract: no longer following the token feed",
@@ -199,15 +203,63 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 				"contract: results are parked: the platform refused them",
 				"contract: a workspace's numbers section is not sent: Wappie would not send it",
 				"contract: a workspace's numbers section is parked",
+				"contract: a workspace's integrations section is not sent: Wappie would not send it",
+				"contract: a workspace's integrations section leaves out rows the wire refuses: it goes truncated",
+				"contract: a workspace's integrations section is parked",
+				"contract: a workspace's mcp section is not sent: Wappie would not send it",
+				"contract: a workspace's mcp section leaves out rows the wire refuses: it goes truncated",
+				"contract: a workspace's mcp section leaves out who saw a connection with no sub: it goes truncated",
+				"contract: a workspace's mcp section is parked",
 				"contract: a command taken could not be read; refused invalid_command",
 				"contract: a person's document is not sent: Wappie would not send it",
 				"contract: a person's notices are left out: the wire refuses them",
 				"contract: a person's document is parked",
 				"contract: settings started",
 				"contract: settings stopped",
+				"contract: entitlements started",
+				"contract: entitlements stopped",
+				"contract: entitlements applied",
+				"contract: entitlements would stop",
+				"contract: entitlements step would fire",
+				"contract: entitlements step frozen",
+				"contract: entitlements cap would stop",
+				"contract: entitlements cap would lift",
+				"contract: entitlements document refused",
+				"contract: entitlements acknowledged",
+				"contract: entitlements GET failed",
+				"contract: entitlements not_found",
+				"contract: entitlements foreign document",
+				"contract: entitlements mode",
+				"contract: entitlements brake",
+				"contract: entitlements enforce document held (E0)",
+				"contract: no entitlements feed page for a long time",
+				"contract: a second reset from the entitlements feed within a minute waits",
+				"contract: entitlements acknowledgements fail",
+				"contract entitlements: this release observes only (E0); nothing changed",
+				"contract: usage started",
+				"contract: usage stopped",
+				"contract: usage sent",
+				"contract: usage refused",
+				"contract: usage not measured",
+				"contract: usage report late",
+				"contract: trial key opened",
+				"contract: trial key not used; links go with no code",
+				"contract: trial codes suspended; links go with no code",
+				"contract: trial codes",
+				"contract: trial key created",
+				"contract: an item.linked could not be written; the catch-up covers the number",
+				"contract: an item.identity_updated could not be written; the catch-up covers the number",
+				"contract: codes caught up",
+				"contract: an event goes with no code; not sent",
+				"contract: link check",
+				"contract: link check failed",
+				"contract: link would be refused (observe)",
 				"settings: off with it",
 				"invite: this team's people join through The Happie Co; person invitations are paused here " +
 					"until Wappie applies the platform's members (a service invitation still works: -role service)",
+				"The Happie Co's console manages this workspace's name, people and invitations; make this change there",
+				"invite: people join through The Happie Co's console (a service invitation still works: -role service)",
+				"bootstrap: workspaces come from The Happie Co while the contract is at enforce; create it there",
 			},
 			"contract-events.md": {
 				"contract: an event's actor has no platform sub; it is sent with actor null",
@@ -228,7 +280,7 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			},
 			"accounts-workspaces.md": {
 				"people join this team through The Happie Co; person invitations are paused here until Wappie applies the platform's members",
-				"The Happie Co's console manages this account's workspaces and members; create workspaces and invite people there",
+				"The Happie Co's console manages this workspace's name, people and invitations; make this change there",
 			},
 			"deployment.md": {
 				"token stop record writable",
@@ -290,8 +342,38 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			{"whatserverd contract status [--check]", "status [--check]"},
 			{"whatserverd contract diff [--tenant T]", "diff [--tenant T]"},
 			{"whatserverd contract mode off|observe", "mode off|observe"},
+			{"whatserverd contract mode enforce -digest HEX -by NAME", "mode enforce -digest HEX -by NAME"},
 			{"whatserverd contract settings off|read|on [--platform-told]", "settings off|read|on|status"},
 			{"whatserverd contract settings status [--check]", "settings off|read|on|status"},
+			{"whatserverd contract entitlements off|observe [--platform-told]", "entitlements off|observe|usage|hold|release|status"},
+			{"whatserverd contract entitlements usage off|on [--platform-told]", "entitlements off|observe|usage|hold|release|status"},
+			{"whatserverd contract entitlements hold|release -workspace <id> [--platform-told]", "entitlements off|observe|usage|hold|release|status"},
+			{"whatserverd contract entitlements status [--check]", "entitlements off|observe|usage|hold|release|status"},
+			{"whatserverd contract trial-key init", "trial-key init|check --probe|suspend|resume"},
+			{"whatserverd contract trial-key check --probe", "trial-key init|check --probe|suspend|resume"},
+			{"whatserverd contract trial-key suspend|resume [--platform-told]", "trial-key init|check --probe|suspend|resume"},
+			{"whatserverd contract cloud on|off --platform-told", "cloud on|off|status"},
+			{"whatserverd contract cloud status [--check]", "cloud on|off|status"},
+			{"whatserverd contract assistants on|off --platform-told", "assistants on|off|status"},
+			{"whatserverd contract assistants status [--check]", "assistants on|off|status"},
+			{"whatserverd contract apply -dry-run [-sub S]", "apply -dry-run [-sub S]"},
+			{"whatserverd contract apply -read HEX -by NAME", "apply -read HEX -by NAME"},
+			{"whatserverd contract ask [-wait 2m]", "ask [-wait 2m]"},
+			{"whatserverd contract holds [-all] [-sub S]", "holds [-all] [-sub S]"},
+			{"whatserverd contract closings [-all] [-check-rollback]", "closings [-all] [-check-rollback]"},
+			{"whatserverd contract closings show S", "closings show S"},
+			{"whatserverd contract closings approve S [-numbers N -by NAME [-now]]", "closings approve S [-numbers N -by NAME [-now]]"},
+			{"whatserverd contract closings cancel S -by NAME [-partly]", "closings cancel S -by NAME [-partly]"},
+			{"whatserverd contract closings restart S -by NAME", "closings restart S -by NAME"},
+			{"whatserverd contract snapshot WORKSPACE", "snapshot WORKSPACE"},
+			{"whatserverd contract holds told H -by NAME", "holds told|lift H -by NAME"},
+			{"whatserverd contract holds lift H -by NAME", "holds told|lift H -by NAME"},
+			{"whatserverd contract holds release H [-unreadable N -by NAME]", "holds release H [-unreadable N -by NAME]"},
+			{"whatserverd contract member remove -workspace W (-sub S | -user U) (-dry-run | -by NAME)", "member remove -workspace W -sub S|-user U -dry-run|-by NAME"},
+			{"whatserverd contract account lift|adopt -sub S -by NAME", "account lift|adopt -sub S -by NAME"},
+			{"whatserverd contract team lift|adopt -workspace W -by NAME", "team lift|adopt -workspace W -by NAME"},
+			{"whatserverd contract services end -workspace W -user U [-confirmed -by NAME]", "services end -workspace W -user U [-confirmed -by NAME]"},
+			{"whatserverd contract services inviter -workspace W -user U (-sub S | -none) -by NAME", "services inviter -workspace W -user U -sub S|-none -by NAME"},
 			{"whatserverd contract tokens on|off|status", "tokens on|off|status"},
 			{"whatserverd tokens suspend [-note N] SELECTOR|TOKEN|-", "tokens suspend [-note N] SELECTOR|TOKEN|-"},
 			{"whatserverd tokens suspend -replay F", "suspend -replay F"},
@@ -300,7 +382,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			{"whatserverd tokens retire-keys -dry-run|-apply -confirm N", "retire-keys -dry-run|-apply -confirm N"},
 		} {
 			says("contract.md", c.doc)
-			if !strings.Contains(c.doc, "settings") {
+			if !strings.Contains(c.doc, "settings") && !strings.Contains(c.doc, "entitlements") && !strings.Contains(c.doc, "trial-key") &&
+				!strings.Contains(c.doc, " cloud ") && !strings.Contains(c.doc, " assistants ") && !strings.Contains(c.doc, "NAME") {
 				says("deployment.md", c.doc)
 			}
 			if !strings.Contains(usage, c.usage) {
@@ -321,11 +404,30 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		if err := contractStatusCommand([]string{"--check", "extra"}, io.Discard); !errors.As(err, new(usageError)) {
 			t.Errorf("contract status --check extra: %v", err)
 		}
-		if store.ContractOff != "off" || store.ContractObserve != "observe" {
-			t.Errorf("the modes are %q and %q", store.ContractOff, store.ContractObserve)
+		if store.ContractOff != "off" || store.ContractObserve != "observe" || store.ContractEnforce != "enforce" {
+			t.Errorf("the modes are %q, %q and %q", store.ContractOff, store.ContractObserve, store.ContractEnforce)
 		}
 		if err := contractModeCommand([]string{"sideways"}, &bytes.Buffer{}); !errors.As(err, new(usageError)) {
 			t.Errorf("contract mode sideways: %v", err)
+		}
+		// Each operator's command is one contract knows.
+		for name := range contractOperations {
+			if err := contractCommand([]string{name, "extra"}, io.Discard); exitStatus(err) != exitUsage || errors.As(err, new(usageError)) {
+				t.Errorf("contract %s extra: %v", name, err)
+			}
+			says("contract.md", "whatserverd contract "+name)
+		}
+		if askWait != 2*time.Minute || releaseAnswerWait != 30*time.Second {
+			t.Errorf("an ask waits %s, a release %s", askWait, releaseAnswerWait)
+		}
+		for _, line := range []string{"behind: sub %s answers version %s, stored %s", "waiting: sub %s has not answered", "asked %d, answered %d",
+			"generation %s confirmed=%t", "%d people, %d actions, %d held, %d findings", "digest %x"} {
+			codeSays(line)
+		}
+		for _, kind := range []string{store.PlanPersonMissing, store.PlanTeamOwnerless, store.PlanCredentialsUnproven, store.PlanInviterUnknown,
+			store.PlanUnlinkedMember, store.PlanHoldOpen, store.PlanKeptService, store.HeldOrphanLastKey, store.ApplyOperatorDisable,
+			store.ApplyHoldSavedKeys, store.ApplyClosingEnded} {
+			says("contract.md", "`"+kind+"`")
 		}
 		if store.SettingsOff != "off" || store.SettingsRead != "read" || store.SettingsOn != "on" {
 			t.Errorf("the settings modes are %q, %q and %q", store.SettingsOff, store.SettingsRead, store.SettingsOn)
@@ -465,6 +567,43 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		}
 	})
 
+	t.Run("the switch to enforce, and the way back", func(t *testing.T) {
+		const heading = "### The switch to enforce, and the way back"
+		rows := tableRows(t, "../../docs/contract.md", heading)
+		delete(rows, "Reason")
+		reasons := map[string]string{store.EnforceMode: "observe", store.EnforceUnconfirmed: "", store.EnforceRoundNotDone: "",
+			store.EnforceFeedStale: "10 minutes", store.EnforceFeedError: "", store.EnforceRoundError: "", store.EnforcePersonMissing: "",
+			store.EnforcePersonStale: "1 hour", store.EnforcePersonBehind: "", store.EnforceErrorSinceAsk: ""}
+		for reason, says := range reasons {
+			if row := rows["`"+reason+"`"]; len(row) == 0 || !strings.Contains(row[0], says) {
+				t.Errorf("the reasons' table says %q of %s, want %q", row, reason, says)
+			}
+		}
+		if len(rows) != len(reasons) {
+			t.Errorf("the reasons' table has %d rows, want %d", len(rows), len(reasons))
+		}
+		says("contract.md", "without either, or with one that is not a digest, exit `"+fmt.Sprint(exitUsage)+"`")
+		says("contract.md", "A refusal exits `"+fmt.Sprint(exitRefused)+"` with nothing changed")
+		for _, line := range []string{"contract mode: at enforce, go back to observe first: whatserverd contract mode observe; nothing changed",
+			"refusals lift within 5 seconds; nothing more is applied", "busy; try again in a minute",
+			"contract mode: busy; run it again; nothing changed",
+			"tell the platform: it stops invitations and names each removal, made here by command"} {
+			codeSays(line)
+			says("contract.md", line)
+		}
+		const stays = "what enforce already did stays: %d accounts disabled, %d workspaces suspended, %d removals held (whatserverd contract holds)"
+		codeSays(stays)
+		says("contract.md", strings.ReplaceAll(stays, "%d", "N"))
+		says("contract.md", "contract mode: enforce -> observe")
+		for _, line := range []string{"whatserverd contract mode enforce -digest HEX -by NAME", "`0 actions, 0 held, 0 findings`",
+			"set `WS_CONTRACT_EXPECTED_MODE=enforce`", "Then set `WS_CONTRACT_EXPECTED_MODE=observe`"} {
+			says("deployment.md", line)
+		}
+		says("contract.md", "](#the-switch-to-enforce-and-the-way-back)")
+		says("deployment.md", "](contract.md#the-switch-to-enforce-and-the-way-back)")
+		says("deployment.md", "](#turning-enforce-on-and-the-way-back)")
+	})
+
 	t.Run("contract check's exit codes", func(t *testing.T) {
 		rows := tableRows(t, "../../docs/contract.md", "### Checking the secret: contract check")
 		for _, c := range []struct {
@@ -560,6 +699,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		codeSays(`http.StatusServiceUnavailable, "memberships_unconfirmed"`)
 		codeSays(`"memberships_unconfirmed"`)
 		says("contract.md", "`memberships_unconfirmed` (503 over HTTP, with `Retry-After: 60`")
+		codeSays(`http.StatusConflict, "memberships_unconfirmed"`)
+		says("contract.md", "409 `memberships_unconfirmed`")
 		codeSays(`Set("Retry-After", "60")`)
 		codeSays(`Set("Retry-After", "2")`)
 		says("workspaces.md", "`503 workspace_busy` with `Retry-After: 2`")
@@ -618,6 +759,49 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			"section accepted for over %d minutes (the console marks it stale after 90)",
 			"section is parked since ",
 			": it is not sent (",
+			": an enforce document held at observe (E0), not yet reported to the platform",
+			"a document refused in the last 24 hours",
+			"entitlements feed silent for over %d minutes",
+			"entitlements acknowledgement over %d minutes old",
+			": no document after a GET was due for over %d minutes",
+			": freshness over 24 hours",
+			"the entitlements part's state could not be read: ",
+			": usage refused (invalid_request) since ",
+			": usage report late (",
+			": no usage report for over 6 h 15 min",
+			"trial key does not open (",
+			"a key row exists but wappie-api has recorded no open of it",
+			"the trial key's state could not be read: ",
+			"ai.* and mcp.* commands delivered again are open, the oldest taken over ",
+			": the leader runs them whatever the assistants switch, and 0056's down-step refuses while one is open",
+			"section is not sent: Wappie would not send it (",
+			"; a switch's result shows only once it is accepted",
+			", and WS_CONTRACT_EXPECTED_MODE says ",
+			"removals held, the oldest since ",
+			": whatserverd contract holds",
+			"removals held or once held, not told to the platform",
+			", older than the stored ",
+			"a person holds every key kept service ",
+			" keeps: have them open an old message, then contract services end",
+			"the memberships' state could not be read: ",
+			"documents not applied, the oldest stored ",
+			" has a part held since ",
+			" is closed at the platform and still open here, since ",
+			"the generation was confirmed and its dry run not read: contract apply -dry-run, then -read",
+			" has no active owner",
+			"people in teams have no platform account",
+			"service accounts have no known inviter",
+			"closings wait for approval, the first of their 30 days ends ",
+			" is not confirmed since ",
+			" is approved and not finished since ",
+			" is past its 30 days",
+			"closings are open and the mode is ",
+			" says closed and no closing is recorded",
+			" was cancelled and the platform still says closed",
+			" is forgotten here and not unsubscribed since ",
+			"numbers are held with no closing",
+			"a closing is open and its alerts are off: ",
+			"the closings could not be read: ",
 		} {
 			codeSays(f)
 			if strings.Contains(f, "%d") {
@@ -632,6 +816,12 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 					bound = checkTaken
 				case strings.Contains(f, "section accepted"):
 					bound = checkSection
+				case strings.Contains(f, "entitlements feed silent"):
+					bound = checkEntSilent
+				case strings.Contains(f, "acknowledgement over"):
+					bound = checkEntAck
+				case strings.Contains(f, "GET was due"):
+					bound = checkEntGet
 				}
 				f = fmt.Sprintf(f, int(bound/time.Minute))
 				if strings.Contains(f, "failed runs") {
@@ -641,16 +831,95 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 			says("contract.md", strings.TrimSpace(f))
 		}
 		says("deployment.md", "contract never observed but a secret is installed")
+		for _, line := range []string{"applies pending: ", "refused (managed elsewhere)", "workspaces pending: ", "parts held: "} {
+			codeSays(line)
+			says("contract.md", strings.TrimSuffix(line, ": "))
+		}
+		says("deployment.md", "`applies pending: 0`")
 		for _, class := range []string{store.ContractErrorFeedSilent, store.ContractErrorPublishedAhead, store.ContractErrorDocumentInvalid,
-			store.ContractErrorKindChanged, store.ContractErrorRoundIncomplete, store.ContractErrorSnapshotParked,
+			store.ContractErrorKindChanged, store.ContractErrorAnswerConflict, store.ContractErrorRoundIncomplete, store.ContractErrorSnapshotParked,
 			store.ContractErrorSnapshotInvalid, store.ContractErrorEventParked, store.ContractErrorEventsRefused, store.ContractErrorEventActor,
 			store.ContractErrorCommandInvalid, store.ContractErrorCommandStuck, store.ContractErrorSectionInvalid,
-			store.ContractErrorSectionParked, store.ContractErrorResultParked, store.ContractErrorTokenFeedSilent, store.ContractErrorTokenLookupInvalid,
-			store.ContractErrorTokenResetLoop} {
+			store.ContractErrorSectionParked, store.ContractErrorResultParked, store.ContractErrorEntFeedSilent,
+			store.ContractErrorEntResetLoop, store.ContractErrorEntAckFailing, store.ContractErrorEntEnforceInE0,
+			store.ContractErrorUsageMismatch, store.ContractErrorUsageInvalid, store.ContractErrorTrialKey,
+			store.ContractErrorEventRecord, store.ContractErrorApplyFailed, store.ContractErrorClosingContradicted,
+			store.ContractErrorClosingRefused, store.ContractErrorClosingLook,
+			store.ContractErrorTokenFeedSilent, store.ContractErrorTokenLookupInvalid, store.ContractErrorTokenResetLoop} {
 			says("contract.md", "`"+class+"`")
 		}
 		says("contract-events.md", "`"+store.ContractErrorEventActor+"`")
 		says("contract-events.md", "`"+store.ContractErrorEventParked+"`")
+	})
+
+	t.Run("the closings", func(t *testing.T) {
+		rows := tableRows(t, "../../docs/contract.md", "### Closing an account")
+		delete(rows, "State")
+		for _, state := range []store.ClosingState{store.ClosingNotRecorded, store.ClosingSeen, store.ClosingWaiting, store.ClosingApproved,
+			store.ClosingHeld, store.ClosingCancelled, store.ClosingForgotten, store.ClosingDone} {
+			if _, ok := rows["`"+string(state)+"`"]; !ok {
+				t.Errorf("docs/contract.md does not say the state %q", state)
+			}
+			delete(rows, "`"+string(state)+"`")
+		}
+		for state := range rows {
+			t.Errorf("docs/contract.md says a state %s the code has not", state)
+		}
+		section := docSection(t, "../../docs/contract.md", "### Closing an account")
+		for _, b := range []store.ClosingBlocker{store.BlockerNotAllowed, store.BlockerNumbersLeft, store.BlockerLogoutWaits, store.BlockerObjectsLeft,
+			store.BlockerFilesLeft, store.BlockerEventsLeft, store.BlockerAssistantsLeft, store.BlockerBillingLive, store.BlockerMoving,
+			store.BlockerStillMember, store.BlockerTracesLeft, store.BlockerHoldOpen, store.BlockerPurgesHeld, store.BlockerRefused, store.BlockerLook} {
+			if !strings.Contains(section, "`"+string(b)+"`") {
+				t.Errorf("docs/contract.md does not say the blocker %q", b)
+			}
+		}
+		for _, line := range []string{"no closing stops a rollback", "on hold: mode ", "no closing", "not confirmed yet", "no fresh answer from the platform",
+			"now answers something else", "no longer says closed", "the older release purges", "only the account is left"} {
+			codeSays(line)
+			if !strings.Contains(section, strings.TrimSpace(line)) {
+				t.Errorf("docs/contract.md does not say %q of a closing", line)
+			}
+		}
+		codeSays("no open hold for sub ")
+		says("contract.md", "`no open hold for sub S`")
+		if store.ClosingWait != 28*24*time.Hour || closingalert.Days != 30*24*time.Hour || store.MaxUnlinkAttempts != 3 {
+			t.Errorf("a purge is due after %s of %s, after %d logouts", store.ClosingWait, closingalert.Days, store.MaxUnlinkAttempts)
+		}
+		says("deployment.md", "`whatserverd contract closings -check-rollback` must exit `0`")
+	})
+
+	t.Run("the closing alerts", func(t *testing.T) {
+		for _, line := range []string{"contract closing alerts on", "contract closing alerts off", "contract closing alerts: could not read the closings"} {
+			codeSays(line)
+			says("deployment.md", line)
+		}
+		says("deployment.md", "`"+closingalert.StateFile+"`")
+		section := docSection(t, "../../docs/deployment.md", "### Contract closing alerts")
+		for _, kind := range []string{mailer.ClosingAlertWaits, mailer.ClosingAlertLate, mailer.ClosingAlertUnfinished, mailer.ClosingAlertUnconfirmed,
+			mailer.ClosingAlertStopped, mailer.ClosingAlertCancelled, mailer.ClosingAlertForgotten, mailer.ClosingAlertEnded} {
+			if !strings.Contains(section, "`"+kind+"`") {
+				t.Errorf("docs/deployment.md does not say the closing alert %q", kind)
+			}
+		}
+		// The mailer's TestClosingAlertSubjects holds the code to these.
+		for _, subject := range []string{"waits for approval, ", "LATE, ", "the 30 days are over", "approved and not finished", "not confirmed", "stopped, the mode is ",
+			"cancelled, and the platform still says closed", "forgotten and not unsubscribed"} {
+			if !strings.Contains(section, strings.TrimSpace(subject)) {
+				t.Errorf("docs/deployment.md does not say the closing alert's subject %q", subject)
+			}
+		}
+	})
+
+	t.Run("the hold alerts", func(t *testing.T) {
+		for _, line := range []string{"contract hold alerts on", "contract hold alerts off", "contract hold alerts: could not read the holds"} {
+			codeSays(line)
+			says("deployment.md", line)
+		}
+		says("deployment.md", "`"+holdalert.StateFile+"`")
+		for reason := range mailer.HoldAlertReasons {
+			says("deployment.md", "`"+reason+"`")
+		}
+		says("deployment.md", "`kind="+mailer.HoldAlertOpen+"|"+mailer.HoldAlertReminder+"|"+mailer.HoldAlertClosed+"`")
 	})
 
 	t.Run("the members list's override fields", func(t *testing.T) {
@@ -736,8 +1005,8 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		for _, c := range []string{`"account_" + st.Status`, `"refused:" + RefusalCode(err)`, `"role_" + w.Role`, `fmt.Sprintf("owners_%d", n)`} {
 			codeSays(c)
 		}
-		says("contract.md", "reason: `no_sub`, `account_"+kc.AccountDisabled+"`, `account_"+kc.AccountClosed+"`, `refused:<code>`, "+
-			"`unverified`, `unavailable`, `throttled`, `not_stored`, or `no_confirmed_backup` with each holder's)")
+		says("contract.md", "reason: `no_sub`, `account_"+kc.AccountDisabled+"`, `account_"+kc.AccountClosed+"`, `not_a_member`, "+
+			"`refused:<code>`, `unverified`, `unavailable`, `throttled`, `not_stored`, or `no_confirmed_backup` with each holder's)")
 		says("contract.md", `"transfer: would refuse" (`+"`no_document`, `not_a_member`, `role_<role>`, `owners_<n>`)")
 		codeSays(`"contract: sign-in would refuse", "sub", sub, "reason", "stale"`)
 		says("contract.md", "`account_"+kc.AccountDisabled+"`, `account_"+kc.AccountClosed+"` or `stale`), and the sign-in goes on")
@@ -858,6 +1127,260 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 		says("deployment.md", "It comes before 0051's down-step, whose guard refuses while 52 is applied")
 	})
 
+	t.Run("the 0053 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0053_contract_entitlements.sql")
+		for _, msg := range []string{
+			"entitlements are on: run whatserverd contract entitlements off first",
+			"usage is on: run whatserverd contract entitlements usage off first",
+			"a migration after 0053 is applied; run its down-step first",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0053's down-step no longer says %q", msg)
+			}
+			says("deployment.md", msg)
+		}
+		notice := "dropping % documents (% applied), % refusals owed, % brakes, % usage seqs, % usage reports"
+		if !strings.Contains(sql, notice) {
+			t.Errorf("0053's down-step no longer says %q", notice)
+		}
+		says("deployment.md", strings.ReplaceAll(notice, "%", "N"))
+		says("deployment.md", "`migration53_sha256`")
+		says("deployment.md", "`0053_contract_entitlements.sql`")
+		if !strings.Contains(sql, "It runs first: 0053 down, then 0052 down") {
+			t.Error("0053's header no longer says it comes down before 0052")
+		}
+		says("deployment.md", "It comes before 0052's down-step, whose guard refuses while 53 is applied")
+	})
+
+	t.Run("the 0054 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0054_trial_codes.sql")
+		for _, msg := range []string{
+			"entitlements are on: run whatserverd contract entitlements off first",
+			"trial codes are on: run whatserverd contract trial-key suspend first",
+			"item.linked or item.identity_updated events are still owed: let the leader send them first",
+			"a migration after 0054 is applied; run its down-step first",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0054's down-step no longer says %q", msg)
+			}
+			says("deployment.md", msg)
+		}
+		notice := "dropping % linked and identity_updated rows, % placed numbers, % link checks; the trial key is kept"
+		if !strings.Contains(sql, notice) {
+			t.Errorf("0054's down-step no longer says %q", notice)
+		}
+		says("deployment.md", strings.ReplaceAll(notice, "%", "N"))
+		says("deployment.md", "`migration54_sha256`")
+		says("deployment.md", "`0054_trial_codes.sql`")
+		if !strings.Contains(sql, "It runs first: 0054 down, then 0053 down") {
+			t.Error("0054's header no longer says it comes down before 0053")
+		}
+		says("deployment.md", "It comes before 0053's down-step, whose guard refuses while 54 is applied")
+	})
+
+	t.Run("the 0055 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0055_contract_cloud.sql")
+		for _, msg := range []string{
+			"Wappie Cloud is on: run whatserverd contract cloud off first",
+			"Wappie Cloud beat within the last 120 seconds: stop wappie-billing first",
+			"a wappie-cloud command delivered again is still open: let Wappie Cloud answer it first",
+			"a migration after 0055 is applied; run its down-step first",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0055's down-step no longer says %q", msg)
+			}
+			says("deployment.md", msg)
+		}
+		notice := "dropping % installations sections, % Wappie Cloud documents, % claims"
+		if !strings.Contains(sql, notice) {
+			t.Errorf("0055's down-step no longer says %q", notice)
+		}
+		says("deployment.md", strings.ReplaceAll(notice, "%", "N"))
+		says("deployment.md", "`migration55_sha256`")
+		says("deployment.md", "`0055_contract_cloud.sql`")
+		says("deployment.md", "whatserverd contract cloud off --platform-told")
+		if !strings.Contains(sql, "It runs first: 0055 down, then 0054 down") {
+			t.Error("0055's header no longer says it comes down before 0054")
+		}
+		says("deployment.md", "It comes before 0054's down-step, whose guard refuses while 55 is applied")
+		says("contract.md", "[Rolling back below 0055](deployment.md#rolling-back-below-0055)")
+		// The switch's refusal, as contract.md quotes its exit.
+		codeSays("contract cloud: the platform reads the installations section's accepts as what Wappie runs")
+		says("contract.md", fmt.Sprintf("Both ways need `--platform-told` (exit `%d` without it, nothing changed)", exitTellPlatform))
+		if store.CloudOff != "off" || store.CloudOn != "on" {
+			t.Errorf("the Cloud modes are %q and %q", store.CloudOff, store.CloudOn)
+		}
+	})
+
+	t.Run("the 0056 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0056_contract_assistants.sql")
+		for _, msg := range []string{
+			"the assistants switch is on: run whatserverd contract assistants off first",
+			"an ai.* or mcp.* command delivered again is still open: let the leader answer it first",
+			"a migration after 0056 is applied; run its down-step first",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0056's down-step no longer says %q", msg)
+			}
+			says("deployment.md", msg)
+		}
+		notice := "dropping % integrations sections, % mcp sections"
+		if !strings.Contains(sql, notice) {
+			t.Errorf("0056's down-step no longer says %q", notice)
+		}
+		says("deployment.md", strings.ReplaceAll(notice, "%", "N"))
+		says("deployment.md", "`migration56_sha256`")
+		says("deployment.md", "`0056_contract_assistants.sql`")
+		says("deployment.md", "whatserverd contract assistants off --platform-told")
+		if !strings.Contains(sql, "It runs first: 0056 down, then 0055 down") {
+			t.Error("0056's header no longer says it comes down before 0055")
+		}
+		says("deployment.md", "It comes before 0055's down-step, whose guard refuses while 56 is applied")
+		says("deployment.md", "[Rolling back below 0056](#rolling-back-below-0056)")
+		says("contract.md", "[Rolling back below 0056](deployment.md#rolling-back-below-0056)")
+		// The switch's refusal, as contract.md quotes it with its exit.
+		codeSays("contract assistants: the platform reads the integrations and mcp sections' accepts as what Wappie runs")
+		says("contract.md", "`contract assistants: the platform reads the integrations and mcp sections' accepts as what Wappie runs`, "+
+			fmt.Sprintf("exit `%d` without it, nothing changed", exitTellPlatform))
+		if store.AssistantsOff != "off" || store.AssistantsOn != "on" {
+			t.Errorf("the assistants switch's values are %q and %q", store.AssistantsOff, store.AssistantsOn)
+		}
+		// The tags 0056's triggers send are the ones the leader takes.
+		for _, tag := range []string{"'ai:'", "'mcp:'", "'ai+:'", "'mcp+:'"} {
+			if !strings.Contains(sql, tag) {
+				t.Errorf("0056 no longer sends the tag %s", tag)
+			}
+		}
+	})
+
+	t.Run("the 0057 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0057_contract_enforce.sql")
+		for _, msg := range []string{
+			"a migration after 0057 is applied; run its down-step first",
+			"the contract is at enforce: run whatserverd contract mode observe first",
+			"a removal is held: release or lift every hold first (whatserverd contract holds)",
+			"an account is suspended by a document: lift it or mark it as the operator''s first",
+			"a team is suspended by a document: lift it or mark it as the operator''s first",
+			"a confirmed closing is under way: finish or cancel it first",
+			"a command is between its judgement and its finish: let the leader answer it first",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0057's down-step no longer says %q", msg)
+			}
+			says("deployment.md", strings.ReplaceAll(msg, "''", "'"))
+		}
+		notice := "dropping % closed holds, % closing records, % kept services, % service inviters, % operator acts, " +
+			"% person notices, % app notices, % transfer records with no actor; % numbers paused for no reader become a person''s pause"
+		if !strings.Contains(sql, notice) {
+			t.Errorf("0057's down-step no longer says %q", notice)
+		}
+		says("deployment.md", strings.ReplaceAll(strings.ReplaceAll(notice, "%", "N"), "''", "'"))
+		says("deployment.md", "`migration57_sha256`")
+		says("deployment.md", "`0057_contract_enforce.sql`")
+		if !strings.Contains(sql, "It runs first: 0057 down, then 0056 down") {
+			t.Error("0057's header no longer says it comes down before 0056")
+		}
+		says("deployment.md", "It comes before 0056's down-step, whose guard refuses while 57 is applied")
+		says("deployment.md", "[Rolling back below 0057](#rolling-back-below-0057)")
+		says("contract.md", "[Rolling back below 0057](deployment.md#rolling-back-below-0057)")
+	})
+
+	t.Run("the 0058 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0058_recovery_notice.sql")
+		for _, msg := range []string{
+			"a migration after 0058 is applied; run its down-step first",
+			"the recovery notice is on: run whatserverd contract recovery-notice off first",
+			"dropping the mark of % documents not yet sent again without the recovery notice",
+		} {
+			if !strings.Contains(sql, msg) {
+				t.Errorf("0058's down-step no longer says %q", msg)
+			}
+			says("deployment.md", strings.ReplaceAll(msg, "%", "N"))
+		}
+		if !strings.Contains(sql, "It runs first: 0058 down, then 0057 down") {
+			t.Error("0058's header no longer says it comes down before 0057")
+		}
+		says("deployment.md", "`migration58_sha256`")
+		says("deployment.md", "`0058_recovery_notice.sql`")
+		says("deployment.md", "It comes before 0057's down-step, whose guard refuses while 58 is applied")
+		says("deployment.md", "[Rolling back below 0058](#rolling-back-below-0058)")
+		// The commands that clear what 0057's down-step refuses for need 58.
+		if !strings.Contains(sql, "So to go below 57 too, clear before this one everything") {
+			t.Error("0058's header no longer says to clear what stops 0057's down-step first")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0058"); !strings.Contains(section, "So do step 1 before any down-step, 0060's and 0059's included") ||
+			!strings.Contains(section, "first clear then, with the newest migration still applied, everything") ||
+			!strings.Contains(section, "run `whatserverd tenants` of this release, which applies again every migration taken down and changes nothing else") {
+			t.Error("the way back below 0058 no longer says what to clear first, or the way out")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0057"); !strings.Contains(section, "Before the first down-step (0060's, 0059's or 0058's, the newest applied), since no `contract` command works after it") {
+			t.Error("the way back below 0057 no longer says that its commands come before the first down-step")
+		}
+		says("contract.md", "[Rolling back below 0058](deployment.md#rolling-back-below-0058)")
+	})
+
+	t.Run("the 0059 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0059_identity_trims.sql")
+		const msg = "a migration after 0059 is applied; run its down-step first"
+		if !strings.Contains(sql, msg) {
+			t.Errorf("0059's down-step no longer says %q", msg)
+		}
+		says("deployment.md", msg)
+		if !strings.Contains(sql, "It runs first: 0059 down, then 0058 down") {
+			t.Error("0059's header no longer says it comes down before 0058")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0059"); !strings.Contains(section, "It comes before 0058's down-step, whose guard refuses while 59 is applied") ||
+			!strings.Contains(section, "first clear, before any down-step (with 0060 still applied, where it is), everything 0058's and 0057's down-steps refuse for") {
+			t.Error("the way back below 0059 no longer says what comes after it, or what to clear before")
+		}
+		says("deployment.md", "`migration59_sha256`")
+		says("deployment.md", "`0059_identity_trims.sql`")
+		says("deployment.md", "[Rolling back below 0059](#rolling-back-below-0059)")
+		says("platform-sign-in.md", "[Rolling back below 0059](deployment.md#rolling-back-below-0059)")
+	})
+
+	t.Run("the 0060 down-step", func(t *testing.T) {
+		sql := docText(t, "../../internal/migrate/sql/0060_no_place.sql")
+		const msg = "a migration after 0060 is applied; run its down-step first"
+		if !strings.Contains(sql, msg) || !strings.Contains(sql, "numbers waiting for a place become a person''s pause") {
+			t.Errorf("0060's down-step no longer says %q, or how many numbers it changes", msg)
+		}
+		says("deployment.md", msg)
+		says("deployment.md", "numbers waiting for a place become a person's pause")
+		if !strings.Contains(sql, "It runs first: 0060 down, then 0059 down") {
+			t.Error("0060's header no longer says it comes down before 0059")
+		}
+		if !strings.Contains(sql, "So to go below 58 too, clear -- before this one everything 0058's and 0057's down-steps refuse for") {
+			t.Error("0060's header no longer says to clear what stops 0058's and 0057's down-steps first")
+		}
+		if section := docSection(t, "../../docs/deployment.md", "### Rolling back below 0060"); !strings.Contains(section, "It comes before 0059's down-step, whose guard refuses while 60 is applied") ||
+			!strings.Contains(section, "`contract` commands refuse a schema at 59") ||
+			!strings.Contains(section, "first clear, with 0060 still applied, everything 0058's and 0057's down-steps refuse for") {
+			t.Error("the way back below 0060 no longer says what comes after it, or what to clear before")
+		}
+		says("deployment.md", "`migration60_sha256`")
+		says("deployment.md", "`0060_no_place.sql`")
+		says("deployment.md", "[Rolling back below 0060](#rolling-back-below-0060)")
+		says("contract.md", "#### A number that waits for a place")
+		says("contract.md", "[waiting](devices.md#a-number-that-waits-for-a-place)")
+	})
+
+	t.Run("the recovery notice", func(t *testing.T) {
+		for _, line := range []string{"done: the platform holds no document with the notice",
+			"not yet: the platform must not go back below its release that reads the notice",
+			"documents the platform may hold with the notice: "} {
+			if !strings.Contains(docText(t, "contract_recovery_notice.go"), line) {
+				t.Errorf("contract recovery-notice no longer says %q", line)
+			}
+			says("contract.md", line)
+		}
+		says("contract.md", "whatserverd contract recovery-notice on|off [-all]|status|closed -sub S")
+		says("contract.md", "do not trust `done` until `off -all` was run")
+		says("contract.md", "[Restoring with the contract](deployment.md#restoring-with-the-contract)")
+		says("deployment.md", "before the server starts: 1. `whatserverd contract recovery-notice off -all`")
+		says("deployment.md", "Turn it on again only if it was on before the restore and the platform's release still reads the notice")
+	})
+
 	t.Run("the event example", func(t *testing.T) {
 		golden, err := os.ReadFile("../../internal/membership/testdata/events/deleted.json")
 		if err != nil {
@@ -880,53 +1403,78 @@ func TestContractDocsMatchTheCode(t *testing.T) {
 	t.Run("timings", func(t *testing.T) {
 		rows := tableRows(t, "../../docs/contract.md", "## Timings")
 		ours := map[string]string{
-			"fresh":                 spoken(store.FreshFor),
-			"backup fresh":          spoken(store.BackupFreshFor),
-			"clock skew":            spoken(store.ContractClockSkew),
-			"orphan":                spoken(membership.OrphanAfter),
-			"heartbeat":             spoken(pg.HoldHeartbeat),
-			"long-poll":             spoken(time.Duration(kc.MaxWait) * time.Second),
-			"call timeout":          spoken(kc.CallTimeout),
-			"feed grace":            spoken(kc.FeedGrace),
-			"snapshot not found":    spoken(store.SnapshotNotFoundFor),
-			"event not found":       spoken(store.ContractEventNotFoundFor),
-			"event expiry":          spoken(store.ContractEventExpiry),
-			"check feed":            spoken(checkFeedRead),
-			"check snapshot":        spoken(checkSnapshot),
-			"check published":       spoken(checkPublished),
-			"check errors":          spoken(checkErrors),
-			"check round":           spoken(checkRound),
-			"check parked":          spoken(checkParked),
-			"check events":          spoken(checkEvents),
-			"section not found":     spoken(store.SectionNotFoundFor),
-			"run backoff":           spoken(store.CommandRunBackoffMin) + " to " + spoken(store.CommandRunBackoffMax),
-			"ledger":                spoken(store.CommandRetention),
-			"check commands":        spoken(checkCommands),
-			"check results":         spoken(checkResults),
-			"check taken":           spoken(checkTaken),
-			"check section":         spoken(checkSection),
-			"person not found":      spoken(store.PersonNotFoundFor),
-			"resume repair":         spoken(store.ResumeRepairAfter),
-			"check person":          spoken(checkPerson),
-			"start bound":           spoken(numberacts.StartBound),
-			"failed start wait":     spoken(numberacts.FailedStartWait),
-			"check token feed":      spoken(checkTokenFeed),
-			"check token published": spoken(checkTokenPublished),
-			"check token held":      spoken(checkTokenHeld),
-			"check acks":            spoken(checkAcks),
-			"check usage":           spoken(checkUsage),
-			"check token commit":    spoken(checkTokenCommit),
-			"stop record lock":      spoken(tokenStopLockWait),
+			"fresh":                   spoken(store.FreshFor),
+			"backup fresh":            spoken(store.BackupFreshFor),
+			"clock skew":              spoken(store.ContractClockSkew),
+			"orphan":                  spoken(membership.OrphanAfter),
+			"heartbeat":               spoken(pg.HoldHeartbeat),
+			"long-poll":               spoken(time.Duration(kc.MaxWait) * time.Second),
+			"call timeout":            spoken(kc.CallTimeout),
+			"feed grace":              spoken(kc.FeedGrace),
+			"snapshot not found":      spoken(store.SnapshotNotFoundFor),
+			"event not found":         spoken(store.ContractEventNotFoundFor),
+			"event expiry":            spoken(store.ContractEventExpiry),
+			"check feed":              spoken(checkFeedRead),
+			"check snapshot":          spoken(checkSnapshot),
+			"check published":         spoken(checkPublished),
+			"check errors":            spoken(checkErrors),
+			"check round":             spoken(checkRound),
+			"check parked":            spoken(checkParked),
+			"check events":            spoken(checkEvents),
+			"section not found":       spoken(store.SectionNotFoundFor),
+			"run backoff":             spoken(store.CommandRunBackoffMin) + " to " + spoken(store.CommandRunBackoffMax),
+			"ledger":                  spoken(store.CommandRetention),
+			"check apply":             spoken(checkApply),
+			"closing late":            spoken(closingalert.UnfinishedAfter),
+			"check closing":           spoken(checkClosing),
+			"check cancelled":         spoken(checkCancelled),
+			"check forgotten":         spoken(checkForgotten),
+			"check commands":          spoken(checkCommands),
+			"check results":           spoken(checkResults),
+			"check taken":             spoken(checkTaken),
+			"check section":           spoken(checkSection),
+			"person not found":        spoken(store.PersonNotFoundFor),
+			"resume repair":           spoken(store.ResumeRepairAfter),
+			"check person":            spoken(checkPerson),
+			"start bound":             spoken(numberacts.StartBound),
+			"failed start wait":       spoken(numberacts.FailedStartWait),
+			"check entitlements feed": spoken(checkEntSilent),
+			"check acknowledgement":   spoken(checkEntAck),
+			"check GET":               spoken(checkEntGet),
+			"check freshness":         spoken(checkEntFresh),
+			"check usage":             spoken(checkUsage),
+			"usage kept":              spoken(store.UsageKeep),
+			"cloud fresh":             spoken(store.CloudFreshFor),
+			"check cloud again":       spoken(store.CloudAgainCheck),
+			"check assistants again":  spoken(store.AssistantsAgainCheck),
+			"integrations ended":      spoken(store.IntegrationsEndedFor),
+			"connections ended":       spoken(store.MCPEndedFor),
+			"activity window":         spoken(store.MCPActivityFor),
+			"check token feed":        spoken(checkTokenFeed),
+			"check token published":   spoken(checkTokenPublished),
+			"check token held":        spoken(checkTokenHeld),
+			"check token acks":        spoken(checkTokenAcks),
+			"check token usage":       spoken(checkTokenUsage),
+			"check token commit":      spoken(checkTokenCommit),
+			"stop record lock":        spoken(tokenStopLockWait),
 		}
 		// The rows the membership package checks (TestContractTimingsMatchTheDocs,
 		// which lists these as checked here), and wsapi's and mcpauth's.
-		elsewhere := []string{"call bound", "mode cache", "pace", "sweep", "round", "leader retry", "peer checks",
+		elsewhere := []string{"call bound", "mode cache", "stale retry", "shared GET", "pace", "sweep", "round", "leader retry", "apply every", "apply late", "orphan sweep", "peer checks",
+			"closings every", "closing ask", "closing step ask", "closing ask backoff", "closing end", "closing files",
 			"feed backoff", "feed silent", "warn", "round failing", "debounce", "snapshot", "snapshot backoff", "labels",
 			"event backoff", "event scan", "load retry", "load retry for", "load retry late", "hot path", "hot path bound",
 			"command long-poll", "command backoff", "reset floor", "section debounce", "connection debounce", "section",
 			"section backoff", "pairing look", "results backoff", "settings idle", "ledger trim", "behind retry",
-			"token long-poll", "token backoff", "token stale start", "token commit", "judge", "ack spacing", "ack every", "ack backoff",
-			"usage", "lookup", "lookup retry", "lookup backoff"}
+			"relink window", "relink session", "QR ahead", "pairing hold",
+			"entitlements long-poll", "entitlements backoff", "entitlements silent", "ack every", "ack at least", "ack failing",
+			"GET backoff", "GET pace", "timeline look", "cap look", "entitlements idle",
+			"usage look", "usage floor", "usage coalesce", "usage backoff", "usage invalid", "usage crossing", "usage after",
+			"trial retry", "trial poll", "trial error", "catch-up daily", "catch-up pace", "link GET wait", "move check", "link fresh",
+			"cloud look", "cloud wait",
+			"token long-poll", "token backoff", "token stale start", "token commit", "judge", "token ack spacing", "token ack every", "token ack backoff",
+			"token usage", "lookup", "lookup retry", "lookup backoff"}
+
 		for name, want := range ours {
 			if got := rows[name]; len(got) == 0 || got[0] != want {
 				t.Errorf("docs/contract.md's timing %q is %q, the code's is %q", name, got, want)
@@ -1136,7 +1684,7 @@ var wappieKinds = map[string]string{
 	"OpMCPSwitchOff": kc.OpMCPSwitchOff, "OpMCPLegacyTokenRevoke": kc.OpMCPLegacyTokenRevoke,
 	"OpInstallationAdd": kc.OpInstallationAdd, "OpInstallationRename": kc.OpInstallationRename,
 	"OpLicenceRelease": kc.OpLicenceRelease, "OpPersonSignOutEverywhere": kc.OpPersonSignOutEverywhere,
-	"OpPersonNoticesDismiss": kc.OpPersonNoticesDismiss,
+	"OpPersonNoticesDismiss": kc.OpPersonNoticesDismiss, "OpItemRelink": kc.OpItemRelink,
 }
 
 // TestWappieKindsAreTheKits holds wappieKinds to the kit's list, so a kind

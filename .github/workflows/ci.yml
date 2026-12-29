@@ -5,7 +5,7 @@ on:
   pull_request:
 
 env:
-  GO_VERSION: "1.26.11"
+  GO_VERSION: "1.26.12"
 
 jobs:
   test:
@@ -46,9 +46,8 @@ jobs:
           # Turns "no database, skipping" into a failure. Without this the
           # isolation and migration tests could silently stop running.
           WS_TEST_POSTGRES_REQUIRED: "1"
-        # internal/store alone runs about 5 to 7 minutes under -race with
-        # coverage on a CI runner, near go test's default 10-minute limit.
-        run: go test -race -timeout=30m -coverprofile=coverage.out ./...
+        # internal/store has its own job below: it is as long as all the rest.
+        run: go test -race -timeout=30m -coverprofile=coverage.out $(go list ./... | grep -vx whatserver2/internal/store)
 
       # The MCP and AI consent tests again with Wappie's own keys retired
       # (step 7): the narrowed apikeys.create and the setup key's gate hold
@@ -88,6 +87,53 @@ jobs:
 
       - name: Fuzz smoke
         run: make fuzz
+
+  # internal/store's tests, one part of three on each runner. A part is every
+  # third name of the package's own list, so a new test is always in one.
+  store:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: {part: [0, 1, 2]}
+    services:
+      postgres:
+        # uuidv7() and the RLS behaviour this schema relies on need 18.
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: "${{ env.GO_VERSION }}", cache: true}
+
+      # A non-superuser, non-BYPASSRLS role. Superusers ignore row-level
+      # security, so running the isolation tests as one would make them pass no
+      # matter how broken the policies were.
+      - name: Create the application role and database
+        env: {PGPASSWORD: postgres}
+        run: |
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE whatserver2_app LOGIN PASSWORD 'dev' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;"
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE DATABASE whatserver2_test OWNER whatserver2_app;"
+
+      - name: Tests
+        env:
+          WS_TEST_POSTGRES_DSN: postgres://whatserver2_app:dev@localhost:5432/whatserver2_test?sslmode=disable
+          WS_TEST_POSTGRES_REQUIRED: "1"
+        run: |
+          set -o pipefail
+          go test -race -list . ./internal/store | grep -E '^(Test|Example|Fuzz)' > names
+          awk -v part=${{ matrix.part }} 'NR % 3 == part' names > mine
+          echo "$(wc -l < mine) of $(wc -l < names) tests"
+          [ -s mine ]
+          go test -race -timeout=30m -run "^($(paste -sd'|' mine))\$" ./internal/store
 
   lint:
     runs-on: ubuntu-latest
@@ -150,21 +196,23 @@ jobs:
       - run: npm pack --dry-run
         working-directory: packages/client
       # The attested reader's image measures packages/client's build into
-      # PCR0: what it keeps of the client must equal release A's (c9ec561),
-      # or the change needs a reader release. Type-only edits pass. c9ec561
-      # is the gate's fixed point, not the pilot's image: reader 0.6.0 was
-      # built from 2b540ba, whose client differs.
-      - name: The reader's measured client is release A's
+      # PCR0: what it keeps of the client must equal 09bd4a3's, the kit
+      # v0.12.0 bump for the reader release after 0.6.1, or the change needs
+      # a reader release. Type-only edits pass. Reader 0.6.1 (a9b06bc)
+      # measures release A's client (c9ec561), on kit v0.3.0.
+      - name: The reader's measured client is the kit v0.12.0 bump's
         run: |
-          git fetch --no-tags --depth=1 origin c9ec561ca2cc669cdec12d5d90523269c3c2396a
-          scripts/check-client-dist.sh c9ec561ca2cc669cdec12d5d90523269c3c2396a
+          git fetch --no-tags --depth=1 origin 09bd4a345b6bc8092c86b03c7df274349c1e7418
+          scripts/check-client-dist.sh 09bd4a345b6bc8092c86b03c7df274349c1e7418
       # The image also measures packages/mcp and packages/mcp-http whole
-      # (src/ and test/ pruned), the attachment workers, nsm-attest and
-      # media-jail. They must equal f7babbe's, main when this check began.
+      # (src/ and test/ pruned), the attachment workers, nsm-attest with
+      # nsm-timefeed, media-jail and chrony. They must equal 09bd4a3's, which
+      # differs from reader 0.6.1's release commit (a9b06bc) only in the mcp
+      # and mcp-http locks' kit URL.
       - name: The reader's other measured inputs are unchanged
         run: |
-          git fetch --no-tags --depth=1 origin f7babbeeb0a386981eee8d1cee5c2dd071a9d2df
-          scripts/check-reader-inputs.sh f7babbeeb0a386981eee8d1cee5c2dd071a9d2df
+          git fetch --no-tags --depth=1 origin 09bd4a345b6bc8092c86b03c7df274349c1e7418
+          scripts/check-reader-inputs.sh 09bd4a345b6bc8092c86b03c7df274349c1e7418
       - run: npm ci && npm test
         working-directory: packages/cli
       - run: npm ci && npm test && npm pack --dry-run
@@ -233,12 +281,15 @@ jobs:
       - name: Deploy scripts parse
         run: |
           for f in deploy/enclave/*.sh; do bash -n "$f"; done
-          shellcheck deploy/enclave/*.sh deploy/enclave/probe/*.sh deploy/enclave/jailcheck/*.sh
+          for f in deploy/enclave/chrony/test-chrony.sh deploy/enclave/chrony/wappie-clock-start; do sh -n "$f"; done
+          shellcheck deploy/enclave/*.sh deploy/enclave/probe/*.sh deploy/enclave/jailcheck/*.sh deploy/enclave/clockprobe/*.sh \
+            deploy/enclave/chrony/test-chrony.sh deploy/enclave/chrony/wappie-clock-start
           python3 -m py_compile deploy/enclave/kms/render.py
           python3 -m unittest discover -s deploy/enclave -p 'test_*.py'
           python3 -m unittest discover -s deploy/enclave/kms -p 'test_*.py'
           python3 -m unittest discover -s deploy/enclave/probe -p 'test_*.py'
           node --check deploy/enclave/probe/probe-report.mjs
+          for f in deploy/enclave/clockprobe/*.mjs; do node --check "$f"; done
           for f in deploy/enclave/jailcheck/*.mjs; do node --check "$f"; done
           for t in deploy/enclave/kms/*.template.json; do
             python3 deploy/enclave/kms/render.py "$t" --role-arn arn:aws:iam::123456789012:role/ci \
@@ -254,7 +305,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make media-jail-check
+      - run: make nsm-attest-check
       - run: make enclave-image ENCLAVE_TAG=wappie-reader:ci
+      # The clock: the sign of nsm-timefeed's samples, and chronyd's step,
+      # maxchange exits and boot gate, with the image's own chronyd and
+      # configuration (deploy/enclave/chrony/test-chrony.sh).
+      - run: make chrony-check ENCLAVE_TAG=wappie-reader:ci
+      # The clock probe (never released) still builds on this image and its
+      # unit tests pass; its scenarios run only in an enclave.
+      - run: make clockprobe-check ENCLAVE_TAG=wappie-reader:ci
       # The jail itself: the escape tests, media-jail's signals and table, and
       # every corpus file through the workers under media-jail, natively and
       # with the 4.14 blob kernel's fallbacks.

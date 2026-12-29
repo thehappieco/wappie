@@ -271,7 +271,7 @@ func TestStatusLinesKeepTheirPrefixes(t *testing.T) {
 	loaded := membership.Loaded{PID: 7, LoadedAt: now.Add(-time.Hour), Reloads: 1, Current: "0123456789ab", Other: "none", Error: "none"}
 	files := sealed{present: true, state: "steady", current: "0123456789ab", other: "none"}
 	// The settings part off (step 12a): no line, no finding.
-	settingsOff := settingsRead{status: store.ContractSettingsStatus{Now: now, State: store.ContractSettingsState{Mode: store.SettingsOff}}}
+	settingsOff := statusParts{settings: store.ContractSettingsStatus{Now: now, State: store.ContractSettingsState{Mode: store.SettingsOff}}}
 	want := []string{
 		"mode: observe (since 2026-10-26T12:00:00Z)",
 		"transport: socket",

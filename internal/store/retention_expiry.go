@@ -166,3 +166,114 @@ func ExpireServiceAccounts(ctx context.Context, pool *pgxpool.Pool) (int64, erro
 	}
 	return n, nil
 }
+
+// keptLegacyAccountsSQL is every old local MCP token of workspace $1 that
+// is revoked (legacyTokenSQL, $2 its prefix) and whose standing account is
+// still a service member there: an account mcp.legacy_token_revoke kept
+// (P8), or one Wappie's own key revoke left behind, which nobody can use
+// any more and which sole_key_holders still counts as a backup.
+const keptLegacyAccountsSQL = `SELECT k.id, k.acts_as FROM api_keys k
+	WHERE k.tenant_id = $1 AND k.revoked_at IS NOT NULL AND k.acts_as IS NOT NULL AND ` + legacyTokenSQL + `
+	  AND EXISTS (SELECT 1 FROM workspace_memberships m WHERE m.tenant_id = k.tenant_id AND m.user_id = k.acts_as AND m.role = 'service')
+	ORDER BY k.acts_as, k.id`
+
+// keptLegacy is one revoked old token and the standing account it acts as.
+type keptLegacy struct{ key, account uuid.UUID }
+
+// keptLegacyAccountsTx lists keptLegacyAccountsSQL's accounts, once each
+// (with the first of their keys), and locks their keys when lock: the
+// caller holds the tenants row first, as the act does.
+func keptLegacyAccountsTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID, lock bool) ([]keptLegacy, error) {
+	query := keptLegacyAccountsSQL
+	if lock {
+		query += ` FOR UPDATE OF k`
+	}
+	rows, err := tx.Query(ctx, query, tenant, LegacyTokenPrefix)
+	if err != nil {
+		return nil, err
+	}
+	all, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (keptLegacy, error) {
+		var k keptLegacy
+		err := row.Scan(&k.key, &k.account)
+		return k, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]keptLegacy, 0, len(all))
+	for _, k := range all {
+		if len(out) == 0 || out[len(out)-1].account != k.account {
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
+
+// RemoveKeptLegacyAccounts is the janitor's half of the platform's P8
+// (its second amendment): the standing account of an old local MCP token
+// that was revoked goes as soon as removeLegacyAccountTx lets it (no other
+// live key acts as it, no connection holds it, it is no number's last key
+// holder, and a person holds the key on every number it holds one of at an
+// epoch not retired), with no command: once its key is revoked it leaves
+// the mcp section's legacy_tokens, so the console can never ask again, and
+// until it goes sole_key_holders counts it as a backup that nobody can
+// use. Each workspace with such a key is looked at in its own tenant
+// transaction: only when one is there, under the act's lock order (the
+// tenants row FOR UPDATE, then the keys), and looked at again under it.
+// The triggers make the snapshot and the mcp section due. It reports how
+// many accounts went.
+func RemoveKeptLegacyAccounts(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	// api_keys carries no policy, so one read finds every workspace with a
+	// revoked old token; the rest of the rule is read per workspace.
+	rows, err := pool.Query(ctx, `SELECT DISTINCT tenant_id FROM api_keys
+		WHERE revoked_at IS NOT NULL AND acts_as IS NOT NULL AND starts_with(name, $1::text) AND scope = 'read'
+		  AND devices_restricted AND expires_at IS NULL
+		ORDER BY tenant_id`, LegacyTokenPrefix)
+	if err != nil {
+		return 0, fmt.Errorf("store: remove kept legacy accounts: %w", err)
+	}
+	tenants, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return 0, fmt.Errorf("store: remove kept legacy accounts: %w", err)
+	}
+	var n int64
+	var errs []error
+	for _, tenant := range tenants {
+		var removed int
+		err := pg.InTenantTx(ctx, pool, tenant.String(), func(tx pgx.Tx) error {
+			removed = 0
+			kept, err := keptLegacyAccountsTx(ctx, tx, tenant, false)
+			if err != nil || len(kept) == 0 {
+				return err
+			}
+			switch err := lockWorkspaceAccess(ctx, tx, tenant); {
+			case errors.Is(err, pgx.ErrNoRows):
+				return nil
+			case err != nil:
+				return err
+			}
+			if kept, err = keptLegacyAccountsTx(ctx, tx, tenant, true); err != nil {
+				return err
+			}
+			for _, k := range kept {
+				gone, err := removeLegacyAccountTx(ctx, tx, tenant, k.key, k.account)
+				if err != nil {
+					return err
+				}
+				if gone {
+					removed++
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		n += int64(removed)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return n, fmt.Errorf("store: remove kept legacy accounts: %w", err)
+	}
+	return n, nil
+}

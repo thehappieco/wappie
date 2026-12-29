@@ -13,8 +13,9 @@ import (
 
 // DocOf is the store's form of a document the kit validated (an answer's
 // or a feed page's): its members parsed, and the document itself as JSON,
-// as received (the plan's DB20). It holds no email and no person's name:
-// the document has none (README 6.2).
+// as received (the plan's DB20) but for its address_book, which nothing in
+// Wappie reads yet (DS64). It holds no email and no person's name: the
+// document has none (README 6.2).
 func DocOf(d kc.AccountDoc) (store.ContractDoc, error) {
 	sub, err := uuid.Parse(d.Sub)
 	if err != nil {
@@ -24,6 +25,7 @@ func DocOf(d kc.AccountDoc) (store.ContractDoc, error) {
 	if err != nil {
 		return store.ContractDoc{}, fmt.Errorf("%w: the document's generation", kc.ErrUnverified)
 	}
+	d.AddressBook = nil
 	raw, err := json.Marshal(d)
 	if err != nil {
 		return store.ContractDoc{}, err

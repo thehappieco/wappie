@@ -47,7 +47,11 @@ type console struct {
 
 func newConsole(t *testing.T) *console {
 	t.Helper()
-	pool := pgtest.Fresh(t, migrate.Run)
+	return newConsoleOn(t, pgtest.Fresh(t, migrate.Run), slog.New(slog.DiscardHandler))
+}
+
+func newConsoleOn(t *testing.T, pool *pgxpool.Pool, lg *slog.Logger) *console {
+	t.Helper()
 	ctx := context.Background()
 
 	var tenantID string
@@ -67,7 +71,7 @@ func newConsole(t *testing.T) *console {
 		Keys: keys, Sessions: users, Accounts: users,
 		Devices: devices, Messages: store.NewMessages(pool),
 		Keys2: store.NewKeys(pool),
-		Log:   slog.New(slog.DiscardHandler),
+		Log:   lg,
 	}))
 	t.Cleanup(srv.Close)
 
@@ -132,6 +136,43 @@ func wantError(t *testing.T, f wsapi.Frame, code string) wsapi.Error {
 		t.Fatalf("error code = %q, want %q (%s)", e.Code, code, e.Message)
 	}
 	return e
+}
+
+// What a customer typed as a name stays out of the log: a key goes by its
+// prefix, the account it acts as by its id, and a program by its client id
+// only when that is a short name.
+func TestNoTypedNameIsLogged(t *testing.T) {
+	logged := &lockedBuffer{}
+	c := newConsoleOn(t, pgtest.Fresh(t, migrate.Run), slog.New(slog.NewTextHandler(logged, nil)))
+	service, err := c.users.CreateService(t.Context(), c.tenant, "reception-of-ana", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := c.account(t, "owner@acme.test", "owner")
+	for client, shown := range map[string]bool{
+		"wsctl": true, "erp-2026.12-b": true, "Maria, +55 11 99999-8888": false, "": false, strings.Repeat("a", 41): false,
+		"55-11-99999-8888": false, "11.99999.8888": false, "tel5511999998888": false,
+	} {
+		created := payload[wsapi.APIKeyCreated](t, ask(t, c, wsapi.Hello{Session: token, ClientID: client}, wsapi.TypeKeyCreate,
+			wsapi.APIKeyRequest{Name: "Key of Ana", Scope: "read", ActsAs: service.ID.String()}))
+		var line string
+		for _, l := range strings.Split(logged.String(), "\n") {
+			if strings.Contains(l, "api key issued") && strings.Contains(l, "prefix="+created.Info.Prefix+" ") {
+				line = l
+			}
+		}
+		if !strings.Contains(line, "acts_as="+service.ID.String()) {
+			t.Errorf("the line does not say which account: %q", line)
+		}
+		if strings.Contains(line, "client=") != shown {
+			t.Errorf("client id %q: %q", client, line)
+		}
+	}
+	for _, typed := range []string{"Ana", "reception", "Maria"} {
+		if strings.Contains(logged.String(), typed) {
+			t.Errorf("%q reached the log: %s", typed, logged)
+		}
+	}
 }
 
 func TestAPIKeyCannotMintAPIKeys(t *testing.T) {
@@ -219,6 +260,70 @@ func TestAnAdminMintsAKeyThatWorks(t *testing.T) {
 	if !found {
 		t.Error("the new key is not in the list")
 	}
+}
+
+// A key whose creator left the workspace says so, with their address while
+// it is kept (13 months) and without it afterwards; a member's key and one
+// from the command line say nothing.
+func TestAFormerMembersKeySaysSo(t *testing.T) {
+	c := newConsole(t)
+	ctx := context.Background()
+	token := c.account(t, "owner@acme.test", "owner")
+	admin := c.account(t, "admin@acme.test", "admin")
+	for tok, name := range map[string]string{token: "the owner's", admin: "the admin's"} {
+		if f := ask(t, c, wsapi.Hello{Session: tok}, wsapi.TypeKeyCreate, wsapi.APIKeyRequest{Name: name, Scope: "read"}); f.Type != wsapi.TypeAPIKeyNew {
+			t.Fatalf("frame = %q: %s", f.Type, f.Payload)
+		}
+	}
+	members, err := c.users.List(ctx, c.tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]uuid.UUID{}
+	for _, m := range members {
+		ids[m.Email] = m.ID
+	}
+	if err := c.users.RemoveMember(ctx, c.tenant, ids["owner@acme.test"], ids["admin@acme.test"]); err != nil {
+		t.Fatal(err)
+	}
+	want := func(address string) {
+		t.Helper()
+		f := ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeKeysList, nil)
+		var listed struct {
+			Keys []map[string]any `json:"keys"`
+		}
+		if err := json.Unmarshal(f.Payload, &listed); err != nil || len(listed.Keys) != 3 {
+			t.Fatalf("the list: %s %v", f.Payload, err)
+		}
+		for _, k := range listed.Keys {
+			by, former := k["created_by"], k["created_by_former"]
+			switch k["name"] {
+			case "the owner's":
+				if by != "owner@acme.test" || former != nil {
+					t.Errorf("the owner's key: %v", k)
+				}
+			case "the admin's":
+				if former != true || address != "" && by != address || address == "" && by != nil {
+					t.Errorf("the former member's key: %v", k)
+				}
+			default:
+				if by != nil || former != nil {
+					t.Errorf("the command line's key: %v", k)
+				}
+			}
+		}
+	}
+	want("admin@acme.test")
+	if err := pg.InTenantTx(ctx, c.pool, c.tenant.String(), func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE workspace_member_history SET removed_at = now() - interval '14 months'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DeletionHousekeeping(ctx, c.pool, c.tenant); err != nil {
+		t.Fatal(err)
+	}
+	want("")
 }
 
 func TestAKeyNeedsAName(t *testing.T) {
@@ -597,6 +702,53 @@ func TestDeviceReadersListsTokensApart(t *testing.T) {
 		if s.ID == identity {
 			t.Errorf("device.delete.check lists the token as a service account: %+v", s)
 		}
+	}
+}
+
+// A service account kept only for its keys takes no key and no grant, and
+// loses none, with an answer that says so.
+func TestKeptServiceIsRefusedOnTheSocket(t *testing.T) {
+	c := newConsole(t)
+	token := c.account(t, "owner@acme.test", "owner")
+	reader := c.accountID(t, "reader@acme.test", "member")
+	account, err := c.users.CreateService(t.Context(), c.tenant, "erp-sync", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := account.ID
+	dev := c.deviceWithKey(t, "phone")
+	number := uuid.MustParse(dev)
+	keys := store.NewKeys(c.pool)
+	fingerprint := grantFingerprint(t, keys, c.tenant, number, 1)
+	for _, who := range []uuid.UUID{reader, service} {
+		if err := keys.PutGrant(t.Context(), store.Grant{TenantID: c.tenant, DeviceID: number, UserID: who, Epoch: 1,
+			SealedDSK: []byte("sealed"), Fingerprint: fingerprint}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.pool.Exec(t.Context(), `INSERT INTO contract_kept_services (tenant_id, user_id, sub) VALUES ($1, $2, $3)`,
+		c.tenant, service, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := seal.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	paired := uuid.New()
+	for name, f := range map[string]wsapi.Frame{
+		"a revoke": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeGrantRevoke, wsapi.GrantRevoke{DeviceID: dev, UserID: service.String()}),
+		"a grant": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeGrantAdd, wsapi.GrantRequest{
+			DeviceID: dev, UserID: service.String(), Epoch: 1, SealedDSK: []byte("sealed"), Fingerprint: fingerprint}),
+		"a key": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypeKeyCreate, wsapi.APIKeyRequest{Name: "erp", Scope: "read", ActsAs: service.String()}),
+		"a new number": ask(t, c, wsapi.Hello{Session: token}, wsapi.TypePair, wsapi.PairRequest{Method: "qr", DeviceID: paired.String(),
+			ArchivePublicKey: pub.Bytes(), Grants: []wsapi.KeyGrant{{UserID: service.String(), SealedDSK: []byte("sealed")}}}),
+	} {
+		if e := wantError(t, f, wsapi.ErrCodeConflict); !strings.Contains(e.Message, "kept only for the keys") {
+			t.Errorf("%s: %q", name, e.Message)
+		}
+	}
+	if left, err := c.devices.List(t.Context(), c.tenant.String()); err != nil || len(left) != 1 {
+		t.Errorf("the refused pairing left a number: %d %v", len(left), err)
 	}
 }
 

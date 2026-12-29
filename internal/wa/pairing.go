@@ -81,6 +81,13 @@ type PairOptions struct {
 	// Relink links a number Wappie already holds again, by QR only, and
 	// keeps the link only for the number's own account (relink.go).
 	Relink *Relink
+
+	// OnLinked is told of a new link once WhatsApp completed it, with the
+	// paired session's own identity, before the success event goes; never
+	// for a relink. It must return at once and cannot fail the pairing:
+	// the contract's item.linked, placed_at and link check (E0 slice 19)
+	// run in its own goroutine.
+	OnLinked func(ctx context.Context, linked Identity)
 }
 
 // defaultDisplayName is a combination WhatsApp accepts.
@@ -351,6 +358,16 @@ func (r *Registry) runPairing(ctx context.Context, s *PairSession, p pairRun) {
 					r.finishRelink(ctx, p, final)
 					return
 				}
+				if p.opts.OnLinked != nil {
+					// From the session's own store, as finishRelink takes
+					// it: whatsmeow's QR channel may say success before
+					// PairSuccess persisted the identity.
+					linked := Identity{LID: p.ds.LID}
+					if p.ds.ID != nil {
+						linked.PN = *p.ds.ID
+					}
+					p.opts.OnLinked(ctx, linked)
+				}
 				r.endPairing(p.deviceID, p.dev)
 				emit(PairEvent{Kind: PairEventSuccess})
 				return
@@ -508,7 +525,7 @@ func (r *Registry) adopt(ctx context.Context, tenantID, deviceID string,
 
 	var release func()
 	if r.cfg.Locker != nil {
-		rel, ok, err := r.cfg.Locker.TryLock(ctx, "device:"+deviceID)
+		rel, ok, err := r.cfg.Locker.TryLock(ctx, DeviceLockKey(deviceID))
 		if err != nil {
 			return fail(fmt.Errorf("wa: lock device: %w", err))
 		}
@@ -524,7 +541,7 @@ func (r *Registry) adopt(ctx context.Context, tenantID, deviceID string,
 		Contacts:   contactSourceOf(client),
 		CheckStart: r.cfg.CheckStart,
 		Policy:     policy, Log: r.log, OnStatus: r.cfg.OnStatus,
-		Gated: o.relink,
+		Gated: o.relink, Pairing: o.pairing, Versions: r.cfg.Versions,
 	})
 	if err != nil {
 		if release != nil {

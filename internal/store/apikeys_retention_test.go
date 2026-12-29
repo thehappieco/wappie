@@ -338,7 +338,7 @@ func TestTheKeySweepBesideItsWriters(t *testing.T) {
 	w := newRetireWorld(t)
 	var logs strings.Builder
 	var mu sync.Mutex
-	ctx := obs.WithLogger(context.Background(), slog.New(slog.NewTextHandler(lockedWriter{&mu, &logs}, nil)))
+	ctx := obs.WithLogger(context.Background(), slog.New(slog.NewTextHandler(lockedBuilder{&mu, &logs}, nil)))
 	devices := store.NewDevices(w.pool)
 	for round := range 4 {
 		number := w.number(t, fmt.Sprintf("round %d", round))
@@ -416,13 +416,13 @@ func TestTheKeySweepBesideItsWriters(t *testing.T) {
 	}
 }
 
-// lockedWriter is a writer shared by goroutines.
-type lockedWriter struct {
+// lockedBuilder is a writer shared by goroutines.
+type lockedBuilder struct {
 	mu *sync.Mutex
 	b  *strings.Builder
 }
 
-func (l lockedWriter) Write(p []byte) (int, error) {
+func (l lockedBuilder) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.Write(p)

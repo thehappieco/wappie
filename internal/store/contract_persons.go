@@ -30,7 +30,8 @@ const PersonNotFoundFor = 24 * time.Hour
 // workspace, as the person's document reads it: ids and times, the label
 // and hint the notice stored, and the number's current label and phone
 // number, which the label cutover is judged on (the plan's 2.11). The
-// actor is a sub, never a name.
+// actor is a sub, never a name. One of the person's own account (Recovery)
+// has no workspace and no number.
 type ContractNotice struct {
 	ID               int64
 	Workspace        uuid.UUID
@@ -48,6 +49,8 @@ type ContractNotice struct {
 	// DeviceLabel and DevicePN are the number's now, nil once it is gone
 	// (purged, or moved out of the workspace).
 	DeviceLabel, DevicePN *string
+	// Recovery is a NoticeCredentialsRevoked's, else nil.
+	Recovery *RecoveryNotice
 }
 
 // At is when the notice was last raised.
@@ -71,8 +74,8 @@ type ContractPerson struct {
 	SignedOutEverywhereAt *time.Time
 	// LabelCutoverAt is 0052's migrate time.
 	LabelCutoverAt time.Time
-	// Notices are the unseen ones of the person's platform workspaces,
-	// newest first.
+	// Notices are the unseen ones of the person's platform workspaces, and
+	// of their own account while the switch is on, newest first.
 	Notices []ContractNotice
 }
 
@@ -85,21 +88,31 @@ type ContractPerson struct {
 // quarantine scope open, so a deleted number's notice finds its number),
 // never a local-only workspace's, nor one where their membership is
 // disabled or expired, or the account or the workspace is not active:
-// Wappie's own page shows none of those, since no session reaches it.
+// Wappie's own page shows none of those, since no session reaches it. While
+// the recovery notice's switch is on, those of the person's own account are
+// among them, and the row keeps that seq (recovery_notice_seq); while it is
+// off they are not, and nothing says so.
 func (c *Contract) PersonOf(ctx context.Context, sub uuid.UUID) (ContractPerson, bool, error) {
 	var out ContractPerson
 	var ok bool
 	err := retrySerialization(ctx, func() error {
 		out, ok = ContractPerson{Sub: sub, Notices: []ContractNotice{}}, false
 		return pgx.BeginTxFunc(ctx, c.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
-			var sendable bool
+			var sendable, recovery bool
 			if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT `+personSendableSQL+` FROM contract_accounts a WHERE a.sub = $1), false),
-				(SELECT user_id FROM platform_identities WHERE sub = $1), s.label_cutover_at
-				FROM contract_settings_state s`, sub).Scan(&sendable, &out.User, &out.LabelCutoverAt); err != nil {
+				(SELECT user_id FROM platform_identities WHERE sub = $1), s.label_cutover_at,
+				s.recovery_notice = 'on' FROM contract_settings_state s`, sub).Scan(&sendable, &out.User, &out.LabelCutoverAt, &recovery); err != nil {
 				return err
 			}
 			if !sendable {
 				return nil
+			}
+			if recovery {
+				// Held to the commit, before the person's row: a turn of the
+				// switch waits for this document, or this one runs again.
+				if _, err := tx.Exec(ctx, `SELECT 1 FROM contract_settings_state FOR SHARE`); err != nil {
+					return err
+				}
 			}
 			err := tx.QueryRow(ctx, `WITH now AS (SELECT clock_timestamp() AS t)
 				INSERT INTO contract_persons AS p (sub, seq, sent_seq) SELECT $1, `+clockMillisSQL+`, `+clockMillisSQL+` FROM now
@@ -115,6 +128,16 @@ func (c *Contract) PersonOf(ctx context.Context, sub uuid.UUID) (ContractPerson,
 			ok = true
 			if out.User == nil {
 				return nil
+			}
+			if recovery {
+				if err := recoveryNoticesTx(ctx, tx, *out.User, &out.Notices); err != nil {
+					return err
+				}
+				if len(out.Notices) > 0 {
+					if _, err := tx.Exec(ctx, `UPDATE contract_persons SET recovery_notice_seq = $2 WHERE sub = $1`, sub, out.Seq); err != nil {
+						return err
+					}
+				}
 			}
 			if err := scope(ctx, tx, uuid.Nil, *out.User); err != nil {
 				return err
@@ -297,28 +320,45 @@ func (c *Contract) PersonsOfWorkspace(ctx context.Context, workspace uuid.UUID) 
 
 // PersonSent records the outcome of sub's document sent as seq and
 // measured at measured, by compare-and-set on its sent_seq (an act's seq
-// never moves it), with SnapshotSent's semantics and PersonNotFoundFor.
+// never moves it), with SnapshotSent's semantics and PersonNotFoundFor. An
+// accepted one made without the recovery's notice ends the mark of the last
+// one with it. One with it, refused once the switch is off, is not parked:
+// off made the person due, to be sent again without it.
 func (c *Contract) PersonSent(ctx context.Context, sub uuid.UUID, seq int64, measured time.Time,
 	outcome ContractSnapshotOutcome, class string, times ContractSnapshotTimes) (ContractSnapshotRecord, error) {
 	var rec ContractSnapshotRecord
 	err := pg.InTx(ctx, c.pool, func(tx pgx.Tx) error {
 		rec = ContractSnapshotRecord{}
 		var s sentRow
-		err := tx.QueryRow(ctx, `SELECT due_at, not_found_since, tries, coalesce(error, ''), clock_timestamp()
+		var carried bool
+		err := tx.QueryRow(ctx, `SELECT due_at, not_found_since, tries, coalesce(error, ''), clock_timestamp(),
+				coalesce(recovery_notice_seq = sent_seq, false)
 			FROM contract_persons WHERE sub = $1 AND sent_seq = $2 FOR UPDATE`, sub, seq).
-			Scan(&s.due, &s.notFound, &s.tries, &s.before, &s.now)
+			Scan(&s.due, &s.notFound, &s.tries, &s.before, &s.now, &carried)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
+		// The switch is read under the person's row: an off that comes after
+		// waits for it, and ends the park itself.
+		if outcome == SnapshotRefused && carried {
+			var off bool
+			if err := tx.QueryRow(ctx, `SELECT recovery_notice = 'off' FROM contract_settings_state`).Scan(&off); err != nil {
+				return err
+			}
+			if off {
+				outcome, s.notFound = SnapshotFailed, nil
+			}
+		}
 		var w sentWrite
 		if rec, w, err = s.decide(measured, outcome, class, times, PersonNotFoundFor); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE contract_persons SET ok_at = coalesce($3, ok_at), due_at = $4, tries = $5, error = $6,
-			not_found_since = $7, parked_at = coalesce($8, CASE WHEN $3::timestamptz IS NOT NULL THEN NULL ELSE parked_at END)
+			not_found_since = $7, parked_at = coalesce($8, CASE WHEN $3::timestamptz IS NOT NULL THEN NULL ELSE parked_at END),
+			recovery_notice_seq = CASE WHEN $3::timestamptz IS NOT NULL AND recovery_notice_seq < $2 THEN NULL ELSE recovery_notice_seq END
 			WHERE sub = $1 AND sent_seq = $2`, sub, seq, w.accepted, w.due, rec.Tries, w.class, rec.NotFoundSince, w.parked)
 		return err
 	})

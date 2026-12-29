@@ -105,6 +105,11 @@ type Router struct {
 	// history buffers sync chunks for the background worker. See
 	// handleHistorySync for why they cannot be ingested inline.
 	history chan historyChunk
+
+	// syncs are the passes over a device's groups that are running now
+	// (GroupSync), by device.
+	syncMu sync.Mutex
+	syncs  map[uuid.UUID]*GroupSync
 }
 
 // NewRouter builds a router.
@@ -124,6 +129,7 @@ func NewRouter(cfg RouterConfig) (*Router, error) {
 		cfg: cfg, log: cfg.Log,
 		pipelines: map[uuid.UUID]*Pipeline{},
 		history:   make(chan historyChunk, historyQueueDepth),
+		syncs:     map[uuid.UUID]*GroupSync{},
 	}, nil
 }
 

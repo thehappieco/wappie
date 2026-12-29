@@ -28,8 +28,12 @@ type Config struct {
 	// CallsEnabled attaches the native WhatsApp calling adapter to each device.
 	CallsEnabled bool
 	// WADeviceName identifies new links in the phone's Linked devices list.
-	// One installation uses one name; changing it requires a server restart.
+	// It is always wappie; the setting remains so old files keep loading.
 	WADeviceName string
+	// WADeviceNameObsolete holds a retired WS_WA_DEVICE_NAME value (whappie or
+	// whappie cloud) that Load accepted and replaced with wappie, so the server
+	// can say once at start that the setting can be removed. Empty otherwise.
+	WADeviceNameObsolete string
 	// MetricsAddr serves /metrics, /healthz and /readyz on a listener of
 	// their own when set, so the public port carries only what clients need
 	// and the probes stay on the private network. Empty keeps them on
@@ -69,7 +73,17 @@ type Config struct {
 	// (decision 0040), off unless WS_CONTRACT_SOCKET (or, in development,
 	// WS_CONTRACT_ADDR) is set.
 	Contract Contract
+	// NumberOfflineAlertAfter is how long a number this server should keep
+	// connected stays not online before the operator is mailed
+	// (WS_NUMBER_OFFLINE_ALERT_AFTER, whole minutes from 5m to 24h; 30m by
+	// default). The mail needs WS_SECURITY_ALERT_EMAIL, a mail server and
+	// the deletion ledger's directory, as the reader clock alerts do.
+	NumberOfflineAlertAfter time.Duration
 }
+
+// DefaultNumberOfflineAlertAfter is NumberOfflineAlertAfter unless
+// WS_NUMBER_OFFLINE_ALERT_AFTER says otherwise.
+const DefaultNumberOfflineAlertAfter = 30 * time.Minute
 
 // Deletion holds the deletion ledger's path and the purge's valve.
 type Deletion struct {
@@ -83,6 +97,10 @@ type Deletion struct {
 	// due. It is never a way to keep a number past its 30 days.
 	PurgeHold bool
 }
+
+// WALinkedDeviceName is the one name new WhatsApp links show on the phone
+// (WS_WA_DEVICE_NAME). The wa package registers the same name.
+const WALinkedDeviceName = "wappie"
 
 // DefaultDeletionLedger is the ledger's path unless WS_DELETION_LEDGER says
 // otherwise: the API unit's state directory.
@@ -161,7 +179,7 @@ type Log struct {
 	Format string // json | text
 	// Wire includes whatsmeow's own debug output, which is every protocol
 	// node in both directions — message bodies in the clear. Development
-	// only; Load refuses it in prod, because a log level is a knob somebody
+	// only; Load refuses it unless WS_ENV=dev is set: a log level is a knob somebody
 	// turns during an incident and this one would put everybody's messages
 	// into whatever collects the logs.
 	Wire bool
@@ -182,7 +200,7 @@ func Load() (Config, error) {
 
 	cfg := Config{
 		CallsEnabled:   boolean("WS_CALLS_ENABLED", true, &errs),
-		WADeviceName:   strings.TrimSpace(str("WS_WA_DEVICE_NAME", "whappie")),
+		WADeviceName:   strings.TrimSpace(str("WS_WA_DEVICE_NAME", WALinkedDeviceName)),
 		Signup:         loadSignup(&errs),
 		LoginDecoyKey:  hexKey("WS_LOGIN_DECOY_KEY_HEX", &errs),
 		MCP:            loadMCP(&errs),
@@ -221,9 +239,13 @@ func Load() (Config, error) {
 			Format: strings.ToLower(str("WS_LOG_FORMAT", defaultLogFormat(env))),
 			Wire:   boolean("WS_LOG_WIRE", false, &errs),
 		},
-		Deletion:        Deletion{Ledger: strings.TrimSpace(str("WS_DELETION_LEDGER", DefaultDeletionLedger))},
-		TokenStopRecord: strings.TrimSpace(str("WS_TOKEN_STOP_RECORD", DefaultTokenStopRecord)),
-		Contract:        loadContract(),
+		Deletion:                Deletion{Ledger: strings.TrimSpace(str("WS_DELETION_LEDGER", DefaultDeletionLedger))},
+		TokenStopRecord:         strings.TrimSpace(str("WS_TOKEN_STOP_RECORD", DefaultTokenStopRecord)),
+		Contract:                loadContract(),
+		NumberOfflineAlertAfter: dur("WS_NUMBER_OFFLINE_ALERT_AFTER", DefaultNumberOfflineAlertAfter, &errs),
+	}
+	if a := cfg.NumberOfflineAlertAfter; a < 5*time.Minute || a > 24*time.Hour || a%time.Minute != 0 {
+		bad("WS_NUMBER_OFFLINE_ALERT_AFTER: want whole minutes from 5m to 24h, got %v", a)
 	}
 	switch purge := strings.ToLower(strings.TrimSpace(str("WS_DELETED_NUMBER_PURGE", "on"))); purge {
 	case "on":
@@ -232,8 +254,14 @@ func Load() (Config, error) {
 	default:
 		bad("WS_DELETED_NUMBER_PURGE: want on or hold, got %q", purge)
 	}
-	if cfg.WADeviceName != "whappie" && cfg.WADeviceName != "whappie cloud" {
-		bad("WS_WA_DEVICE_NAME: want whappie or whappie cloud, got %q", cfg.WADeviceName)
+	switch cfg.WADeviceName {
+	case WALinkedDeviceName:
+	case "whappie", "whappie cloud":
+		// The retired spellings, one of them still in deployed runtime files.
+		// A config failure would stop the next release from starting there.
+		cfg.WADeviceNameObsolete, cfg.WADeviceName = cfg.WADeviceName, WALinkedDeviceName
+	default:
+		bad("WS_WA_DEVICE_NAME: want %s (or leave it unset), got %q", WALinkedDeviceName, cfg.WADeviceName)
 	}
 	for _, origin := range strings.Split(os.Getenv("WS_PASSKEY_ORIGINS"), ",") {
 		if origin = strings.TrimSpace(origin); origin != "" {
@@ -272,7 +300,8 @@ func Load() (Config, error) {
 	if cfg.Postgres.DSN == "" {
 		bad("WS_POSTGRES_DSN is required")
 	} else if _, err := url.Parse(cfg.Postgres.DSN); err != nil {
-		bad("WS_POSTGRES_DSN is not a valid URL: %v", err)
+		// Not the reason: url.Parse quotes the whole of it, password and all.
+		bad("WS_POSTGRES_DSN is not a valid URL (a password's special characters must be percent-encoded)")
 	}
 	// Object storage is not required yet: media lands in phase 4 and nothing
 	// reads this until then. Demanding credentials for an unimplemented
@@ -301,6 +330,13 @@ func Load() (Config, error) {
 		bad("WS_LOG_FORMAT: want json|text, got %q", cfg.Log.Format)
 	}
 
+	// WS_ENV itself, not env: unset it means dev, and a server that nobody
+	// configured is not one somebody develops on.
+	if cfg.Log.Wire && os.Getenv("WS_ENV") != string(EnvDev) {
+		bad("WS_LOG_WIRE: the WhatsApp wire log carries message plaintext " +
+			"and is allowed only with WS_ENV=dev set")
+	}
+
 	// Production-only guards. These are the settings that are harmless in dev
 	// and dangerous in prod, so they are checked rather than merely defaulted.
 	if env.IsProd() {
@@ -309,10 +345,6 @@ func Load() (Config, error) {
 		}
 		if strings.Contains(cfg.Postgres.DSN, "sslmode=disable") {
 			bad("WS_POSTGRES_DSN: sslmode=disable is not allowed in prod")
-		}
-		if cfg.Log.Wire {
-			bad("WS_LOG_WIRE: the WhatsApp wire log carries message plaintext " +
-				"and is not allowed in prod")
 		}
 		if len(cfg.LoginDecoyKey) == 0 {
 			bad("WS_LOGIN_DECOY_KEY_HEX is required in prod: without it the sign-in " +
@@ -337,8 +369,19 @@ func defaultLogFormat(e Env) string {
 // RedactedDSN returns the Postgres DSN with the password replaced, for logs.
 func (p Postgres) RedactedDSN() string {
 	u, err := url.Parse(p.DSN)
+	if err != nil || u.Scheme == "" || u.Opaque != "" {
+		// Without a scheme it is the "host=… password=…" form.
+		return "<unparseable>"
+	}
+	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
 		return "<unparseable>"
+	}
+	for name := range q {
+		if strings.Contains(strings.ToLower(name), "password") {
+			q.Set(name, "xxxxx")
+			u.RawQuery = q.Encode()
+		}
 	}
 	if u.User != nil {
 		if _, hasPassword := u.User.Password(); hasPassword {

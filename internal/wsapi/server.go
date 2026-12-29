@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -109,6 +110,10 @@ type Config struct {
 	// exporter's to report, and the janitor exports again within the hour.
 	// Called after each such commit, before its reply. Nil exports nothing.
 	ExportLedger func(ctx context.Context, tenant uuid.UUID)
+	// Links is the contract's link hooks (internal/membership; E0 slice
+	// 19): a new pairing's item.linked, placed_at and link check, and a
+	// move's check before its transaction. Nil records and checks nothing.
+	Links LinkHooks
 	// Membership is the contract's freshness hook (internal/membership;
 	// README 7.1, the plan's 4.12): every act it gates asks it before the
 	// act's store transaction, and a person's sends and group
@@ -127,6 +132,14 @@ type Config struct {
 	// Members in a serving process. Nil asks nothing, so a grant then needs
 	// a GET made in the last minute.
 	TokenRecords TokenRecords
+	// Relinks are the process's console relinks (item.relink): a
+	// deletion and a transfer of the number cancel its relink too, which
+	// then ends state_changed. Nil cancels none.
+	Relinks *relink.Running
+	// Maintenance is a maintenance start's socket: people only, its reads
+	// and the declared change's writes (maintenance.go). Nil is a normal
+	// start.
+	Maintenance *Maintenance
 	// MCPReaders tells a connection's reader it ended: a grant.revoke
 	// that took a person's Read tells the readers of their own
 	// connections it ended (DS48). Nil tells none here; the readers'
@@ -146,6 +159,18 @@ type Config struct {
 	// after a reply read under its numbers is queued ("reply", "queued"),
 	// and after each frame is written ("wrote").
 	tokenHook func(stage string)
+}
+
+// LinkHooks are the contract's hooks on a link and a move
+// (*membership.Members). Neither ever refuses, delays past its budget or
+// undoes the act.
+type LinkHooks interface {
+	// Linked is told of a new pairing's link, by actor (nil for a key's),
+	// and returns at once.
+	Linked(ctx context.Context, tenant, device uuid.UUID, actor *uuid.UUID, linked wa.Identity)
+	// BeforeMove checks a move into target before its transaction opens,
+	// in a few seconds at most; moved is the preview's bytes.
+	BeforeMove(ctx context.Context, source, target, device uuid.UUID, moved int64)
 }
 
 // MCPReaders tells a connection's reader it ended (*mcpauth.Handler's
@@ -588,6 +613,23 @@ func (s *session) run(ctx context.Context) {
 	s.readLoop(ctx)
 }
 
+// clientRE is a client id that a program chose as its name, and not a sentence
+// or an address.
+var clientRE = regexp.MustCompile(`^[a-z0-9._-]{1,40}$`)
+
+// loggedClient reports whether the log may name a client id. One with ten
+// digits may be a phone number, however it is written, and the log's own mask
+// only knows one written together.
+func loggedClient(id string) bool {
+	digits := 0
+	for _, r := range id {
+		if '0' <= r && r <= '9' {
+			digits++
+		}
+	}
+	return clientRE.MatchString(id) && digits < 10
+}
+
 // handshake reads and validates the hello frame. It returns the error code to
 // report alongside the error, so the client can tell a version mismatch from
 // bad credentials without parsing prose.
@@ -609,6 +651,11 @@ func (s *session) handshake(ctx context.Context) (string, error) {
 	if hello.Version != Version {
 		return ErrCodeVersion, fmt.Errorf("client speaks version %d, server speaks %d",
 			hello.Version, Version)
+	}
+	// A maintenance start serves people only: a key is refused before it
+	// is looked at, as an assistant's or a service's would otherwise read.
+	if s.srv.cfg.Maintenance != nil && hello.Session == "" {
+		return ErrCodeMaintenance, errors.New("this server is in maintenance: API keys are off; sign in as a person")
 	}
 
 	// Before the credentials are looked at, so a refused attempt costs this
@@ -657,7 +704,10 @@ func (s *session) handshake(ctx context.Context) (string, error) {
 		feats = tokenFeatures()
 		s.log = s.log.With("token", who.token.Selector)
 	}
-	s.log = s.log.With("tenant", tenant, "client", hello.ClientID)
+	s.log = s.log.With("tenant", tenant)
+	if loggedClient(hello.ClientID) {
+		s.log = s.log.With("client", hello.ClientID)
+	}
 	if who.person {
 		s.log = s.log.With("account", who.email)
 	}
@@ -776,6 +826,12 @@ func (s *session) dispatch(ctx context.Context, f Frame) {
 		ctx = withTokenReq(ctx)
 	}
 	if s.initCallOwner() == "" {
+		return
+	}
+	// Before anything else is asked: a maintenance start answers its reads
+	// and the declared change's writes, and nothing else reaches a handler.
+	if !s.srv.cfg.Maintenance.Permits(f.Type) {
+		s.replyError(f.ReqID, ErrCodeMaintenance, "this server is in maintenance: it answers reads only")
 		return
 	}
 	if !s.allowStorageOperation(ctx, f) {

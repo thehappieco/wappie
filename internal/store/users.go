@@ -126,6 +126,12 @@ var (
 	ErrBadCredentials = errors.New("store: email or password is wrong")
 	ErrNoSession      = errors.New("store: no such session")
 	ErrInviteInvalid  = errors.New("store: the invite is not valid")
+	// ErrAccountDisabled is ErrNoSession for an account that is not active: a
+	// sign-in that began while it was, and ended after a suspension.
+	ErrAccountDisabled = fmt.Errorf("%w: the account is disabled", ErrNoSession)
+	// ErrSignInBehind refuses a session at enforce whose sign-in was verified
+	// before the platform ended the person's sessions; signing in again works.
+	ErrSignInBehind = errors.New("store: the platform ended this person's sessions after this sign-in was verified")
 )
 
 const saltLenUser = 16
@@ -685,21 +691,30 @@ func (u *Users) StartPasskeySession(ctx context.Context, user User, userAgent st
 // holds no proof (authenticated_at is -infinity, which its workspace
 // switches inherit) until a step-up at the provider records one
 // (FinishProviderStepUp, internal/stepup).
-func (u *Users) StartPlatformSession(ctx context.Context, user User, userAgent string, authTime time.Time) (string, Session, error) {
+//
+// verifiedAt is when this process began to verify the sign-in with the
+// provider (or made the ticket the flow spent): at enforce the session is
+// refused with ErrSignInBehind when the platform ended the person's sessions
+// after it. It is never authTime: a password change that signs the others
+// out keeps the provider's session that made it, whose auth_time is older.
+// The session keeps it (sessions.verified_at), so that a document which
+// arrives later still ends a session it overtook.
+func (u *Users) StartPlatformSession(ctx context.Context, user User, userAgent string, authTime, verifiedAt time.Time) (string, Session, error) {
 	proof := proofNone
 	if !authTime.IsZero() {
 		proof = proofAt
 	}
-	return u.startSession(ctx, user, userAgent, sessionStart{expiresAt: time.Now().Add(SessionTTL), proof: proof, provedAt: authTime, viaProvider: true})
+	return u.startSession(ctx, user, userAgent, sessionStart{expiresAt: time.Now().Add(SessionTTL), proof: proof, provedAt: authTime,
+		viaProvider: true, verifiedAt: verifiedAt})
 }
 
 // StartLinkedSession starts the session of an account just linked to the
 // identity provider (/platform/link). It came through the provider
 // (via_provider), and its proof is now: the link checked the old password's
 // auth key, or the recovery code's proof, in the same request, as a password
-// sign-in does.
-func (u *Users) StartLinkedSession(ctx context.Context, user User, userAgent string) (string, Session, error) {
-	return u.startSession(ctx, user, userAgent, sessionStart{expiresAt: time.Now().Add(SessionTTL), proof: proofNow, viaProvider: true})
+// sign-in does. verifiedAt is as StartPlatformSession's: the ticket's making.
+func (u *Users) StartLinkedSession(ctx context.Context, user User, userAgent string, verifiedAt time.Time) (string, Session, error) {
+	return u.startSession(ctx, user, userAgent, sessionStart{expiresAt: time.Now().Add(SessionTTL), proof: proofNow, viaProvider: true, verifiedAt: verifiedAt})
 }
 
 // StartWorkspaceSession does not extend the authentication lifetime of the
@@ -728,9 +743,9 @@ const (
 )
 
 // sessionStart is how a session begins: a new sign-in (expiresAt, its
-// passkey, its proof, whether it came through the identity provider), or a
-// workspace switch from source, which copies the source's expiry, passkey,
-// family, proof and via_provider.
+// passkey, its proof, whether it came through the identity provider and when
+// that was verified), or a workspace switch from source, which copies the
+// source's expiry, passkey, family, proof, via_provider and verified_at.
 type sessionStart struct {
 	expiresAt   time.Time
 	passkeyID   uuid.UUID
@@ -738,6 +753,9 @@ type sessionStart struct {
 	proof       sessionProof
 	provedAt    time.Time
 	viaProvider bool
+	// verifiedAt is when a sign-in through the provider began to be verified
+	// (StartPlatformSession); zero for any other.
+	verifiedAt time.Time
 }
 
 // startSession issues a token for a new sign-in or a workspace switch
@@ -751,8 +769,11 @@ func (u *Users) startSession(ctx context.Context, user User, userAgent string, s
 	if err != nil {
 		return "", Session{}, err
 	}
-	if current.Status != "active" || current.Role == RoleService {
+	if current.Role == RoleService {
 		return "", Session{}, ErrNoSession
+	}
+	if current.Status != "active" {
+		return "", Session{}, ErrAccountDisabled
 	}
 	var active bool
 	if user.TenantID != uuid.Nil {
@@ -795,11 +816,19 @@ func (u *Users) startSession(ctx context.Context, user User, userAgent string, s
 		if err := lockPasskeyRegistration(ctx, tx, user.ID); err != nil {
 			return err
 		}
+		if err := activeAccountTx(ctx, tx, user.ID); err != nil {
+			return err
+		}
+		if err := signInAheadTx(ctx, tx, user.ID, start.verifiedAt); err != nil {
+			return err
+		}
 		// A new sign-in proves the person now (NULL is now() below), or at
 		// the identity provider's auth_time, capped at now, or not at all
 		// (-infinity); a workspace switch inherits the proof of its source,
-		// since selecting a space proves nothing (internal/stepup).
+		// since selecting a space proves nothing (internal/stepup), and when
+		// that sign-in was verified (NULL when nothing says).
 		var authenticatedAt pgtype.Timestamptz
+		verifiedAt := pgtype.Timestamptz{Time: start.verifiedAt, Valid: !start.verifiedAt.IsZero()}
 		if source == nil {
 			switch start.proof {
 			case proofAt:
@@ -815,9 +844,9 @@ func (u *Users) startSession(ctx context.Context, user User, userAgent string, s
 				return err
 			}
 		} else {
-			if err := tx.QueryRow(ctx, `SELECT family_id, coalesce(passkey_id,'00000000-0000-0000-0000-000000000000'::uuid), expires_at, authenticated_at, via_provider
+			if err := tx.QueryRow(ctx, `SELECT family_id, coalesce(passkey_id,'00000000-0000-0000-0000-000000000000'::uuid), expires_at, authenticated_at, via_provider, verified_at
 				FROM sessions WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL AND expires_at>clock_timestamp()`, source.ID, user.ID).
-				Scan(&s.FamilyID, &s.PasskeyID, &s.ExpiresAt, &authenticatedAt, &s.ViaProvider); err != nil {
+				Scan(&s.FamilyID, &s.PasskeyID, &s.ExpiresAt, &authenticatedAt, &s.ViaProvider, &verifiedAt); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
 					return ErrNoSession
 				}
@@ -848,14 +877,76 @@ func (u *Users) startSession(ctx context.Context, user User, userAgent string, s
 		// while the sign-in clock may supply finer precision.
 		// least() skips a NULL, so a new sign-in's proof is now() and none is
 		// ever later than now.
-		return tx.QueryRow(ctx, `INSERT INTO sessions (user_id,tenant_id,token_hash,user_agent,expires_at,passkey_id,family_id,authenticated_at,via_provider)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,least(now(), $8::timestamptz),$9) RETURNING id, expires_at`,
-			user.ID, nullableWorkspace(user.TenantID), sum[:], truncate(userAgent, 200), s.ExpiresAt, nullableWorkspace(s.PasskeyID), s.FamilyID, authenticatedAt, s.ViaProvider).Scan(&s.ID, &s.ExpiresAt)
+		return tx.QueryRow(ctx, `INSERT INTO sessions (user_id,tenant_id,token_hash,user_agent,expires_at,passkey_id,family_id,authenticated_at,via_provider,verified_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,least(now(), $8::timestamptz),$9,$10) RETURNING id, expires_at`,
+			user.ID, nullableWorkspace(user.TenantID), sum[:], truncate(userAgent, 200), s.ExpiresAt, nullableWorkspace(s.PasskeyID), s.FamilyID, authenticatedAt, s.ViaProvider, verifiedAt).Scan(&s.ID, &s.ExpiresAt)
 	})
 	if err != nil {
 		return "", Session{}, fmt.Errorf("store: start session: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(raw), s, nil
+}
+
+// activeAccountTx is ErrAccountDisabled unless the account is active, read again
+// under a shared lock on its row: a suspension updates that row, so it either
+// comes first and is seen, or waits and then ends the session this
+// transaction starts. The row can be locked from its home workspace only,
+// which the transaction takes on from here.
+func activeAccountTx(ctx context.Context, tx pgx.Tx, user uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', tenant_id::text, true) FROM user_logins WHERE user_id = $1`, user); err != nil {
+		return err
+	}
+	var status string
+	err := tx.QueryRow(ctx, `SELECT status FROM users WHERE id = $1 FOR SHARE`, user).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && status != "active" {
+		return ErrAccountDisabled
+	}
+	return err
+}
+
+// signInAheadTx is ErrSignInBehind, at enforce only, when the platform's
+// stored document ended the person's sessions after verifiedAt: that sign-in
+// was made before, and its session would begin after the apply that ended the
+// others. One not stored yet is not seen here: its apply ends the session,
+// which keeps verifiedAt (fromBeforeSQL). tx holds the person's row, which
+// that apply takes. A zero verifiedAt is no sign-in through the provider, and
+// is not checked.
+func signInAheadTx(ctx context.Context, tx pgx.Tx, user uuid.UUID, verifiedAt time.Time) error {
+	if verifiedAt.IsZero() {
+		return nil
+	}
+	var behind bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM platform_identities pi JOIN contract_accounts a ON a.sub = pi.sub
+			CROSS JOIN contract_state s
+			WHERE pi.user_id = $1 AND s.mode = 'enforce' AND a.sessions_revoked_at > $2)`, user, verifiedAt).Scan(&behind); err != nil {
+		return err
+	}
+	if behind {
+		return ErrSignInBehind
+	}
+	return nil
+}
+
+// liveSessionTx is ErrNoSession unless session is live for user in tenant.
+// Every act that makes a credential asks it inside its own transaction, once
+// it holds the workspace's row: the session may have ended since the request
+// was let in. What ends sessions while it holds the workspace's row, as an
+// apply does, has either committed and is seen here, or waits for the
+// credential. The session's row is read without a lock: the account's link
+// (LinkLegacy) holds the person's row and then ends their sessions, and the
+// credential's created_by waits for that same row. A nil session is an act
+// that has none, the operator's, and is not checked.
+func liveSessionTx(ctx context.Context, tx pgx.Tx, tenant, user, session uuid.UUID) error {
+	if session == uuid.Nil {
+		return nil
+	}
+	var id uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM sessions WHERE id=$1 AND user_id=$2 AND tenant_id=$3
+		AND revoked_at IS NULL AND expires_at>clock_timestamp()`, session, user, tenant).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNoSession
+	}
+	return err
 }
 
 // Session resolves a token. Expired and revoked sessions are not found.

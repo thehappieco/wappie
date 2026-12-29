@@ -7,7 +7,9 @@ Wappie connects business systems to WhatsApp through HTTP and WebSocket, with
 shared workspaces, per-number permissions and a messaging client.
 
 - [Product and documentation](https://wappie.thehappie.co)
-- [Workspace console](https://console.wappie.thehappie.co)
+- [Workspace console](https://console.thehappie.co) (The Happie Co's; Wappie's own
+  screens for numbers, integrations and assistants are at
+  `https://app.wappie.thehappie.co/console`)
 - [Messaging client](https://app.wappie.thehappie.co)
 - Hosted API: `https://api.wappie.thehappie.co` (`/v1/ws` for WebSocket)
 - [Workspace model and API contracts](docs/workspaces.md)
@@ -352,11 +354,11 @@ asset, never from a local build); `npm install` in `packages/cli`,
 `node packages/client/test/kit/copy.mjs`. A bump that changes the kit's
 JavaScript changes the reader's PCR0, so the client's pin moves only in a
 reader release. Between reader releases `go.mod` alone may move ahead, for
-the server (kit v0.5.0's platform wrap check and relying party rule, then
-v0.8.0's contract client and THCSEAL envelopes, then v0.10.1's settings and
-token parts, with the client still on v0.3.0); it never trails the client.
-`TestKitVersionsAgree` checks that, and that the client's manifest, its
-lockfile and every package linking it name the same asset.
+the server (it went from v0.5.0 to v0.12.0 with the client on v0.3.0, until
+the client moved to v0.12.0 for the reader release after 0.6.1, and is at
+v0.13.0 with the client on v0.12.0 since); it never
+trails the client. `TestKitVersionsAgree` checks that, and that the client's
+manifest, its lockfile and every package linking it name the same asset.
 
 Regenerate a fixture deliberately, never as a way to make a test pass (and,
 for the seal and frame fixtures, in the kit as well):
@@ -513,8 +515,8 @@ months after the run; its counts and the OS user it ran as stay
 
 Logs mask identifiers at every level: a JID keeps its server and last four
 digits, an email its first letter and domain. `WS_LOG_WIRE` puts whatsmeow's own
-protocol trace — message bodies in the clear — into the log, and is refused in
-prod.
+protocol trace — message bodies in the clear — into the log, and is refused
+unless `WS_ENV=dev` is set.
 
 ## What this does not protect against
 

@@ -319,7 +319,7 @@ func (h *Handler) tokenBundle(w http.ResponseWriter, r *http.Request) {
 	if !h.fresh(ctx, w, actToken, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale}) {
 		return
 	}
-	conn, err := h.Connections.Create(ctx, user.TenantID, user.ID, in)
+	conn, err := h.Connections.CreateInSession(ctx, user.TenantID, user.ID, session.ID, in)
 	if err != nil {
 		h.connectionError(w, err)
 		return
@@ -348,14 +348,14 @@ func (h *Handler) tokenBundle(w http.ResponseWriter, r *http.Request) {
 }
 
 // tokenReaderError maps the reader's answer to a token's bundle: a 400
-// passes with its code, the reader's own cap of untested connections with
+// passes with its code ("unspecified" for none), the reader's own cap of untested connections with
 // its, and anything else is 502.
 func (h *Handler) tokenReaderError(w http.ResponseWriter, err error) {
 	var refusal *RefusalError
 	switch {
 	case errors.As(err, &refusal) && refusal.Code == "too_many_unknown":
 		fail(w, http.StatusConflict, "too_many_unknown", "this workspace already has as many untested assistants and tokens as it may; revoke one first")
-	case errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest && codePattern.MatchString(refusal.Code):
+	case errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest:
 		fail(w, http.StatusBadRequest, refusal.Code, "the reader refused the token; see the code, then start again")
 	default:
 		h.log().Warn("the reader is unavailable for a token's bundle", "error", err)

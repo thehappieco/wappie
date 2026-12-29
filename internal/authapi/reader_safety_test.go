@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -86,6 +87,42 @@ func TestLastDeviceReaderCannotBeDisabledOrLoseItsEnvelope(t *testing.T) {
 	empty, _ := memberAccount(t, h, "empty@last-reader.test", "member")
 	if err := h.users.UpdateMember(ctx, h.tenant, owner.ID, empty.ID, "member", "disabled"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A service account kept only for its keys is refused with its own code in
+// the member list and on the number's screen, another reader or not.
+func TestKeptServiceIsRefusedByName(t *testing.T) {
+	h := newHarness(t)
+	owner, token := memberAccount(t, h, "owner@kept.test", "owner")
+	service, err := h.users.CreateService(t.Context(), h.tenant, "erp-sync", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	device := protectedNumber(t, h, owner, service)
+	if _, err := h.pool.Exec(t.Context(), `INSERT INTO contract_kept_services (tenant_id, user_id, sub) VALUES ($1, $2, $3)`,
+		h.tenant, service.ID, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	member := h.srv.URL + "/v1/auth/workspaces/members/" + service.ID.String()
+	for _, c := range []struct{ method, url, body string }{
+		{http.MethodDelete, member, ""},
+		{http.MethodPut, member, `{"role":"service","status":"disabled"}`},
+		{http.MethodPut, h.srv.URL + "/v1/auth/workspaces/devices/" + device.String() + "/permissions",
+			`{"user_id":"` + service.ID.String() + `","read":false,"send":false,"manage":false}`},
+	} {
+		req, err := http.NewRequest(c.method, c.url, strings.NewReader(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		var refusal struct {
+			Code string `json:"code"`
+		}
+		if code := h.do(t, req, &refusal); code != http.StatusConflict || refusal.Code != "service_kept" {
+			t.Errorf("%s %s: %d %q", c.method, c.body, code, refusal.Code)
+		}
 	}
 }
 

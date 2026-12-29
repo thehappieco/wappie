@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"whatserver2/internal/obs"
 	"whatserver2/internal/pg"
 	"whatserver2/internal/wa"
 )
@@ -48,9 +49,14 @@ type Device struct {
 	ReceiptMode     wa.ReceiptMode
 	Paused          bool
 	// PauseCause is why a paused number is paused (PauseByPerson,
-	// PauseForMove or PauseForDeletion), and empty for a live one.
+	// PauseForMove, PauseForDeletion, PauseForNoReader or
+	// PauseForNoPlace), and empty for a live one.
 	PauseCause string
-	CreatedAt  time.Time
+	// Place is whether there is a place in the plan now for a number paused
+	// for want of one (PlaceWaiting or PlaceFree), and empty for any other.
+	// Resolve, Get and List read it.
+	Place     string
+	CreatedAt time.Time
 	// LastConnectedAt is when this device last reached "online", not when it
 	// went offline. Zero for a device that has never connected.
 	LastConnectedAt time.Time
@@ -103,31 +109,70 @@ func (d *Devices) SetStatus(ctx context.Context, tenantID, deviceID string, stat
 // carries just one identifier cannot blank out the other. That mirrors the
 // merge rule in wa.Identity and matters because LID may arrive without a phone
 // number and, for some accounts, a phone number never arrives at all.
+//
+// A half learned after the number was linked (a LID seen after pairing, or
+// a phone number learned later: spec 15.12) records item.identity_updated
+// in the same transaction, inside a savepoint: a failed insert is logged
+// with ids only and recorded for contract status, and the identity's write
+// still commits (the daily catch-up then covers the number). A write that
+// may learn a half takes the workspace's row first, as every writer of
+// item_events does.
 func (d *Devices) SetIdentity(ctx context.Context, tenantID, deviceID string, id wa.Identity) error {
-	var lid, pn *string
-	if !id.LID.IsEmpty() {
-		s := id.LID.String()
-		lid = &s
+	pn, lid := identityArgs(id)
+	tenant, err := uuid.Parse(tenantID)
+	if err != nil {
+		return fmt.Errorf("store: set device identity: %w", err)
 	}
-	if !id.PN.IsEmpty() {
-		s := id.PN.String()
-		pn = &s
-	}
-	return pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+	failed := false
+	err = pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
+		failed = false
+		var may bool
+		err := tx.QueryRow(ctx, `SELECT ($2::text IS NOT NULL AND lid IS NULL) OR ($3::text IS NOT NULL AND pn IS NULL)
+			FROM devices WHERE id = $1`, deviceID, lid, pn).Scan(&may)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ErrNotFound, deviceID)
+		}
+		if err != nil {
+			return fmt.Errorf("store: set device identity: %w", err)
+		}
+		if may {
+			if _, err := lockWorkspaceTx(ctx, tx, tenant); err != nil {
+				return err
+			}
+		}
+		var learned, placed bool
+		var device uuid.UUID
+		err = tx.QueryRow(ctx, `
 			UPDATE devices
 			   SET lid       = COALESCE($2, lid),
 			       pn        = COALESCE($3, pn),
 			       push_name = CASE WHEN $4 <> '' THEN $4 ELSE push_name END
-			 WHERE id = $1`, deviceID, lid, pn, id.PushName)
+			 WHERE id = $1
+			RETURNING (old.lid IS NULL AND new.lid IS NOT NULL) OR (old.pn IS NULL AND new.pn IS NOT NULL),
+			          new.placed_at IS NOT NULL, new.id`, deviceID, lid, pn, id.PushName).Scan(&learned, &placed, &device)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ErrNotFound, deviceID)
+		}
 		if err != nil {
 			return fmt.Errorf("store: set device identity: %w", err)
 		}
-		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("%w: %s", ErrNotFound, deviceID)
+		if !learned {
+			return nil
 		}
-		return nil
+		return identityLearnedTx(ctx, tx, tenant, device, placed, func() { failed = true })
 	})
+	if err == nil && failed {
+		d.recordEventFailure(ctx)
+	}
+	return err
+}
+
+// recordEventFailure records, for contract status, an event that could not
+// be written beside the act that made it.
+func (d *Devices) recordEventFailure(ctx context.Context) {
+	if err := NewContract(d.pool).RecordError(context.WithoutCancel(ctx), ContractErrorEventRecord); err != nil {
+		obs.LoggerFrom(ctx).Warn("contract: could not record an ERROR", "error", err)
+	}
 }
 
 // Create inserts a device that has not been paired yet.
@@ -145,12 +190,14 @@ func (d *Devices) Create(ctx context.Context, tenantID, label string, mode wa.Re
 func (d *Devices) CreateWithID(ctx context.Context, tenantID, id, label string,
 	mode wa.ReceiptMode) (Device, error) {
 	dev := Device{TenantID: tenantID, ArchiveTenantID: tenantID, Label: label, Status: wa.StatusNew, ReceiptMode: mode}
-	var chosen *string
+	var chosen *uuid.UUID
 	if id != "" {
-		if _, err := uuid.Parse(id); err != nil {
-			return Device{}, fmt.Errorf("store: %q is not a device id: %w", id, err)
+		// As in Get; nor does the error say it, since the caller logs that.
+		parsed, err := uuid.Parse(id)
+		if err != nil {
+			return Device{}, errors.New("store: the device id asked for is not one")
 		}
-		chosen = &id
+		chosen = &parsed
 	}
 	err := pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
@@ -191,15 +238,17 @@ func (d *Devices) Resolve(ctx context.Context, tenantID, idOrPrefix string) (Dev
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
+		if err := forEachRow(rows, func(row pgx.Rows) error {
 			var dev Device
-			if err := scanDevice(rows, &dev); err != nil {
+			if err := scanDevice(row, &dev); err != nil {
 				return err
 			}
 			matches = append(matches, dev)
+			return nil
+		}); err != nil {
+			return err
 		}
-		return rows.Err()
+		return fillPlacesTx(ctx, tx, tenantID, matches)
 	})
 	if err != nil {
 		return Device{}, fmt.Errorf("store: resolve device: %w", err)
@@ -221,10 +270,22 @@ func (d *Devices) Resolve(ctx context.Context, tenantID, idOrPrefix string) (Dev
 
 // Get loads one device.
 func (d *Devices) Get(ctx context.Context, tenantID, deviceID string) (Device, error) {
+	// The parsed id goes to Postgres, never the text a client typed: Postgres
+	// logs a value it cannot read, and uuid.Parse takes forms Postgres does not.
+	id, err := uuid.Parse(deviceID)
+	if err != nil {
+		return Device{}, fmt.Errorf("%w: %s", ErrNotFound, deviceID)
+	}
 	var dev Device
-	err := pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, selectDevices+` AND id = $1`, deviceID)
-		return scanDevice(row, &dev)
+	err = pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, selectDevices+` AND id = $1`, id)
+		if err := scanDevice(row, &dev); err != nil {
+			return err
+		}
+		one := []Device{dev}
+		err := fillPlacesTx(ctx, tx, tenantID, one)
+		dev = one[0]
+		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Device{}, fmt.Errorf("%w: %s", ErrNotFound, deviceID)
@@ -243,15 +304,17 @@ func (d *Devices) List(ctx context.Context, tenantID string) ([]Device, error) {
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
+		if err := forEachRow(rows, func(row pgx.Rows) error {
 			var dev Device
-			if err := scanDevice(rows, &dev); err != nil {
+			if err := scanDevice(row, &dev); err != nil {
 				return err
 			}
 			out = append(out, dev)
+			return nil
+		}); err != nil {
+			return err
 		}
-		return rows.Err()
+		return fillPlacesTx(ctx, tx, tenantID, out)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("store: list devices: %w", err)
@@ -325,18 +388,58 @@ func (d *Devices) Rename(ctx context.Context, tenantID, deviceID, label string) 
 // Why a number is paused (devices.pause_cause, 0051).
 const (
 	// PauseByPerson is a person's or an API key's stop, and an owner's
-	// recovery, which leaves the number paused until someone resumes it.
+	// recovery with a free place, which leaves the number paused until
+	// someone resumes it.
 	PauseByPerson = "person"
 	// PauseForMove is Wappie's own pause around a move to Personal.
 	PauseForMove = "move"
 	// PauseForDeletion is an excluded number's.
 	PauseForDeletion = "deletion"
+	// PauseForNoReader is Wappie's own pause of a number nobody can read
+	// any more (0057): the release of a held removal writes it. A stop
+	// keeps it, and only a number whose key a person holds is resumed.
+	PauseForNoReader = "no_reader"
+	// PauseForNoPlace is an owner's recovery with no free place in the plan
+	// (0060): Wappie's own pause. A stop keeps it, and the number is resumed
+	// or linked again only while there is a place for it (places.go).
+	PauseForNoPlace = "no_place"
 )
+
+// keepsCause reports whether a stop leaves a number paused with cause as it
+// is, the pause Wappie's still: stoppedCauseSQL's rule.
+func keepsCause(cause string) bool { return cause == PauseForNoReader || cause == PauseForNoPlace }
+
+// ErrNoReader is a resume of a number Wappie paused because nobody could
+// read it, while no person holds its key.
+var ErrNoReader = errors.New("store: nobody holds this number's key")
+
+// noReaderTx reports whether a pause with cause may not be lifted: it is
+// for no reader, and still no person holds the number's key (keyHeldSQL,
+// the relink's own rule). The caller holds the number's row and read cause
+// from it, in a statement before this one.
+func noReaderTx(ctx context.Context, tx pgx.Tx, device, cause string) (bool, error) {
+	if cause != PauseForNoReader {
+		return false, nil
+	}
+	var held bool
+	err := tx.QueryRow(ctx, `SELECT `+keyHeldSQL("dv")+` FROM devices dv WHERE dv.id = $1`, device).Scan(&held)
+	return !held, err
+}
+
+// stoppedCauseSQL is the pause_cause a stop leaves on a number that is
+// paused already: cause, an SQL expression, but for a pause for no reader or
+// for no place, which stays, so a stop then a start still asks for a key
+// holder or a place.
+func stoppedCauseSQL(cause string) string {
+	return `CASE WHEN paused AND pause_cause IN ('` + PauseForNoReader + `', '` + PauseForNoPlace + `') THEN pause_cause ELSE ` + cause + ` END`
+}
 
 // SetPaused is durable: automatic supervision and restart both respect it.
 // A pause counts in pause_seq, as every pause does, so a transfer's undo
-// leaves it standing. A pause here is a person's (PauseByPerson); a resume
-// clears the cause.
+// leaves it standing. A pause here is a person's (PauseByPerson), but one
+// for no reader or no place keeps its cause; a resume clears the cause, and
+// is ErrNoReader for a number paused for no reader while no person holds its
+// key, and ErrCapacity for one that waits for a place.
 func (d *Devices) SetPaused(ctx context.Context, tenantID, deviceID string, paused bool) error {
 	cause := ""
 	if paused {
@@ -356,9 +459,64 @@ func (d *Devices) RestorePause(ctx context.Context, tenantID, deviceID, cause st
 	return d.setPaused(ctx, tenantID, deviceID, true, cause)
 }
 
+// errWorkspaceFirst is a resume that found a pause for no place without the
+// workspace's row, which goes before the number's: it starts over with it.
+var errWorkspaceFirst = errors.New("store: this resume takes the workspace's row first")
+
 func (d *Devices) setPaused(ctx context.Context, tenantID, deviceID string, paused bool, cause string) error {
+	err := d.setPausedLocking(ctx, tenantID, deviceID, paused, cause, false)
+	if errors.Is(err, errWorkspaceFirst) {
+		err = d.setPausedLocking(ctx, tenantID, deviceID, paused, cause, true)
+	}
+	return err
+}
+
+// setPausedLocking is setPaused's transaction. Only a resume of a number
+// paused for no place takes the workspace's row (workspace): every other
+// waits for another pause alone, as before.
+func (d *Devices) setPausedLocking(ctx context.Context, tenantID, deviceID string, paused bool, cause string, workspace bool) error {
 	return pg.InTenantTx(ctx, d.pool, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE devices SET paused=$2, pause_cause=CASE WHEN $2 THEN $3 END,
+		if workspace {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id=$1 FOR UPDATE`, tenantID); err != nil {
+				return err
+			}
+		}
+		if !paused {
+			// The lock the update below takes, no stronger: a resume waits
+			// for another pause, not for a message being stored.
+			var was string
+			err := tx.QueryRow(ctx, `SELECT coalesce(pause_cause, '') FROM devices WHERE id=$1 FOR NO KEY UPDATE`, deviceID).Scan(&was)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err != nil {
+				return err
+			}
+			if none, err := noReaderTx(ctx, tx, deviceID, was); err != nil {
+				return err
+			} else if none {
+				return ErrNoReader
+			}
+			if was == PauseForNoPlace {
+				if !workspace {
+					return errWorkspaceFirst
+				}
+				tenant, err := uuid.Parse(tenantID)
+				if err != nil {
+					return err
+				}
+				device, err := uuid.Parse(deviceID)
+				if err != nil {
+					return err
+				}
+				if none, err := noPlaceTx(ctx, tx, tenant, device, was); err != nil {
+					return err
+				} else if none {
+					return ErrCapacity
+				}
+			}
+		}
+		tag, err := tx.Exec(ctx, `UPDATE devices SET paused=$2, pause_cause=CASE WHEN $2 THEN `+stoppedCauseSQL("$3")+` END,
 			pause_seq=pause_seq+CASE WHEN $2 THEN 1 ELSE 0 END WHERE id=$1`, deviceID, paused, cause)
 		if err != nil {
 			return err

@@ -119,7 +119,8 @@ func (b BundleRelay) MarshalJSON() ([]byte, error) {
 // RefusalError is a reader refusing what it was handed, with its code. It
 // is ErrReaderRefused to errors.Is.
 type RefusalError struct {
-	// Code is the reader's error code, "unspecified" when it gave none.
+	// Code is the reader's error code, "unspecified" when it gave none that
+	// is one.
 	Code string
 	// Status is the reader's answer, 400 or 409; 0 when it was not said.
 	Status int
@@ -226,15 +227,23 @@ func (c *Relay) do(ctx context.Context, method, path string, body any) (int, []b
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		// The error carries the URL, which is loopback and secret-free;
-		// the bearer header is not part of it.
-		return 0, nil, fmt.Errorf("%w: %w", ErrReaderUnavailable, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrReaderUnavailable, withoutURL(err))
 	}
 	defer func() {
 		//nolint:errcheck // the body is drained; a close error changes nothing
 		_ = resp.Body.Close()
 	}()
 	return readAnswer(resp)
+}
+
+// withoutURL is net/http's error without the URL it names: the path holds a
+// consent request's id, which alone opens that request's description.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }
 
 // readAnswer returns a reader's status and body, bounded. The caller closes
@@ -251,12 +260,13 @@ func readAnswer(resp *http.Response) (int, []byte, error) {
 }
 
 // readerCode pulls the reader's error code out of a refusal, for the log.
-// Only the code: the message is the reader's business.
+// Only the code, and only what is shaped like one: the message is the
+// reader's business.
 func readerCode(body []byte) string {
 	var e struct {
 		Code string `json:"code"`
 	}
-	if json.Unmarshal(body, &e) != nil || e.Code == "" {
+	if json.Unmarshal(body, &e) != nil || !codePattern.MatchString(e.Code) {
 		return "unspecified"
 	}
 	return e.Code

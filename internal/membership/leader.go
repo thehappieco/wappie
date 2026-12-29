@@ -92,6 +92,10 @@ type Leader struct {
 	BackoffMin, BackoffMax       time.Duration
 	SilentAfter, IncompleteAfter time.Duration
 	SweepEvery, RoundEvery       time.Duration
+	// ApplyEvery is how often the documents not applied are looked for at
+	// enforce, beside the wakes, and ApplyLate how long one may fail before
+	// its ERROR (apply_work.go).
+	ApplyEvery, ApplyLate time.Duration
 	// The snapshots' timings (snapshots.go): the next after one accepted,
 	// the debounce after a change, and the backoff after a failure.
 	SnapshotEvery, SnapshotDebounce        time.Duration
@@ -114,6 +118,12 @@ type Leader struct {
 	// due, the wait after one that got no answer, and the most after a run
 	// of bad answers.
 	LookupEvery, LookupRetry, LookupBadMax time.Duration
+	// Entitlements is the entitlements part's (entitlements.go).
+	Entitlements EntitlementsConfig
+	// Trial is the trial key's (trialkey.go).
+	Trial TrialTimings
+	// Closings is what the closings of accounts need (closings.go).
+	Closings ClosingsConfig
 
 	// ours, set by tests only, tells the dirty and due notices this
 	// installation's sessions sent from any other's: every test schema
@@ -154,7 +164,8 @@ func (l *Leader) Run(ctx context.Context) {
 		pause, woken := retry, (<-chan string)(wake)
 		if l.ready(ctx) {
 			held, ok, err := locker.Hold(ctx, key, l.Heartbeat, store.ContractDirtyChannel, store.ContractModeChannel,
-				store.ContractDueChannel, store.ContractEventsChannel, store.ContractSettingsChannel, store.ContractTokensChannel)
+				store.ContractDueChannel, store.ContractEventsChannel, store.ContractSettingsChannel, store.ContractUsageChannel,
+				store.ContractTokensChannel)
 			switch {
 			case err != nil:
 				l.log().Warn("contract: could not try the leader's lock", "error", err)
@@ -256,23 +267,40 @@ func (l *Leader) lead(held *pg.Held, wake <-chan string) (lost bool) {
 	f := &follower{l: l, round: make(chan struct{}, 1)}
 	gate := newResetGate(l)
 	settings := newSettingsWork(l, f, gate)
-	f.commands = settings.interrupt
+	ent := newEntitlementsWork(l, f, settings)
+	// The account follower's reset cuts the other long-polls.
+	f.commands = func() {
+		settings.interrupt()
+		ent.interrupt()
+	}
 	tokens := newTokenWork(l, f.round, gate)
 	f.tokens = tokens.interrupt
 	snaps := &snapshotSender{l: l, notices: newNotices(), logged: map[uuid.UUID]time.Time{}, bare: map[uuid.UUID]bool{}}
 	events := newEventSender(l)
+	trial := newTrialWork(l)
+	events.ready = trial.ready
+	ask := newAsked()
 	var wg sync.WaitGroup
 	wg.Go(func() { f.run(ctx) })
 	wg.Go(func() { l.rounds(ctx, f.round) })
+	wg.Go(func() { l.applies(ctx) })
+	wg.Go(func() { l.closings(ctx) })
 	wg.Go(func() { snaps.run(ctx) })
 	wg.Go(func() { events.run(ctx) })
+	wg.Go(func() { trial.run(ctx) })
+	wg.Go(func() { l.asks(ctx, ask) })
 	if l.Members.Tokens != nil {
 		wg.Go(func() { l.lookingUp(ctx) })
 	}
-	wg.Go(func() { l.watchMode(ctx, stop, f, settings, tokens, snaps.notices, events, held, wake) })
+	wg.Go(func() {
+		l.watchMode(ctx, stop, f, settings, ent, tokens, snaps.notices, events, trial, ask, held, wake)
+	})
 	wg.Wait()
+	ent.halt()
 	settings.halt()
 	tokens.halt()
+	// A process that no longer leads reads no key state: it makes no code.
+	l.Members.forgetTrialKey()
 	lost = errors.Is(context.Cause(held.Context()), pg.ErrLockLost)
 	if lost {
 		l.log().Warn("contract: the leader's lock is lost; stopping", "error", context.Cause(held.Context()))
@@ -282,49 +310,70 @@ func (l *Leader) lead(held *pg.Held, wake <-chan string) (lost bool) {
 	return lost
 }
 
-// watchMode stops the leader when the mode is off, and starts or stops the
-// settings part with the settings mode and the token part with the token
-// mode, all read at its start, every ModeCheck and at each mode notice, and
-// passes the other notices on, never waiting on their loops: a round to run
-// now, a generation to look for at once (every long-poll in flight is cut),
-// to the snapshot sender and the section sender the workspaces a change
-// touched and the due times made sooner, to the section sender the settings
+// watchMode stops the leader when the mode is off, wakes the pass that
+// applies the documents when it changes, and starts or stops the settings
+// part with the settings mode, the entitlements part with its own and the
+// token part with the token mode, each read at its start, every ModeCheck
+// and at each mode notice ("entitlements" among them), and passes the other
+// notices on (a key installed or the codes switched to the trial key, a
+// link's GET due to the entitlements part's GETs, Wappie Cloud switched to
+// the executor), never waiting on their loops: a round to run now, a
+// generation to look for at once (every long-poll in flight is cut), to the
+// snapshot sender and the section sender the workspaces a change touched
+// and the due times made sooner, to the section sender the settings
 // channel's notices, to the event sender the queues with new rows or due
-// again, and to the token judge a change of what it reads (the token
-// channel's "all": an account document, a switch, a mode). It is the held
-// connection's one reader.
-func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *follower, settings *settingsWork, tokens *tokenWork,
-	snaps *notices, events *eventSender, held *pg.Held, wake <-chan string) {
+// again, to the asks whom an operator asks the platform about, from the
+// held connection alone (wake has the same notice again), and to the token
+// judge a change of what it reads (the token channel's "all": an account
+// document, a switch, a mode). It is that connection's one reader.
+func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *follower, settings *settingsWork,
+	ent *entitlementsWork, tokens *tokenWork, snaps *notices, events *eventSender, trial *trialWork, ask *asked,
+	held *pg.Held, wake <-chan string) {
 	tick := time.NewTicker(or(l.ModeCheck, modeCheck))
 	defer tick.Stop()
+	mode := ""
+	unread := func(part string, err error) {
+		if ctx.Err() == nil {
+			l.log().Warn("contract: could not read the "+part+" mode", "error", err)
+		}
+	}
 	check := func() {
 		state, err := l.Members.Contract.State(ctx)
 		if err != nil {
 			return
 		}
+		if state.Mode != mode {
+			// Switched to enforce, or back: the pass looks now.
+			mode = state.Mode
+			l.Members.wakeApply()
+		}
 		if !state.On() {
 			stop()
 			return
 		}
-		sst, err := l.Members.Contract.SettingsState(ctx)
-		if err != nil {
-			if ctx.Err() == nil {
-				l.log().Warn("contract: could not read the settings mode", "error", err)
-			}
+		// The three parts apart: one whose state cannot be read leaves the
+		// others to follow theirs.
+		if sst, err := l.Members.Contract.SettingsState(ctx); err != nil {
+			unread("settings", err)
 		} else {
+			// The assistants switch first, so loops the mode starts see it
+			// from their first send.
+			settings.setAssistants(ctx, sst.Assistants)
 			settings.set(ctx, sst.Effective())
+		}
+		if est, err := l.Members.Contract.EntState(ctx); err != nil {
+			unread("entitlements", err)
+		} else {
+			ent.set(ctx, est)
 		}
 		if l.Members.Tokens == nil {
 			return
 		}
-		mode, err := l.Members.Tokens.Mode(ctx)
-		if err != nil {
-			if ctx.Err() == nil {
-				l.log().Warn("contract: could not read the token mode", "error", err)
-			}
-			return
+		if tokensMode, err := l.Members.Tokens.Mode(ctx); err != nil {
+			unread("token", err)
+		} else {
+			tokens.set(ctx, tokensMode == store.TokensOn)
 		}
-		tokens.set(ctx, mode == store.TokensOn)
 	}
 	notice := func(payload string) {
 		switch payload {
@@ -334,8 +383,22 @@ func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *foll
 			f.interrupt()
 			settings.interrupt()
 			tokens.interrupt()
+			ent.interrupt()
+		case "trial_key":
+			// A key installed, or the codes switched (0054).
+			kick(trial.wake)
+		case "ent_get":
+			// A link's check made a GET due now (EntGetNow).
+			kick(ent.gets)
+		case "cloud":
+			// Wappie Cloud switched (store.SetCloudMode): the executor looks
+			// at once, so with Cloud off its open rows are answered now, not
+			// within its idle.
+			check()
+			kick(settings.executor)
 		default:
-			// "settings" among them: a switch of the settings mode.
+			// "settings" among them: a switch of the settings mode; and
+			// "assistants", a switch of the assistants switch (0056).
 			check()
 		}
 	}
@@ -353,7 +416,7 @@ func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *foll
 				return
 			}
 			switch {
-			case n.Channel == store.ContractModeChannel:
+			case n.Channel == store.ContractModeChannel && !isAsk(n.Payload):
 				notice(n.Payload)
 			case n.Channel == store.ContractTokensChannel:
 				// A token's id is every process's, to re-check its sockets
@@ -363,6 +426,8 @@ func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *foll
 					kick(tokens.judge)
 				}
 			case l.ours != nil && !l.ours(n.PID):
+			case n.Channel == store.ContractModeChannel:
+				ask.notice(n.Payload)
 			case n.Channel == store.ContractDirtyChannel:
 				snaps.dirty(n.Payload)
 				settings.dirty(n.Payload)
@@ -372,6 +437,8 @@ func (l *Leader) watchMode(ctx context.Context, stop context.CancelFunc, f *foll
 				snaps.due()
 			case n.Channel == store.ContractEventsChannel:
 				events.notice(n.Payload)
+			case n.Channel == store.ContractUsageChannel:
+				ent.usage.notice(n.Payload)
 			}
 		}
 	}

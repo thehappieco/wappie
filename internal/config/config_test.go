@@ -162,12 +162,18 @@ func TestProdGuards(t *testing.T) {
 	})
 	t.Run("rejects the wire log", func(t *testing.T) {
 		minimalEnv(t)
-		t.Setenv("WS_ENV", "prod")
 		t.Setenv("WS_POSTGRES_DSN", "postgres://user:pw@db/whatserver2")
 		t.Setenv("WS_LOG_WIRE", "true")
-		err := mustFail(t)
-		if !strings.Contains(err.Error(), "plaintext") {
-			t.Errorf("error = %v", err)
+		// Unset is dev for everything else.
+		for _, env := range []string{"prod", ""} {
+			t.Setenv("WS_ENV", env)
+			if err := mustFail(t); !strings.Contains(err.Error(), "plaintext") {
+				t.Errorf("WS_ENV=%q: error = %v", env, err)
+			}
+		}
+		t.Setenv("WS_ENV", "dev")
+		if cfg, err := Load(); err != nil || !cfg.Log.Wire {
+			t.Errorf("WS_ENV=dev: %v %v", cfg.Log.Wire, err)
 		}
 	})
 	t.Run("requires the login decoy key", func(t *testing.T) {
@@ -250,11 +256,30 @@ func TestNoSecretsInRenderedConfig(t *testing.T) {
 	}
 }
 
+// url.Parse quotes the whole DSN in its error, and this one goes to stderr
+// before there is any logger to mask it.
+func TestABadDSNIsNotRepeated(t *testing.T) {
+	minimalEnv(t)
+	t.Setenv("WS_POSTGRES_DSN", "postgres://user:hunter2%zz@db/x")
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "WS_POSTGRES_DSN is not a valid URL") {
+		t.Fatalf("Load: %v", err)
+	}
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("the error repeats the password: %v", err)
+	}
+}
+
 func TestRedactedDSNEdgeCases(t *testing.T) {
 	for name, tc := range map[string]struct{ dsn, wantContains, wantNotContains string }{
 		"no password":  {"postgres://user@db/x", "user", "xxxxx"},
 		"no user info": {"postgres://db/x", "db", "xxxxx"},
 		"unparseable":  {"://:::", "unparseable", ""},
+		"in the query": {"postgres://db/x?user=u&password=hunter2&sslmode=disable", "sslmode=disable", "hunter2"},
+		"odd escaping": {"postgres://db/x?user=u&password=hun%zz2", "unparseable", "hun"},
+		"semicolon":    {"postgres://db/x?password=hunter2;x", "unparseable", "hunter2"},
+		"no slashes":   {"user:hunter2@db:5432/x", "unparseable", "hunter2"},
+		"as key=value": {"host=db user=u password=hunter2", "unparseable", "hunter2"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := Postgres{DSN: tc.dsn}.RedactedDSN()
@@ -339,5 +364,25 @@ func TestFullyConfiguredStorage(t *testing.T) {
 	}
 	if !cfg.Storage.Configured {
 		t.Error("Configured should be true when all three are set")
+	}
+}
+
+// The number offline alerts' threshold is 30 minutes unless set, and only
+// whole minutes from 5m to 24h are taken.
+func TestNumberOfflineAlertAfter(t *testing.T) {
+	minimalEnv(t)
+	cfg, err := Load()
+	if err != nil || cfg.NumberOfflineAlertAfter != 30*time.Minute {
+		t.Fatalf("default: %v, %v", cfg.NumberOfflineAlertAfter, err)
+	}
+	t.Setenv("WS_NUMBER_OFFLINE_ALERT_AFTER", "2h")
+	if cfg, err := Load(); err != nil || cfg.NumberOfflineAlertAfter != 2*time.Hour {
+		t.Fatalf("2h: %v, %v", cfg.NumberOfflineAlertAfter, err)
+	}
+	for _, v := range []string{"4m", "25h", "90s", "30m30s", "0s", "-30m", "half an hour"} {
+		t.Setenv("WS_NUMBER_OFFLINE_ALERT_AFTER", v)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WS_NUMBER_OFFLINE_ALERT_AFTER") {
+			t.Errorf("%q accepted: %v", v, err)
+		}
 	}
 }

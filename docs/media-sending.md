@@ -84,4 +84,4 @@ Confirmed or uncertain sends are never retried automatically.
 
 References: [WhatsApp video notes](https://faq.whatsapp.com/993629751672762/),
 [MediaRecorder format detection](https://developer.mozilla.org/en-US/docs/Web/API/MediaRecorder/isTypeSupported_static),
-and the pinned [whatsmeow message schema](https://github.com/tulir/whatsmeow/tree/33cfac511629/proto/waE2E).
+and the pinned [whatsmeow message schema](https://github.com/tulir/whatsmeow/tree/f9f3b1a41006/proto/waE2E).

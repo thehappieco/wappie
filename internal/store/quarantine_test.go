@@ -779,7 +779,10 @@ func TestQuarantineScopeHasOneDoor(t *testing.T) {
 	// The callers of withQuarantine, by function name (with its receiver's
 	// type for a method).
 	allowed := map[string]bool{
-		"Devices.Quarantine": true, "Devices.Recover": true, "Devices.RecoverCheck": true,
+		"quarantineTx": true, "takeBackTx": true, "closingNumbersTx": true, "closingNumbers.giveBackTx": true, "applyRun.deletedIn": true, "Devices.RecoverCheck": true,
+		"closingCountsTx": true, "holdBackTx": true, "purgeOnTx": true, "cancelHeldTx": true, "goneNumbersTx": true,
+		"closingRowNumbersTx": true, "heldNumbersTx": true, "closingNumberListTx": true, "workspaceTracesTx": true,
+		"Contract.CleanClosing": true, "Contract.unnamedFiles": true, "closingStep.forgetWorkspaceTx": true,
 		"Devices.GetExcluded": true, "Devices.ListDeleted": true, "Devices.RecordUnlink": true,
 		"Devices.StillExcluded": true, "Devices.LeftoverSessions": true, "Devices.DueDeletions": true,
 		"PurgeDevice": true, "strandCheckTx": true, "anyExcludedTx": true, "excludedDevicesTx": true,
@@ -809,6 +812,23 @@ func TestQuarantineScopeHasOneDoor(t *testing.T) {
 		// read, and on a deleted one the permission write, which 0036's
 		// ownership trigger checks against devices.
 		"flagsNumberTx": true, "writeFlagsTx": true,
+		// The usage report (E0, spec 15.8): a deleted number counts until
+		// its purge, read in the measurement's one REPEATABLE READ snapshot.
+		"measureTx": true,
+		// The data check (whatserverd datacheck), which reads every deleted
+		// number's devices row in its READ ONLY snapshot.
+		"ReadExcludedTx": true,
+		// Slice 19's codes at send time: a deleted number keeps its identity until its purge.
+		"eventIdentitiesTx": true,
+		// The owner's purge now (acts-pilot): a deleted number's date moved
+		// earlier, read and written while its recovery is open, as Recover does.
+		"Devices.PurgeNow": true,
+		// The holds (DS61): the event of a deleted number a removal leaves
+		// with nobody able to read it, and the keys of one given back.
+		"strandByAppTx": true, "readmitTx": true,
+		// A service account kept for its keys has Read alone on a deleted
+		// number too.
+		"keepServiceTx": true,
 		// The hourly deletion of ended API keys (step 7's plan, 7.6): an
 		// AI integration's derived rows lose their connection's id before
 		// its key goes, on a deleted number too, which 0036's ownership

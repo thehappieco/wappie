@@ -155,7 +155,7 @@ func rows12a(t *testing.T, w contractWorld) map[string]string {
 	return out
 }
 
-// TestMigration0053DownStep is 10.2's down-step test: 0053's header text,
+// TestMigration0061DownStep is 10.2's down-step test: 0053's header text,
 // run as the NOSUPERUSER owner role the server uses, refuses while a later
 // migration is applied or tokens are on, changing nothing then; otherwise it
 // drops every token table with its counts noticed, keeps a key the
@@ -165,7 +165,7 @@ func rows12a(t *testing.T, w contractWorld) map[string]string {
 // settings mode on among them, but a number's pause that named a token's
 // identity, which names nobody then, its kind kept. And the chain, 0053's
 // down-step then 0052's, leaves exactly 51's schema.
-func TestMigration0053DownStep(t *testing.T) {
+func TestMigration0061DownStep(t *testing.T) {
 	ctx := context.Background()
 	lg := quietLogger(t)
 	at52 := pgtest.Empty(t)
@@ -324,7 +324,7 @@ func TestMigration0053DownStep(t *testing.T) {
 // place by creation, deleted ones included, NULL past 9999, with updated_at
 // as it was; and every key its origin by api_key_class's shape-first rule,
 // an old local MCP token whose creator was deleted among them.
-func TestMigration0053Backfills(t *testing.T) {
+func TestMigration0061Backfills(t *testing.T) {
 	ctx := context.Background()
 	lg := quietLogger(t)
 	pool := pgtest.Empty(t)
@@ -560,7 +560,7 @@ func TestTheOrdinalSeesDeletedRowsAndTheTarget(t *testing.T) {
 // Every guard and trigger 0053 adds: the never-widen backstop on each of its
 // columns, with access_version bumped on a narrowing; the selectors', pins'
 // and sticky rows' guards; and the NOTIFYs.
-func TestMigration0053Checks(t *testing.T) {
+func TestMigration0061Checks(t *testing.T) {
 	ctx := context.Background()
 	pool := pgtest.Fresh(t, Run)
 	w := newContractWorld(t, pool)
@@ -880,7 +880,7 @@ func TestMigration0053Checks(t *testing.T) {
 // test has it): a billing request that holds its workspace and membership
 // rows and has counted devices finishes, and the migration goes on after
 // it, never deadlocking with it.
-func TestMigration0053WaitsForBilling(t *testing.T) {
+func TestMigration0061WaitsForBilling(t *testing.T) {
 	ctx := context.Background()
 	lg := quietLogger(t)
 	pool := pgtest.Empty(t)

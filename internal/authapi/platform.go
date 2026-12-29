@@ -285,6 +285,9 @@ func (h *Handler) platformSession(w http.ResponseWriter, r *http.Request) {
 	if !decodePlatform(w, r, &req) {
 		return
 	}
+	// Before the provider is asked: sessions the platform ends from here on
+	// are not this sign-in's to begin (store.StartPlatformSession).
+	verifiedAt := time.Now()
 	login, err := h.Platform.Client.Login(r.Context(), h.Platform.Pins, req.AccessToken)
 	switch code := oidcrp.ErrorCode(err); {
 	case err == nil:
@@ -340,15 +343,16 @@ func (h *Handler) platformSession(w http.ResponseWriter, r *http.Request) {
 	}
 	// The contract's PUT (README 6.1), for a person Wappie holds only: after
 	// the provider's sign-in and the pin, before Wappie's own refusals, so a
-	// refused or rewrapping sign-in subscribes too. It never refuses: a
-	// sign-in the platform does not answer goes on (README 7.2).
-	if h.Membership != nil {
-		h.Membership.SignIn(r.Context(), sub)
+	// refused or rewrapping sign-in subscribes too. It refuses only at
+	// enforce; before it, a sign-in the platform does not answer goes on
+	// (README 7.2).
+	if !h.contractSignIn(w, r, sub) {
+		return
 	}
 
 	user, err := h.Users.PlatformAccount(r.Context(), ident.UserID)
 	if err != nil || user.Status != "active" || user.Role == store.RoleService {
-		fail(w, http.StatusForbidden, "account_disabled", "this account is disabled")
+		accountDisabled(w)
 		return
 	}
 	if err := h.Users.SyncPlatformEmail(r.Context(), ident, ui.Email); errors.Is(err, store.ErrEmailTaken) {
@@ -388,7 +392,30 @@ func (h *Handler) platformSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "internal", "could not sign in")
 		return
 	}
-	h.platformIssue(w, r, signed, platformReply{Pin: &pin, PlatformWrap: b64(wrap)}, platformProof{authTime: authTimeOf(ui)})
+	h.platformIssue(w, r, signed, platformReply{Pin: &pin, PlatformWrap: b64(wrap)}, platformProof{authTime: authTimeOf(ui), verifiedAt: verifiedAt})
+}
+
+// contractSignIn is the contract's part in the sign-in of a person Wappie
+// holds (membership.SignIns.SignIn); false when it is refused, which is
+// answered.
+func (h *Handler) contractSignIn(w http.ResponseWriter, r *http.Request, sub uuid.UUID) bool {
+	if h.Membership == nil {
+		return true
+	}
+	err := h.Membership.SignIn(r.Context(), sub)
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, membership.ErrAccountNotActive):
+		accountDisabled(w)
+	default:
+		membershipsUnconfirmed(w)
+	}
+	return false
+}
+
+func accountDisabled(w http.ResponseWriter) {
+	fail(w, http.StatusForbidden, "account_disabled", "this account is disabled")
 }
 
 // authTimeOf is the provider's auth_time in userinfo as a time, zero when it
@@ -501,10 +528,13 @@ func (h *Handler) raiseKeyChanged(ctx context.Context, sub uuid.UUID, userID *uu
 // to this server (internal/stepup): the provider's auth_time, from that
 // sign-in's userinfo or from the ticket a new account was created with, and
 // never the session's creation (Decision 2 of step 4); or now, for a link,
-// which proved the old password in the same request.
+// which proved the old password in the same request. verifiedAt is when the
+// sign-in was verified: before this process asked the provider, or the
+// making of the ticket the flow spent.
 type platformProof struct {
-	authTime time.Time
-	now      bool
+	authTime   time.Time
+	now        bool
+	verifiedAt time.Time
 }
 
 // platformIssue starts a Wappie session for an account signed in through
@@ -521,15 +551,23 @@ type platformProof struct {
 // now, lasts stepup.Window like any sign-in's, and a sign-in whose userinfo
 // named none holds no proof until a step-up at the provider.
 func (h *Handler) platformIssue(w http.ResponseWriter, r *http.Request, user store.User, reply platformReply, proof platformProof) {
-	var token string
-	var session store.Session
-	var err error
-	if proof.now {
-		token, session, err = h.Users.StartLinkedSession(r.Context(), user, r.UserAgent())
-	} else {
-		token, session, err = h.Users.StartPlatformSession(r.Context(), user, r.UserAgent(), proof.authTime)
-	}
-	if err != nil {
+	token, session, user, err := h.begin(r.Context(), user, func(ctx context.Context, user store.User) (string, store.Session, error) {
+		if proof.now {
+			return h.Users.StartLinkedSession(ctx, user, r.UserAgent(), proof.verifiedAt)
+		}
+		return h.Users.StartPlatformSession(ctx, user, r.UserAgent(), proof.authTime, proof.verifiedAt)
+	})
+	switch {
+	case errors.Is(err, store.ErrAccountDisabled):
+		// Suspended since the account was read above.
+		accountDisabled(w)
+		return
+	case errors.Is(err, store.ErrSignInBehind), errors.Is(err, store.ErrNoSession):
+		// The platform ended their sessions since, or took the workspace
+		// chosen twice in a row.
+		membershipsUnconfirmed(w)
+		return
+	case err != nil:
 		h.log().Error("could not start a session", "error", err)
 		fail(w, http.StatusInternalServerError, "internal", "could not start a session")
 		return
@@ -592,12 +630,15 @@ func (h *Handler) platformAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	user, authTime, err := h.Users.SignupPlatform(r.Context(), in)
+	user, ticket, err := h.Users.SignupPlatform(r.Context(), in)
 	if err != nil {
 		h.signUpRefused(w, r, signup, err)
 		return
 	}
-	h.platformIssue(w, r, user, platformReply{}, platformProof{authTime: authTime})
+	if h.Membership != nil {
+		h.Membership.SignedUp(r.Context(), ticket.Sub)
+	}
+	h.platformIssue(w, r, user, platformReply{}, platformProof{authTime: ticket.AuthTime, verifiedAt: ticket.IssuedAt})
 }
 
 // platformHome subscribes a new account's sub and takes its home from the
@@ -637,7 +678,7 @@ func (h *Handler) platformHome(w http.ResponseWriter, r *http.Request, in *store
 		platformUnavailable(w)
 	case errors.Is(err, membership.ErrAccountNotActive):
 		h.Membership.Unsubscribe(r.Context(), s)
-		fail(w, http.StatusForbidden, "account_disabled", "this account is disabled")
+		accountDisabled(w)
 	default:
 		h.log().Error("could not subscribe a new account", "error", err)
 		fail(w, http.StatusInternalServerError, "internal", "could not finish signing in")
@@ -750,6 +791,8 @@ func (h *Handler) platformLinkPrepare(w http.ResponseWriter, r *http.Request) {
 // browser into it: every other session and Wappie passkey of the account
 // has just been revoked. The new session's proof is now, since the link
 // proved the old password (or the recovery code) as a password sign-in does.
+// A sign-in the contract refuses, at enforce, gets no session and the link
+// stands: the next sign-in finds the account linked.
 func (h *Handler) platformLink(w http.ResponseWriter, r *http.Request) {
 	if !h.platformRequest(w, r) {
 		return
@@ -773,7 +816,7 @@ func (h *Handler) platformLink(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	user, err := h.Users.LinkLegacy(r.Context(), store.LegacyLink{Ticket: req.Ticket, Proof: proof, Wrap: wrap})
+	user, ticket, err := h.Users.LinkLegacy(r.Context(), store.LegacyLink{Ticket: req.Ticket, Proof: proof, Wrap: wrap})
 	if errors.Is(err, store.ErrBadCredentials) {
 		h.failTicket(r.Context(), req.Ticket)
 	}
@@ -783,14 +826,16 @@ func (h *Handler) platformLink(w http.ResponseWriter, r *http.Request) {
 	}
 	h.accessChanged()
 	// The contract's PUT, as at a sign-in: the person is Wappie's now.
-	if h.Membership != nil {
-		if sub, err := h.Users.PlatformSubOf(r.Context(), user.ID); err == nil {
-			h.Membership.SignIn(r.Context(), sub)
-		} else {
-			h.log().Warn("could not read a linked account's sub", "error", err)
-		}
+	if !h.contractSignIn(w, r, ticket.Sub) {
+		return
 	}
-	h.platformIssue(w, r, user, platformReply{}, platformProof{now: true})
+	// What it applied may have taken the workspace the link chose.
+	if user, err = h.Users.PlatformSignIn(r.Context(), user); err != nil {
+		h.log().Error("could not open a platform account", "error", err)
+		fail(w, http.StatusInternalServerError, "internal", "could not sign in")
+		return
+	}
+	h.platformIssue(w, r, user, platformReply{}, platformProof{now: true, verifiedAt: ticket.IssuedAt})
 }
 
 func (h *Handler) failTicket(ctx context.Context, ticket string) {

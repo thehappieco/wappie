@@ -13,7 +13,7 @@ func TestPasskeyConfiguration(t *testing.T) {
 		valid bool
 	}{
 		{"disabled", Passkeys{}, true, true},
-		{"hosted", Passkeys{"wappie.thehappie.co", []string{"https://app.wappie.thehappie.co", "https://console.wappie.thehappie.co"}}, true, true},
+		{"hosted", Passkeys{"wappie.thehappie.co", []string{"https://app.wappie.thehappie.co"}}, true, true},
 		{"self-host", Passkeys{"messaging.example.net", []string{"https://messaging.example.net:8443"}}, true, true},
 		{"localhost-dev", Passkeys{"localhost", []string{"http://localhost:5173"}}, false, true},
 		{"localhost-prod", Passkeys{"localhost", []string{"http://localhost:5173"}}, true, false},

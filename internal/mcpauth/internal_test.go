@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -344,5 +345,27 @@ func TestRevokePageLanguage(t *testing.T) {
 		if got := revokePageLanguage(r); got != c.want {
 			t.Errorf("cookies %v, Accept-Language %q: %s, want %s", c.cookies, c.accept, got, c.want)
 		}
+	}
+}
+
+// A consent request's id opens its description to whoever holds it, so a
+// reader that does not answer must not put it in the log.
+func TestAnUnavailableReaderDoesNotNameTheRequest(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	const id = "request-id-in-the-path"
+	for name, get := range map[string]func(context.Context, string) (json.RawMessage, error){
+		"loopback": (&Relay{BaseURL: srv.URL, Secret: "s"}).Descriptor,
+		"signed":   (&SignedRelay{ReaderID: "enclave", BaseURL: srv.URL, Secret: "s", Client: srv.Client()}).Descriptor,
+	} {
+		_, err := get(context.Background(), id)
+		if !errors.Is(err, ErrReaderUnavailable) || strings.Contains(err.Error(), id) || !strings.Contains(err.Error(), "refused") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A deadline is still told from a refusal.
+	slow := &url.Error{Op: "Get", URL: "http://reader/" + id, Err: context.DeadlineExceeded}
+	if !errors.Is(withoutURL(slow), context.DeadlineExceeded) {
+		t.Error("the cause was lost")
 	}
 }

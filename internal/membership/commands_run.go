@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,7 +20,10 @@ import (
 // check that fails answers it, with the seq it was judged on:
 //
 //	R0 its kind is in this mode's accepts for its section, Wappie's
-//	   producer's (kind_not_accepted);
+//	   producer's (kind_not_accepted); a wappie-cloud row is Wappie
+//	   Cloud's (R7): the leader answers it kind_not_accepted only while
+//	   Cloud is stale or off, never one delivered again, and claims it in
+//	   the answer's transaction (refuseCloud);
 //	R1 its actor is followed with a document, and linked to a local
 //	   account (not_held; a person's with no seq); so is the person its
 //	   target names, for the flags kinds (step 12b);
@@ -30,9 +34,11 @@ import (
 //	   (not_found, team_closed); then, for item.flags_raise, its target
 //	   active locally, read-only (a final not_found: the platform's Q6);
 //	R4 the freshness the kind asks before any write (the plan's 3.1; at
-//	   observe it only logs): item.sync_stop and item.sync_resume the
-//	   actor's in a team (RequireFresh), item.flags_raise the actor's and
-//	   the target's in every workspace (RequireWidening), and a drop of
+//	   observe it only logs): item.sync_stop, item.sync_resume,
+//	   item.relink and mcp.send_resume the actor's in a team
+//	   (RequireFresh, as the socket's relink asks freshPairing),
+//	   item.flags_raise the actor's and the target's and mcp.switch_on
+//	   the actor's in every workspace (RequireWidening), and a drop of
 //	   read or an access_remove of someone who reads or holds the key the
 //	   minute rule in a team (RequireBackups);
 //
@@ -63,7 +69,19 @@ var (
 	errNotOurs = errors.New("membership: a command's target is not one of Wappie's ids")
 	// errNotRun is a kind this binary has no runner for.
 	errNotRun = errors.New("membership: no runner for the command's kind")
+	// errInvalidValue is a value the kit takes and Wappie stores not: an
+	// ai.integration_narrow's cap of 0 (the platform's P3), judged before
+	// the target, the role and "ended counts as done", so a rerun answers
+	// the same.
+	errInvalidValue = errors.New("membership: a command's value is not one Wappie stores")
 )
+
+// assistantTightening reports whether cmd is a tightening of the
+// integrations or mcp section (the kit's CommandKind.Tightening).
+func assistantTightening(cmd store.ContractCommand) bool {
+	k, ok := kc.CommandKindOf(App, cmd.Kind)
+	return ok && k.Tightening && assistantSection(k.Section)
+}
 
 // runCommand judges one row and runs its kind; false when neither a result
 // nor a failed run could be recorded.
@@ -95,10 +113,13 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 	code := func(c string) store.CommandResult { return store.CommandResult{Code: c} }
 
 	// R0.
-	if cmd.Producer != store.ProducerWappie || !slices.Contains(accepts(sw.mode(), cmd.Section), cmd.Kind) {
+	if cmd.Producer == store.ProducerWappieCloud {
+		return sw.refuseCloud(ctx, cmd)
+	}
+	if cmd.Producer != store.ProducerWappie || !slices.Contains(runsNow(sw.mode(), sw.assistants(), cmd.Section, cmd.Again), cmd.Kind) {
 		return refuse(code(kc.CodeKindNotAccepted), "R0")
 	}
-	docs, err := basedOnDocs(cmd.BasedOnDocs)
+	docs, err := store.BasedOnDocs(cmd.BasedOnDocs)
 	if err != nil {
 		return sw.unreadable(ctx, cmd, refuse)
 	}
@@ -138,9 +159,16 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 		}
 	}
 	if cmd.Workspace != nil {
-		// R3.
+		// R3. A tightening of the assistants' sections in a recorded
+		// workspace Wappie has no tenants row of goes to its act, which
+		// answers it ran with nothing written (the platform's conformance
+		// fix 1: there is nothing to take away there). A team the record
+		// holds closed is team_closed first, tenants row or none, as for
+		// every kind Wappie has the workspace of.
 		switch {
-		case !facts.Recorded, !facts.Local:
+		case !facts.Recorded:
+			return refuse(code(kc.CodeNotFound), "R3")
+		case !facts.Local && !assistantTightening(cmd):
 			return refuse(code(kc.CodeNotFound), "R3")
 		case facts.Status == "closed":
 			return refuse(code(kc.CodeTeamClosed), "R3")
@@ -175,6 +203,8 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 		return sw.unreadable(ctx, cmd, refuse)
 	case errors.Is(err, errNotOurs):
 		return refuse(code(kc.CodeNotFound), "R5")
+	case errors.Is(err, errInvalidValue):
+		return refuse(code(kc.CodeInvalidValue), "params")
 	case errors.Is(err, errNotRun):
 		return refuse(code(kc.CodeKindNotAccepted), "R0")
 	case errors.Is(err, store.ErrCommandFinished):
@@ -196,6 +226,26 @@ func (sw *settingsWork) runCommand(ctx context.Context, cmd store.ContractComman
 	l.log().Info("contract: a command was run", attrs...)
 	kick(sw.sections.wake)
 	return true
+}
+
+// refuseCloud is R0 for a wappie-cloud row (R7): kind_not_accepted at the
+// seq it was judged on, claimed for the leader, in one transaction that
+// takes the workspace's record and checks again that Wappie Cloud is stale
+// or off and that the row was not delivered again (store.RefuseCloudCommand).
+// Cloud's answer first, or Cloud fresh again, or the row delivered again
+// (ErrCommandFinished, ErrCloudCommandWaits) is no failure: the row is
+// Cloud's, and NextCommand no longer picks it.
+func (sw *settingsWork) refuseCloud(ctx context.Context, cmd store.ContractCommand) bool {
+	l, c := sw.l, sw.l.Members.Contract
+	err := c.RefuseCloudCommand(ctx, cmd.ID, store.CommandResult{Code: kc.CodeKindNotAccepted}, store.ProducerWappie)
+	switch {
+	case err == nil:
+		l.log().Info("contract: a command was refused", "id", cmd.ID, "kind", cmd.Kind, "code", kc.CodeKindNotAccepted, "at", "R0")
+		return true
+	case errors.Is(err, store.ErrCommandFinished), ctx.Err() != nil:
+		return true
+	}
+	return sw.runFailed(ctx, cmd, err)
 }
 
 // unreadable answers a row the executor cannot read invalid_command, with
@@ -255,24 +305,6 @@ func (sw *settingsWork) againWaits(ctx context.Context, cmd store.ContractComman
 	return true
 }
 
-// basedOnDocs reads a row's based_on.docs: the document versions, by sub,
-// the console drew the command from.
-func basedOnDocs(raw json.RawMessage) (map[uuid.UUID]int64, error) {
-	var docs map[string]int64
-	if err := json.Unmarshal(raw, &docs); err != nil {
-		return nil, err
-	}
-	out := make(map[uuid.UUID]int64, len(docs))
-	for s, v := range docs {
-		sub, err := uuid.Parse(s)
-		if err != nil {
-			return nil, err
-		}
-		out[sub] = v
-	}
-	return out, nil
-}
-
 // ourID is a target's id as one of Wappie's: a UUID written as Wappie
 // writes one, else errNotOurs.
 func ourID(s string) (uuid.UUID, error) {
@@ -321,15 +353,19 @@ func flagsParams(raw json.RawMessage) (before, after []string, err error) {
 
 // fresh is R4 for cmd, by actor on target (uuid.Nil for none), outside
 // any write transaction (the plan's 3.1): whether the hook refused it
-// (only with Enforce), or a read it needs that failed. A drop that keeps
+// (only at enforce), or a read it needs that failed. A drop that keeps
 // read, or a target who neither reads nor holds the key, asks nothing; a
 // number that is none of Wappie's is left to the act (not_found).
 func (sw *settingsWork) fresh(ctx context.Context, cmd store.ContractCommand, actor, target uuid.UUID) (bool, error) {
 	m, ws := sw.l.Members, *cmd.Workspace
 	var err error
 	switch cmd.Kind {
-	case kc.OpItemSyncStop, kc.OpItemSyncResume:
+	case kc.OpItemSyncStop, kc.OpItemSyncResume, kc.OpItemRelink, kc.OpMCPSendResume:
 		_, err = m.RequireFresh(ctx, cmd.Kind, ws, Party{User: actor, How: IfStale})
+	case kc.OpMCPSwitchOn:
+		// Turning on an assistant's switch widens what assistants read
+		// (the spec's 14.6), in every workspace.
+		_, err = m.RequireWidening(ctx, cmd.Kind, ws, Party{User: actor, How: IfStale})
 	case kc.OpItemFlagsRaise:
 		parties := []Party{{User: actor, How: IfStale}}
 		if target != actor {
@@ -387,6 +423,12 @@ func (sw *settingsWork) dispatch(ctx context.Context, cmd store.ContractCommand,
 		}
 		return acts.RegistrationDelete(ctx, run, row)
 	}
+	if cmd.Section == kc.SectionIntegrations {
+		return runAI(ctx, acts, run, cmd, target)
+	}
+	if cmd.Section == kc.SectionMCP {
+		return runMCP(ctx, acts, run, cmd, target, sw.cfg.Assistants)
+	}
 	item, err := ourID(target.Item)
 	if err != nil {
 		return store.ContractAct{}, err
@@ -412,6 +454,13 @@ func (sw *settingsWork) dispatch(ctx context.Context, cmd store.ContractCommand,
 		return acts.SyncResume(ctx, run, item)
 	case kc.OpItemSyncNow:
 		return acts.SyncNow(ctx, run, item)
+	case kc.OpItemRelink:
+		// params are {} (the kit checked them at take); a relink always
+		// carries an expires_at.
+		if cmd.ExpiresAt == nil {
+			return store.ContractAct{}, errUnreadable
+		}
+		return acts.Relink(ctx, run, item, numberacts.RelinkCmd{ExpiresAt: *cmd.ExpiresAt, BasedOnSeq: cmd.BasedOnSeq})
 	case kc.OpItemFlagsRaise, kc.OpItemFlagsDrop, kc.OpItemAccessRemove:
 		return runFlags(ctx, acts, run, cmd, item, person)
 	}
@@ -441,4 +490,147 @@ func runFlags(ctx context.Context, acts *numberacts.Runner, run numberacts.Run, 
 		return store.ContractAct{}, errUnreadable
 	}
 	return act, err
+}
+
+// runAI runs an AI kind (R4) on its target's row: a narrowing's params
+// first, member by member as the kit read them (a cap of 0 is
+// errInvalidValue, before anything else, P3), then the row's id as one of
+// Wappie's (a non-UUID is errNotOurs, not_found: it was never Wappie's).
+func runAI(ctx context.Context, acts *numberacts.Runner, run numberacts.Run, cmd store.ContractCommand, target kc.CommandTarget) (store.ContractAct, error) {
+	var narrow store.AINarrow
+	var deleteResults bool
+	switch cmd.Kind {
+	case kc.OpAIIntegrationNarrow:
+		n, err := narrowParams(cmd.Params)
+		if err != nil {
+			return store.ContractAct{}, err
+		}
+		narrow = n
+	case kc.OpAIIntegrationRevoke:
+		var p map[string]json.RawMessage
+		if json.Unmarshal(cmd.Params, &p) != nil || json.Unmarshal(p["delete_results"], &deleteResults) != nil {
+			return store.ContractAct{}, errUnreadable
+		}
+	}
+	row, err := ourID(target.Row)
+	if err != nil {
+		return store.ContractAct{}, err
+	}
+	var act store.ContractAct
+	switch cmd.Kind {
+	case kc.OpAIProviderKeyDelete:
+		act, err = acts.AIProviderKeyDelete(ctx, run, row)
+	case kc.OpAIIntegrationNarrow:
+		act, err = acts.AIIntegrationNarrow(ctx, run, row, narrow)
+	case kc.OpAIIntegrationRevoke:
+		act, err = acts.AIIntegrationRevoke(ctx, run, row, deleteResults)
+	default:
+		return store.ContractAct{}, errNotRun
+	}
+	if errors.Is(err, store.ErrInvalidNarrow) {
+		return store.ContractAct{}, errUnreadable
+	}
+	return act, err
+}
+
+// narrowParams reads an ai.integration_narrow's params as the kit read
+// them: after holds exactly one of paused (true), cap (a number) or
+// function:<id> (false); a cap of 0 is errInvalidValue.
+func narrowParams(raw json.RawMessage) (store.AINarrow, error) {
+	var p map[string]json.RawMessage
+	var after map[string]json.RawMessage
+	if json.Unmarshal(raw, &p) != nil || json.Unmarshal(p["after"], &after) != nil || len(after) != 1 {
+		return store.AINarrow{}, errUnreadable
+	}
+	for member, v := range after {
+		switch {
+		case member == "paused":
+			var paused bool
+			if json.Unmarshal(v, &paused) != nil || !paused {
+				return store.AINarrow{}, errUnreadable
+			}
+			return store.AINarrow{Pause: true}, nil
+		case member == "cap":
+			var limit int64
+			if json.Unmarshal(v, &limit) != nil || limit < 0 {
+				return store.AINarrow{}, errUnreadable
+			}
+			if limit == 0 {
+				return store.AINarrow{}, errInvalidValue
+			}
+			return store.AINarrow{CapSet: true, Cap: limit}, nil
+		case strings.HasPrefix(member, "function:"):
+			var on bool
+			if json.Unmarshal(v, &on) != nil || on {
+				return store.AINarrow{}, errUnreadable
+			}
+			return store.AINarrow{Function: strings.TrimPrefix(member, "function:")}, nil
+		}
+	}
+	return store.AINarrow{}, errUnreadable
+}
+
+// runMCP runs an MCP kind (R5) on its target: a switch kind on the switch
+// the kit checked (one of the four; another is errUnreadable), switch_on
+// with its params' before.set as the kit read it and the operator's half
+// of the workspace from cfg (store.MCPSwitchGate: the deployment's default,
+// and each switch's operator as the mcp section shows it, the platform's
+// P4); a row kind on the row's id as one of Wappie's (a non-UUID is
+// errNotOurs, not_found: it was never Wappie's).
+func runMCP(ctx context.Context, acts *numberacts.Runner, run numberacts.Run, cmd store.ContractCommand, target kc.CommandTarget,
+	cfg AssistantsConfig) (store.ContractAct, error) {
+	var act store.ContractAct
+	var err error
+	switch cmd.Kind {
+	case kc.OpMCPSwitchOn:
+		before, perr := switchBefore(cmd.Params)
+		if perr != nil {
+			return store.ContractAct{}, perr
+		}
+		gate := store.MCPSwitchGate{Default: cfg.WorkspaceDefault, Own: operatorOf(cfg, run.Workspace).Own()}
+		act, err = acts.MCPSwitchOn(ctx, run, target.Switch, before, gate)
+	case kc.OpMCPSwitchOff:
+		act, err = acts.MCPSwitchOff(ctx, run, target.Switch)
+	default:
+		row, rerr := ourID(target.Row)
+		if rerr != nil {
+			return store.ContractAct{}, rerr
+		}
+		switch cmd.Kind {
+		case kc.OpMCPConnectionRevoke:
+			act, err = acts.MCPConnectionRevoke(ctx, run, row)
+		case kc.OpMCPConnectionSeen:
+			act, err = acts.MCPConnectionSeen(ctx, run, row)
+		case kc.OpMCPSendPause:
+			act, err = acts.MCPSendPause(ctx, run, row)
+		case kc.OpMCPSendResume:
+			act, err = acts.MCPSendResume(ctx, run, row)
+		case kc.OpMCPLegacyTokenRevoke:
+			act, err = acts.MCPLegacyTokenRevoke(ctx, run, row)
+		default:
+			return store.ContractAct{}, errNotRun
+		}
+	}
+	if errors.Is(err, store.ErrInvalidSwitch) {
+		return store.ContractAct{}, errUnreadable
+	}
+	return act, err
+}
+
+// switchBefore reads an mcp.switch_on's params.before.set as the kit read
+// it, member by member: true, false or null (nil).
+func switchBefore(raw json.RawMessage) (*bool, error) {
+	var p, before map[string]json.RawMessage
+	if json.Unmarshal(raw, &p) != nil || json.Unmarshal(p["before"], &before) != nil {
+		return nil, errUnreadable
+	}
+	v, ok := before["set"]
+	if !ok {
+		return nil, errUnreadable
+	}
+	var set *bool
+	if json.Unmarshal(v, &set) != nil {
+		return nil, errUnreadable
+	}
+	return set, nil
 }

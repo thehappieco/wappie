@@ -111,7 +111,7 @@ func (h *Handler) listInvitations(w http.ResponseWriter, r *http.Request) {
 	send(w, http.StatusOK, map[string]any{"invites": out})
 }
 func (h *Handler) invitationAction(w http.ResponseWriter, r *http.Request) {
-	_, user, ok := h.authenticate(w, r)
+	session, user, ok := h.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -135,7 +135,7 @@ func (h *Handler) invitationAction(w http.ResponseWriter, r *http.Request) {
 	if strings.HasSuffix(r.URL.Path, "/regenerate") {
 		// A platform account regenerates no person's code: that would
 		// issue a new invitation (DS53). A service's still regenerates.
-		code, inv, e := h.Users.RegenerateInvitation(r.Context(), user.TenantID, user.ID, id, h.platformManaged(user))
+		code, inv, e := h.Users.RegenerateInvitation(r.Context(), user.TenantID, user.ID, session.ID, id, h.platformManaged(user))
 		if e != nil {
 			h.memberError(w, e)
 			return

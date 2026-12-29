@@ -41,7 +41,9 @@ const (
 // "c:" and the id for a connection that only flipped between online and
 // offline, "u:" and a user's id for that person's notices, and "due" when
 // a section or a person was made due sooner, is new, or its park was
-// released.
+// released; and, since R7 (contract_cloud.go), "r" for a result Wappie
+// Cloud wrote (the leader posts it at once) and CloudMeasurePrefix and a
+// workspace's id for Cloud to measure it again (Cloud's alone).
 const ContractSettingsChannel = "wappie_contract_settings"
 
 // The classes of the settings part's ERRORs, kept by RecordError in
@@ -95,6 +97,10 @@ type ContractSettingsState struct {
 	// before it is sent only when today's rule gives the same.
 	LabelCutoverAt time.Time
 	UpdatedAt      time.Time
+	// Assistants is the assistants switch (0056; AssistantsOff or
+	// AssistantsOn): off, the integrations and mcp sections go with
+	// accepts [] whatever the mode.
+	Assistants string
 }
 
 // Effective is the mode this binary acts on: one it does not know, which a
@@ -113,12 +119,12 @@ func (s ContractSettingsState) Following() bool { return s.Effective() != Settin
 
 const settingsStateColumns = `mode, mode_changed_at, feed_cursor, first_read_at, read_at,
 	coalesce(feed_error, ''), feed_error_at, coalesce(results_error, ''), results_error_at, invalid_at,
-	label_cutover_at, updated_at`
+	label_cutover_at, updated_at, assistants`
 
 func scanSettingsState(row pgx.Row) (ContractSettingsState, error) {
 	var s ContractSettingsState
 	err := row.Scan(&s.Mode, &s.ModeChangedAt, &s.FeedCursor, &s.FirstReadAt, &s.ReadAt, &s.FeedError, &s.FeedErrorAt,
-		&s.ResultsError, &s.ResultsErrorAt, &s.InvalidAt, &s.LabelCutoverAt, &s.UpdatedAt)
+		&s.ResultsError, &s.ResultsErrorAt, &s.InvalidAt, &s.LabelCutoverAt, &s.UpdatedAt, &s.Assistants)
 	return s, err
 }
 

@@ -10,6 +10,10 @@ import (
 	"whatserver2/internal/store"
 )
 
+// serviceKeptMessage answers a change of a service account kept only for
+// its keys, which the server's operator alone ends.
+const serviceKeptMessage = "this service account is kept only for the keys of its numbers; ask the server's operator to end it"
+
 func (h *Handler) memberError(w http.ResponseWriter, err error) {
 	var deleted *store.ErrLastReaderOfDeleted
 	switch {
@@ -21,9 +25,12 @@ func (h *Handler) memberError(w http.ResponseWriter, err error) {
 			Numbers []store.DeletedNumberRef `json:"numbers,omitempty"`
 		}{wireError{Code: "last_reader_of_deleted", Message: "this person holds the last key of a deleted number that is not purged yet; " +
 			"wait for its purge, or recover it and share its key with someone else first"}, deleted.Numbers})
+	case errors.Is(err, store.ErrNoSession):
+		// Ended between authenticate and the write.
+		fail(w, http.StatusUnauthorized, "unauthorized", "that session has expired")
 	case errors.Is(err, store.ErrPersonalWorkspace):
 		fail(w, http.StatusConflict, "personal_workspace", "create a team workspace to invite people")
-	case errors.Is(err, store.ErrInvitationsPaused):
+	case errors.Is(err, store.ErrInvitationsPaused), errors.Is(err, store.ErrMembershipHeld):
 		invitationsPaused(w)
 	case errors.Is(err, store.ErrTokensAreThePlatforms):
 		tokensAreThePlatforms(w)
@@ -49,6 +56,8 @@ func (h *Handler) memberError(w http.ResponseWriter, err error) {
 		fail(w, http.StatusConflict, "last_owner", "the workspace must retain an active owner")
 	case errors.Is(err, store.ErrLastDeviceReader):
 		fail(w, http.StatusConflict, "last_device_reader", "give another active member read access to this number before removing its last reader")
+	case errors.Is(err, store.ErrServiceKept):
+		fail(w, http.StatusConflict, "service_kept", serviceKeptMessage)
 	case errors.Is(err, store.ErrInvalidMembership):
 		fail(w, http.StatusBadRequest, "bad_request", "invalid role, status or invitation address")
 	case errors.Is(err, store.ErrNotFound):
@@ -61,7 +70,9 @@ func (h *Handler) memberError(w http.ResponseWriter, err error) {
 
 // invitationsPaused answers a person invitation into a team The Happie Co
 // names, issued or redeemed (the plan's DB6): 409, and no link to the
-// platform's Members page, whose invitations reach Wappie only at enforce.
+// platform's Members page, whose invitations reach Wappie only at enforce. A
+// person whose removal is held gets it too, in every mode: no way in but the
+// hold's end works for them.
 func invitationsPaused(w http.ResponseWriter) {
 	fail(w, http.StatusConflict, "invitations_paused", "people join this team through The Happie Co; "+
 		"person invitations are paused here until Wappie applies the platform's members")
@@ -140,8 +151,19 @@ func (h *Handler) updateMember(w http.ResponseWriter, r *http.Request) {
 // step-up. The store checks the live role again under the workspace's
 // lock, and lets the override through only where the platform will mail
 // the other owners; elsewhere it answers last_reader_of_deleted, as
-// without the flag.
+// without the flag. Where the platform manages the members nobody is asked
+// for a step-up: managed_elsewhere comes first, and the store decides that
+// again under the lock too.
 func (h *Handler) strandOverride(w http.ResponseWriter, r *http.Request, session store.Session, user store.User) bool {
+	managed, err := h.Users.MembersManaged(r.Context(), user.TenantID)
+	if err != nil {
+		h.memberError(w, err)
+		return false
+	}
+	if managed {
+		managedElsewhere(w)
+		return false
+	}
 	if user.Role != "owner" {
 		h.memberError(w, store.ErrOwnerOnly)
 		return false
@@ -220,7 +242,7 @@ func (h *Handler) inviteMember(w http.ResponseWriter, r *http.Request) {
 		if !h.stepUpFresh(w, r, session) {
 			return
 		}
-		invite, invitation, err := h.Users.NewProvisionalServiceInvitation(r.Context(), user.TenantID, user.ID)
+		invite, invitation, err := h.Users.NewProvisionalServiceInvitationInSession(r.Context(), user.TenantID, user.ID, session.ID)
 		if err != nil {
 			h.memberError(w, err)
 			return
@@ -241,7 +263,7 @@ func (h *Handler) inviteMember(w http.ResponseWriter, r *http.Request) {
 		membership.Party{User: user.ID, How: membership.IfStale}) {
 		return
 	}
-	invite, invitation, err := h.Users.NewMemberInvitation(r.Context(), user.TenantID, user.ID, req.Role, req.Email)
+	invite, invitation, err := h.Users.NewMemberInvitationInSession(r.Context(), user.TenantID, user.ID, session.ID, req.Role, req.Email)
 	if err != nil {
 		h.memberError(w, err)
 		return

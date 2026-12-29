@@ -7,13 +7,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"go.mau.fi/whatsmeow/types"
 
 	"whatserver2/internal/pg"
+	"whatserver2/internal/relink"
 	"whatserver2/internal/store"
 	"whatserver2/internal/wa"
 	"whatserver2/internal/wsapi"
@@ -200,6 +203,16 @@ func TestFailedResumeKeepsItsPauseCause(t *testing.T) {
 			_, err := c.devices.PauseForMove(ctx, c.tenant, device)
 			return err
 		}, store.PauseForMove},
+		// A person holds the key again, so the start is tried.
+		{"a pause for no reader", func() error {
+			c.reads(t, c.owner, device)
+			ctx := context.Background()
+			c.scoped(ctx, t, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `UPDATE devices SET paused = true, pause_cause = 'no_reader' WHERE id = $1`, device)
+				return err
+			})
+			return nil
+		}, store.PauseForNoReader},
 	} {
 		// Live and offline again, as before each start.
 		if err := c.devices.SetPaused(ctx, c.tenant.String(), device.String(), false); err != nil {
@@ -215,6 +228,77 @@ func TestFailedResumeKeepsItsPauseCause(t *testing.T) {
 		if got := cause(); got != pause.want {
 			t.Fatalf("a failed start after %s: pause_cause %q, want %q", pause.name, got, pause.want)
 		}
+	}
+}
+
+// TestNoReaderOverTheSocket: device.start of a number Wappie paused because
+// nobody can read it is refused with what to do, before and after a stop,
+// which is answered as done; once a person holds the key, it runs.
+func TestNoReaderOverTheSocket(t *testing.T) {
+	c := newDeletionConsoleWith(t, deletionOptions{registry: true})
+	ctx := context.Background()
+	device := c.linkedDevice(t, "Vendas")
+	ref := wsapi.DeviceRef{DeviceID: device.String()}
+	owner := wsapi.Hello{Session: c.token}
+	c.scoped(ctx, t, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE devices SET paused = true, pause_cause = 'no_reader' WHERE id = $1`, device)
+		return err
+	})
+	refused := func(what string) {
+		t.Helper()
+		e := wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceStart, ref), wsapi.ErrCodeConflict)
+		if e.Message != "nobody holds this number's key, so it cannot be resumed; give a person access first" {
+			t.Fatalf("%s: %q", what, e.Message)
+		}
+		if d, err := c.devices.Get(context.Background(), c.tenant.String(), device.String()); err != nil || !d.Paused || d.PauseCause != store.PauseForNoReader {
+			t.Fatalf("%s: %+v %v", what, d, err)
+		}
+	}
+	refused("a start")
+	if f := ask(t, c.console, owner, wsapi.TypeDeviceStop, ref); f.Type != wsapi.TypeDeviceStatus {
+		t.Fatalf("the stop: %s %s", f.Type, f.Payload)
+	}
+	refused("a stop, then a start")
+	c.reads(t, c.owner, device)
+	if f := ask(t, c.console, owner, wsapi.TypeDeviceStart, ref); f.Type != wsapi.TypeDeviceStatus {
+		t.Fatalf("a start with a key holder: %s %s", f.Type, f.Payload)
+	}
+	if c.paused(t, c.tenant, device) {
+		t.Fatal("the start left the number paused")
+	}
+}
+
+// TestTransferRefusedForAHold: a number an open hold names is refused by the
+// preview, with its reason code, and by the move, as a conflict that pauses
+// nothing and names nobody.
+func TestTransferRefusedForAHold(t *testing.T) {
+	c := newDeletionConsole(t)
+	ctx := context.Background()
+	device := c.linkedDevice(t, "Vendas")
+	c.reads(t, c.owner, device)
+	personal := c.personalOf(t, c.owner)
+	owner := wsapi.Hello{Session: c.token}
+	gone, _ := c.person(t, "ana", "member")
+	c.scoped(ctx, t, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM workspace_memberships WHERE tenant_id = $1 AND user_id = $2`, c.tenant, gone); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `WITH h AS (INSERT INTO contract_holds (id, workspace_id, user_id, sub, role, opened_by, operator, strands)
+				VALUES (gen_random_uuid(), $1, $2, gen_random_uuid(), 'member', 'operator', 'op', 1) RETURNING id)
+			INSERT INTO contract_held_permissions (hold_id, tenant_id, device_id, can_read, can_send, can_manage)
+			SELECT id, $1, $3, true, true, false FROM h`, c.tenant, gone, device)
+		return err
+	})
+	p := payload[store.PersonalTransferPreview](t, ask(t, c.console, owner, wsapi.TypeDeviceTransferPreview, wsapi.DeviceRef{DeviceID: device.String()}))
+	if p.Eligible || p.ReasonCode != "number_held_removal" || p.Reason == "" || len(p.Others) != 0 {
+		t.Fatalf("the preview: %+v", p)
+	}
+	e := wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceTransfer, transferFrame(device, personal)), wsapi.ErrCodeConflict)
+	if e.Message != p.Reason || len(e.Others) != 0 {
+		t.Fatalf("the move: %+v", e)
+	}
+	if c.paused(t, c.tenant, device) {
+		t.Fatal("a refused move paused the number")
 	}
 }
 
@@ -521,4 +605,135 @@ func waitWaiting(t *testing.T, c *deletionConsole, pid uint32, n int) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("fewer than %d transactions waited", n)
+}
+
+// TestTransferWaitsForARelink: a move of a number a relink pairs is
+// item_busy before anything is paused, and the relink is left running
+// (DS56): one this process runs as a console relink or pairs in its
+// registry (the sheet's), with the seconds left, and one another
+// process pairs (its relink's hold, store.RelinkHoldKey), with WhatsApp's
+// whole window. A device lock another process keeps for a logged-out
+// number it has yet to let go is no relink: the store refuses the move,
+// the pause undone. A number whose relink ended moves; the move holds its
+// workspace while it runs, and lets go once it ended.
+func TestTransferWaitsForARelink(t *testing.T) {
+	ctx := context.Background()
+	var moving atomic.Bool
+	var c *deletionConsole
+	relinks := &relink.Running{}
+	c = newDeletionConsoleWith(t, deletionOptions{relinks: relinks, registry: true,
+		transfer: func(ctx context.Context, source, actor, device, target uuid.UUID) (store.PersonalTransferPreview, error) {
+			running, err := c.devices.MoveRunning(ctx, source)
+			if err != nil {
+				return store.PersonalTransferPreview{}, err
+			}
+			moving.Store(running)
+			return c.devices.TransferPersonal(ctx, source, actor, device, target)
+		}})
+	personal := c.personalOf(t, c.owner)
+	owner := wsapi.Hello{Session: c.token}
+	device := c.linkedDevice(t, "Vendas")
+	c.reads(t, c.owner, device)
+	if err := c.devices.SetStatus(ctx, c.tenant.String(), device.String(), wa.StatusLoggedOut, "unlinked (logged out)"); err != nil {
+		t.Fatal(err)
+	}
+	pauseSeq := func() int64 {
+		t.Helper()
+		row, err := c.devices.RelinkRow(ctx, c.tenant, device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row.PauseSeq
+	}
+
+	// Another process keeps the device lock of a client it has yet to
+	// let go: no relink pairs, and the store refuses the move.
+	stale, ok, err := pg.NewLocker(c.pool).TryLock(ctx, wa.DeviceLockKey(device.String()))
+	if err != nil || !ok {
+		t.Fatalf("the other process's device lock: %v %v", ok, err)
+	}
+	defer stale()
+	if e := wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceTransfer, transferFrame(device, personal)), wsapi.ErrCodeConflict); e.RetryAfter != 0 {
+		t.Fatalf("a device lock elsewhere: %+v", e)
+	}
+	if c.paused(t, c.tenant, device) {
+		t.Fatal("a refused move left the number paused")
+	}
+	// Every answer goes once the move's hold is gone.
+	if running, err := c.devices.MoveRunning(ctx, c.tenant); err != nil || running {
+		t.Fatalf("a failed move kept its hold: %v %v", running, err)
+	}
+	stale()
+	seq := pauseSeq()
+
+	// Another process pairs it: its relink holds the number.
+	release, ok, err := pg.NewLocker(c.pool).TryLock(ctx, store.RelinkHoldKey(device))
+	if err != nil || !ok {
+		t.Fatalf("the other process's relink hold: %v %v", ok, err)
+	}
+	// Released on every path: a pool cannot close while its lock is held.
+	defer release()
+	e := wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceTransfer, transferFrame(device, personal)), wsapi.ErrCodeItemBusy)
+	if e.RetryAfter != int(wa.PairWindow/time.Second) || e.Message == "" {
+		t.Fatalf("a relink in another process: %+v", e)
+	}
+	if c.paused(t, c.tenant, device) || pauseSeq() != seq {
+		t.Fatal("a refused move paused the number")
+	}
+	if running, err := c.devices.MoveRunning(ctx, c.tenant); err != nil || running {
+		t.Fatalf("a refused move kept its hold: %v %v", running, err)
+	}
+	release()
+
+	// This process runs it as a console relink: refused, never cancelled
+	// (a cancel would end the session recorded here, which is nil).
+	relinks.Add(device, uuid.New(), nil)
+	wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceTransfer, transferFrame(device, personal)), wsapi.ErrCodeItemBusy)
+	if c.paused(t, c.tenant, device) || pauseSeq() != seq || !relinks.Has(device) {
+		t.Fatal("a refused move paused the number or ended its relink")
+	}
+	relinks.Remove(device, nil)
+
+	// This process's registry pairs it, as the sheet's relink does: the
+	// seconds left in WhatsApp's window, and the pairing runs on.
+	pairing, err := c.registry.StartPairing(ctx, c.tenant.String(), device.String(), wa.ReceiptPolicy{Mode: wa.ModePassive},
+		wa.PairOptions{Method: wa.PairByQR, Relink: &wa.Relink{
+			Expect: wa.Identity{PN: types.NewJID("155501000951", types.DefaultUserServer), LID: types.NewJID("100000000000951", types.HiddenUserServer)},
+			Attach: func(context.Context, wa.Identity) error { return errors.New("no scan here") },
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pairing.Cancel()
+	e = wantError(t, ask(t, c.console, owner, wsapi.TypeDeviceTransfer, transferFrame(device, personal)), wsapi.ErrCodeItemBusy)
+	if e.RetryAfter < 1 || e.RetryAfter > int(wa.PairWindow/time.Second) {
+		t.Fatalf("a pairing here: %+v", e)
+	}
+	if c.paused(t, c.tenant, device) || pauseSeq() != seq {
+		t.Fatal("a refused move paused the number")
+	}
+	if _, ok := c.registry.PairingSince(device.String()); !ok {
+		t.Fatal("a refused move ended the pairing")
+	}
+	pairing.Cancel()
+	for range pairing.Events() {
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for c.registry.Holds(device.String()) {
+		if time.Now().After(deadline) {
+			t.Fatal("the cancelled pairing kept the number")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Once the relink ended, it moves, holding its workspace meanwhile.
+	if f := ask(t, c.console, owner, wsapi.TypeDeviceTransfer, transferFrame(device, personal)); f.Type != wsapi.TypeDeviceTransferred {
+		t.Fatalf("the move: %s %s", f.Type, f.Payload)
+	}
+	if !moving.Load() {
+		t.Fatal("the move did not hold its workspace")
+	}
+	if running, err := c.devices.MoveRunning(ctx, c.tenant); err != nil || running {
+		t.Fatalf("the move kept its hold: %v %v", running, err)
+	}
 }

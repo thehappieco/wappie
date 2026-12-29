@@ -11,6 +11,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +28,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store/sqlstore"
 
 	"whatserver2/internal/access"
 	"whatserver2/internal/aiapi"
@@ -42,6 +45,7 @@ import (
 	"whatserver2/internal/media"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/migrate"
+	"whatserver2/internal/numalert"
 	"whatserver2/internal/obs"
 	"whatserver2/internal/pg"
 	"whatserver2/internal/ratelimit"
@@ -53,34 +57,62 @@ import (
 	"whatserver2/internal/wsapi"
 )
 
+// stderr is where this program writes what does not go through its logger. A
+// unit's stderr is its journal, so it is masked as the log is.
+var stderr = obs.Stderr(os.Stderr)
+
 func main() {
-	err := runCommand(os.Args[1:], serve)
+	log.SetOutput(stderr)
+	os.Exit(exitCode(runCommand(os.Args[1:], serve), stderr))
+}
+
+// exitCode prints what a command ended with and returns its exit code.
+func exitCode(err error, stderr io.Writer) int {
 	var usage usageError
 	if errors.As(err, &usage) {
-		fmt.Fprintf(os.Stderr, "%v\n\n%s", err, commandList)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "%v\n\n%s", err, commandList) //nolint:errcheck // nowhere is left to say so
+		return 2
 	}
 	var exit exitError
 	if errors.As(err, &exit) {
 		if exit.err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", exit.err)
+			fmt.Fprintf(stderr, "%v\n", exit.err) //nolint:errcheck // as above
 		}
-		os.Exit(exit.code)
+		return exit.code
 	}
 	if err != nil {
 		// The logger may not exist yet if configuration itself failed.
-		fmt.Fprintf(os.Stderr, "fatal: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "fatal: %v\n", err) //nolint:errcheck // as above
+		return 1
 	}
+	return 0
 }
 
 // commandList is what an unknown command line prints.
-const commandList = `usage: whatserverd [serve]
+const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
        whatserverd bootstrap | tenants | key | device-key | invite | reset-archive | storage |
-                   retention | erase | reproject | mcp-relay-secret | devices | deletions ...
+                   retention | erase | reproject | mcp-relay-secret | devices | deletions |
+                   reader-alert-test ...
+       whatserverd backup-alert -newest STAMP | -none
+       whatserverd datacheck [-workspace ID] [-out FILE] [-objects ...] | compare [-expect E] BEFORE AFTER
        whatserverd contract check [--other|--only-current|--only-other] | status [--check] |
-                   diff [--tenant T] | mode off|observe | settings off|read|on|status |
-                   tokens on|off|status
+                   diff [--tenant T] | mode off|observe |
+                   mode enforce -digest HEX -by NAME | settings off|read|on|status |
+                   tokens on|off|status |
+                   entitlements off|observe|usage|hold|release|status |
+                   trial-key init|check --probe|suspend|resume | cloud on|off|status |
+                   assistants on|off|status |
+                   apply -dry-run [-sub S] | apply -read HEX -by NAME | ask [-wait 2m] |
+                   holds [-all] [-sub S] | holds told|lift H -by NAME |
+                   holds release H [-unreadable N -by NAME] |
+                   member remove -workspace W -sub S|-user U -dry-run|-by NAME |
+                   account lift|adopt -sub S -by NAME | team lift|adopt -workspace W -by NAME |
+                   services | services end -workspace W -user U [-confirmed -by NAME] |
+                   services inviter -workspace W -user U -sub S|-none -by NAME |
+                   closings [-all] [-check-rollback] | closings show S |
+                   closings approve S [-numbers N -by NAME [-now]] |
+                   closings cancel S -by NAME [-partly] | closings restart S -by NAME |
+                   snapshot WORKSPACE | recovery-notice on|off [-all]|status|closed -sub S
        whatserverd tokens suspend [-note N] SELECTOR|TOKEN|- | suspend -replay F |
                    lift SELECTOR|TOKEN|- | list | retire-keys -dry-run|-apply -confirm N
        whatserverd contract-secret seal | promote | unpromote | drop | reset | capabilities ...
@@ -109,17 +141,24 @@ func (e exitError) Error() string {
 func (e exitError) Unwrap() error { return e.err }
 
 // runCommand runs the command args name. It serves only with no arguments,
-// or with serve alone: anything else it does not know is a usage error, and
-// opens nothing. Serving migrates the database, resumes every number and
-// starts the janitor, whose first pass purges what is due, so a mistyped
-// command (deletion for deletions, a stray -h) must never fall through to
-// it, least of all while a restore has wappie-api stopped.
-func runCommand(args []string, serve func() error) error {
-	if len(args) == 0 || len(args) == 1 && args[0] == "serve" {
-		return serve()
+// or with serve and the flags it knows (parseServe): anything else it does
+// not know is a usage error, and opens nothing. Serving migrates the
+// database, resumes every number and starts the janitor, whose first pass
+// purges what is due, so a mistyped command (deletion for deletions, a
+// stray -h, -maint for -maintenance) must never fall through to it, least
+// of all while a restore has wappie-api stopped.
+func runCommand(args []string, serve func(serveOptions) error) error {
+	if len(args) == 0 {
+		return serve(serveOptions{})
 	}
 	rest := args[1:]
 	switch args[0] {
+	case "serve":
+		opts, err := parseServe(rest)
+		if err != nil {
+			return err
+		}
+		return serve(opts)
 	case "bootstrap":
 		return bootstrap(rest)
 	case "tenants":
@@ -152,6 +191,12 @@ func runCommand(args []string, serve func() error) error {
 		return tokensCommand(rest, os.Stdin, os.Stdout)
 	case "contract-secret":
 		return contractSecret(rest, defaultSecretCommand())
+	case "reader-alert-test":
+		return readerAlertTest(rest, os.Stdout)
+	case "backup-alert":
+		return backupAlert(rest, os.Stdout)
+	case "datacheck":
+		return datacheckCommand(rest, os.Stdout, stderr)
 	}
 	return usageError{arg: strings.Join(args, " ")}
 }
@@ -184,6 +229,12 @@ type app struct {
 	unlinker sessionUnlinker
 	router   *ingest.Router
 	ws       *wsapi.Server
+	// relink links a logged-out number again, from the socket's pair frame
+	// and from the console's item.relink alike (decision 0057); relinks are
+	// the process's console relinks, which a stop, a deletion, a transfer
+	// and the end of leadership cancel. relink is nil without a registry.
+	relink   *relink.Service
+	relinks  *relink.Running
 	calls    *calling.Service
 	web      *webui.Handler
 	passkeys *authapi.PasskeyProvider
@@ -211,6 +262,10 @@ type app struct {
 	// operator's configuration beneath them: every gate on text,
 	// attachments, drafts and AI asks them (docs/mcp-enclave.md §19.35).
 	switches *mcpauth.WorkspaceSwitches
+	// numberAlerts mails the operator about numbers that are not online
+	// (docs/deployment.md, "Number offline alerts"), nil when off; begin
+	// builds it, and the supervisor's passes feed it.
+	numberAlerts *numalert.Alerts
 	// ledger is the deletion ledger (WS_DELETION_LEDGER), nil when none is
 	// configured: every deletion, recovery, purge and move is appended to
 	// it after its commit, and a restore replays it.
@@ -223,6 +278,8 @@ type app struct {
 	purgeTurn atomic.Uint64
 	// compacted is when this process last compacted the ledger.
 	compacted time.Time
+	// ownNameSteps replace refreshNames' steps: a test's, from serveOptions.
+	ownNameSteps []nameStep
 	// contract is the client of the platform's product contract, and
 	// secrets loads its secret; both nil unless a transport is configured
 	// (WS_CONTRACT_SOCKET).
@@ -235,18 +292,34 @@ type app struct {
 	members *membership.Members
 	// leader follows the contract's feed and runs its round and sweep, in
 	// the one process of the database that holds the contract's lock; nil
-	// unless a transport is configured.
+	// unless a transport is configured, and in a maintenance start.
 	leader *membership.Leader
 	// checker authenticates and authorizes every request of REST, media,
 	// upload and the socket, platform tokens included: their switches,
-	// failure limits, usage counters and NOTIFY watch are its own.
+	// failure limits, usage counters and NOTIFY watch are its own
+	// (newChecker).
 	checker *access.Checker
+	// maintenance is a maintenance start's limits (serve -maintenance),
+	// nil on a normal start and in every other command.
+	maintenance *maintenance
+	// started names what serve started beside its listener (begin), in
+	// order: nothing in a maintenance start.
+	started []string
 }
 
 // setup opens every dependency and runs migrations. The returned close
 // function tears them down in reverse.
 func setup(ctx context.Context, withWA bool) (*app, func(), error) {
 	return setupWith(ctx, withWA, true)
+}
+
+// setupMaintenance opens what a maintenance start serves with, and changes
+// nothing on the way: it refuses a database whose schema is not exactly
+// this binary's rather than migrating it, opens whatsmeow's session store
+// without upgrading it, checks the bucket without creating it and writes
+// no object, and builds no call service.
+func setupMaintenance(ctx context.Context, m *maintenance) (*app, func(), error) {
+	return setupOpts(ctx, true, false, m)
 }
 
 // setupCurrent opens what a command needs without migrating, and refuses a
@@ -258,6 +331,10 @@ func setupCurrent(ctx context.Context) (*app, func(), error) {
 }
 
 func setupWith(ctx context.Context, withWA, migrations bool) (*app, func(), error) {
+	return setupOpts(ctx, withWA, migrations, nil)
+}
+
+func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance) (*app, func(), error) {
 	// Convenience for local development. Real environment variables always
 	// take precedence, and a missing file is not an error.
 	if err := config.LoadDotEnv(".env"); err != nil {
@@ -315,24 +392,14 @@ func setupWith(ctx context.Context, withWA, migrations bool) (*app, func(), erro
 		limits:            ratelimit.DefaultAuth(cfg.TrustedProxies),
 		setups:            ratelimit.DefaultSetups(cfg.TrustedProxies),
 		workspaceSessions: ratelimit.DefaultWorkspaceSessions(cfg.TrustedProxies),
+		maintenance:       maint,
 	}
 	// The contract's part in signing in and its freshness hook, in every
 	// configuration: the socket's acts ask it from the first frame
 	// (startContract gives it its transport).
-	a.members = &membership.Members{Contract: store.NewContract(pools.API), Tokens: store.NewTokens(pools.API), Log: lg}
-	// One checker for every transport. Platform tokens read the
-	// workspaces' own text and attachments switches in SQL, beneath the
-	// operator's default and deny list, whether or not the connector is on:
-	// nothing is loaded for them, so nothing can fail to load.
-	tokens := store.NewTokens(pools.API)
-	a.checker = &access.Checker{
-		Keys: a.apiKeys, Users: a.users, Tokens: tokens,
-		Switches: store.TokenSwitches{Default: cfg.MCP.WorkspaceDefault, Deny: cfg.MCP.DenyTenants},
-		Use:      &access.TokenUse{Store: tokens, Log: lg},
-		Limits:   access.NewTokenLimits(cfg.TrustedProxies, lg),
-		Watch:    access.NewTokenWatch(),
-		Log:      lg,
-	}
+	a.members = &membership.Members{Contract: store.NewContract(pools.API), Tokens: store.NewTokens(pools.API), Log: lg,
+		Trial: trialKeyConfig(cfg.Contract), NoApply: maint != nil, Ledger: a.exportLedger}
+	a.checker = a.newChecker()
 	if cfg.Deletion.Ledger != "" {
 		a.ledger = &ledger.File{Path: cfg.Deletion.Ledger}
 	}
@@ -385,10 +452,17 @@ func setupWith(ctx context.Context, withWA, migrations bool) (*app, func(), erro
 		return nil, nil, err
 	}
 
+	wa.LogSignal(lg)
+
 	// whatsmeow owns the schema of its own tables and runs its own migrations,
 	// so it gets its own connection rather than sharing one of ours. Two
 	// systems responsible for one database's shape is a bad trade.
-	container, err := wa.OpenContainer(ctx, cfg.Postgres.DSN, lg)
+	var container *sqlstore.Container
+	if maint != nil {
+		container, err = wa.OpenContainerAsIs(cfg.Postgres.DSN, lg)
+	} else {
+		container, err = wa.OpenContainer(ctx, cfg.Postgres.DSN, lg)
+	}
 	if err != nil {
 		closeAll()
 		return nil, nil, err
@@ -416,6 +490,11 @@ func setupWith(ctx context.Context, withWA, migrations bool) (*app, func(), erro
 	if err != nil {
 		closeAll()
 		return nil, nil, err
+	}
+	if maint != nil {
+		// Every holder of a.blob gets this one, so nothing in a
+		// maintenance start writes an object, whatever asks.
+		a.blob = a.blob.ReadOnly()
 	}
 	if a.blob.Configured() {
 		if err := a.blob.EnsureBucket(ctx, cfg.Storage.Region); err != nil {
@@ -509,7 +588,7 @@ func setupWith(ctx context.Context, withWA, migrations bool) (*app, func(), erro
 	}
 
 	var attachCalls func(string, string, *whatsmeow.Client) func()
-	if cfg.CallsEnabled {
+	if cfg.CallsEnabled && maint == nil {
 		a.calls = calling.New()
 		a.calls.BrowserOrigins = cfg.BrowserOrigins
 		attachCalls = a.calls.Attach
@@ -524,6 +603,8 @@ func setupWith(ctx context.Context, withWA, migrations bool) (*app, func(), erro
 		Locker:           pg.NewLocker(pools.API),
 		Log:              lg,
 		WireLog:          cfg.Log.Wire,
+		// A 405 looks for a newer WhatsApp Web version (wa.Versions).
+		Versions: wa.NewVersions(lg),
 		OnStatus: func(tenantID, deviceID string, status wa.Status, reason string) {
 			if ws != nil {
 				ws.BroadcastDeviceStatus(tenantID, deviceID, string(status), reason)
@@ -566,6 +647,11 @@ func setupWith(ctx context.Context, withWA, migrations bool) (*app, func(), erro
 		return nil, nil, err
 	}
 
+	a.relink = &relink.Service{
+		Devices: a.devices, Pairer: relink.FromRegistry(registry), LIDs: wa.NewLIDMap(container),
+		Receipts: a.recordReceipt, Log: lg, Relinked: a.members.Relinked,
+	}
+	a.relinks = &relink.Running{}
 	ws = wsapi.NewServer(wsapi.Config{
 		Storage:        a.storage,
 		BrowserOrigins: cfg.BrowserOrigins,
@@ -588,22 +674,31 @@ func setupWith(ctx context.Context, withWA, migrations bool) (*app, func(), erro
 		// their reply goes.
 		ExportLedger: a.exportLedger,
 		// Every act README 7.1 gates asks the contract's freshness first;
-		// release B only logs the verdicts.
+		// below enforce the verdicts are only logged.
 		Membership: a.members,
 		// The grant page asks the platform for a token's record by a
 		// signed GET when its last one is over a minute old.
 		TokenRecords: a.members,
+		// A pairing's item.linked, placed_at and link check, and a move's
+		// check (E0 slice 19).
+		Links: a.members,
 		// A grant.revoke that took a person's Read tells the readers of
 		// their connections it ended (DS48).
 		MCPReaders: &a.readers,
-		// "Link again" on a logged-out number (decision 0057).
-		Relink: &relink.Service{
-			Devices: a.devices, Pairer: relink.FromRegistry(registry), LIDs: wa.NewLIDMap(container),
-			Receipts: a.recordReceipt, Log: lg,
-		},
+		// "Link again" on a logged-out number (decision 0057), the same
+		// service the console's item.relink runs on.
+		Relink:  a.relink,
+		Relinks: a.relinks,
+		// A maintenance start's socket: people only, reads and the
+		// declared change's writes; nil on a normal start.
+		Maintenance: maint.socket(),
 	})
 
 	a.registry, a.unlinker, a.router, a.ws = registry, registry, router, ws
+	// What an apply at enforce ends, it ends here: the relinks, the
+	// connections' readers and the open sockets of this process. The leader,
+	// which applies most, starts only in startContract.
+	a.members.Relinks, a.members.Readers, a.members.Sockets = a.relinks, &a.readers, ws
 	return a, closeAll, nil
 }
 
@@ -618,7 +713,7 @@ func takeHangup() (<-chan os.Signal, func()) {
 	return hup, func() { signal.Stop(hup) }
 }
 
-func serve() error {
+func serve(opts serveOptions) error {
 	// SIGHUP reloads the contract's secret and never stops the process. It
 	// is taken before anything else, so a SIGHUP that came before this line
 	// would not end capture.
@@ -627,12 +722,29 @@ func serve() error {
 	// SIGINT and SIGTERM cancel the root context, unwinding everything below.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	return runServe(ctx, hup, opts, nil)
+}
 
-	a, closeAll, err := setup(ctx, true)
+// runServe serves until ctx ends, as opts says: a normal start, or a
+// maintenance start (docs/deployment.md, "Maintenance start"). listening,
+// when not nil, is given the app and the bound address once the listener
+// is up; the tests use it.
+func runServe(ctx context.Context, hup <-chan os.Signal, opts serveOptions, listening func(*app, net.Addr)) error {
+	var (
+		a        *app
+		closeAll func()
+		err      error
+	)
+	if opts.maintenance {
+		a, closeAll, err = setupMaintenance(ctx, newMaintenance(opts.allow))
+	} else {
+		a, closeAll, err = setup(ctx, true)
+	}
 	if err != nil {
 		return err
 	}
 	defer closeAll()
+	a.ownNameSteps = opts.nameSteps
 	// Before the "starting" line, which the deploy watches for, and never a
 	// reason not to start: the export is at least once, so nothing is lost
 	// while the file cannot be written, and a refusal would crash-loop the
@@ -643,6 +755,8 @@ func serve() error {
 	checkTokenStopRecord(a.cfg, a.log)
 	a.startContract(ctx, hup)
 	a.log.Info("starting", "config", a.cfg.String())
+	a.logMaintenance()
+	logObsoleteSettings(a.cfg, a.log)
 	if !a.cfg.Storage.Configured {
 		a.log.Warn("object storage is not configured; media features will be unavailable " +
 			"(set WS_S3_BUCKET, WS_S3_ACCESS_KEY and WS_S3_SECRET_KEY when you need them)")
@@ -657,7 +771,7 @@ func serve() error {
 		web.ExternalServers = a.cfg.Web.ExternalServers
 		// The console reads an AI key's model list from the provider, from
 		// the person's browser: only while discovery advertises AI.
-		web.AIModelLists = advertisedMCP(a.cfg.MCP).AI
+		web.AIModelLists = a.advertisedMCP().AI
 		// The console connects to the identity provider for its sign-in,
 		// and its documents keep the callback's code out of any Referer.
 		web.PlatformIssuer = a.cfg.Platform.Issuer
@@ -672,67 +786,7 @@ func serve() error {
 		return err
 	}
 
-	// Before serving: a device that is reachable but unsupervised is worse
-	// than one that is plainly down, because everything reports healthy while
-	// messages quietly stop arriving.
-	if err := a.resumeDevices(ctx); err != nil {
-		return err
-	}
-
-	// And keep trying. One attempt at boot is one too few: a restart overlaps
-	// with the process it replaces, the new one loses the race for the device
-	// lock, and without this it never asks again — leaving a device that
-	// reports online while nothing holds its connection.
-	go a.superviseDevices(ctx)
-	// A deletion in any process tells this one at its commit, so it lets go
-	// of the number before the next tick.
-	go a.listenExcluded(ctx)
-	// A token's narrowing in any process wakes this one's token sockets and
-	// streams at its commit; their one-second checks are the bound.
-	go a.listenTokens(ctx)
-	// The token usage counts go to the database every ten seconds.
-	if a.checker != nil {
-		go a.checker.Use.Run(ctx)
-	}
-	// A reset and a new archive key in any process tell this one at its
-	// commit, so ingest seals to the number's key as it is now, with no
-	// restart (DS49).
-	go a.listenArchiveKeys(ctx)
-
-	// The attachment queue lives in the database, so this starts whether or
-	// not anything is waiting and picks up whatever a previous process left.
-	go a.worker.Run(ctx)
-
-	// History sync chunks are ingested off the device's event goroutine.
-	// whatsmeow dispatches synchronously, so doing it inline would stop a
-	// device receiving anything at all for the length of a bootstrap.
-	go a.router.RunHistory(ctx)
-
-	// Names whatsmeow already has, moved somewhere sealed. Runs before the
-	// avatar worker so the pictures land on rows that mean something.
-	a.importContacts(ctx)
-	a.syncGroups(ctx)
-	a.seedGroupIdentities(ctx)
-
-	// Profile pictures. Paced on purpose: each question is a query over the
-	// same socket that carries messages.
-	go a.avatars.Run(ctx)
-
-	// Retention windows and housekeeping, once an hour. Nothing here runs
-	// for a tenant that has not asked for it.
-	go a.maintain(ctx)
-
-	// Chats that predate the identity column get one now. Doing it here rather
-	// than in SQL keeps a single implementation of the derivation: a mismatch
-	// between a Go version and a SQL version would be silent, and would only
-	// surface as names that refuse to open.
-	// Names before pictures: a group sender addressed by LID matches no contact
-	// until this runs, and everything downstream shows them as a stranger.
-	if err := a.linkPhoneNumbers(ctx); err != nil {
-		return err
-	}
-
-	if err := a.backfillChatIdentities(ctx); err != nil {
+	if err := a.begin(ctx); err != nil {
 		return err
 	}
 
@@ -774,9 +828,7 @@ func serve() error {
 
 	var probesSrv *http.Server
 	if a.cfg.MetricsAddr != "" {
-		mux := http.NewServeMux()
-		a.probes(mux)
-		probesSrv = &http.Server{Addr: a.cfg.MetricsAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		probesSrv = &http.Server{Addr: a.cfg.MetricsAddr, Handler: a.probesHandler(), ReadHeaderTimeout: 10 * time.Second}
 		pln, err := listenPatiently(ctx, a.cfg.MetricsAddr, a.log)
 		if err != nil {
 			return err
@@ -798,7 +850,14 @@ func serve() error {
 	// The read check at every start (DS48), once the listener is bound:
 	// the process this one replaces has let go of the port by then, and
 	// its sockets are ending. In serve only, and it never fails the start.
-	go a.checkReadAtStart(ctx, &a.readers)
+	// Not in a maintenance start: it ends connections, a write.
+	if a.maintenance == nil {
+		a.started = append(a.started, "read check")
+		go a.checkReadAtStart(ctx, &a.readers)
+	}
+	if listening != nil {
+		listening(a, ln.Addr())
+	}
 
 	select {
 	case err := <-errc:
@@ -854,6 +913,131 @@ func serve() error {
 	}
 	a.log.Info("stopped")
 	return nil
+}
+
+// begin starts what serve runs beside its listener, and names each in
+// a.started. A maintenance start starts none of it: no number is resumed
+// or supervised, so no WhatsApp session is claimed and no device row
+// changes; no attachment is fetched, no picture asked and no history
+// ingested, so no object is written; no janitor pass runs and no row is
+// backfilled.
+func (a *app) begin(ctx context.Context) error {
+	if a.maintenance != nil {
+		return nil
+	}
+	// Before serving: a device that is reachable but unsupervised is worse
+	// than one that is plainly down, because everything reports healthy while
+	// messages quietly stop arriving.
+	a.started = append(a.started, "resume")
+	if err := a.resumeDevices(ctx); err != nil {
+		return err
+	}
+
+	// The operator hears when a number stays offline (docs/deployment.md,
+	// "Number offline alerts"), a removal is held ("Contract hold alerts") or
+	// an account is closing ("Contract closing alerts"); the log says once
+	// whether each is on.
+	a.numberAlerts = numberOfflineAlerts(a.cfg, a.log)
+	a.startHoldAlerts(ctx)
+	a.startClosingAlerts(ctx)
+
+	// And keep trying. One attempt at boot is one too few: a restart overlaps
+	// with the process it replaces, the new one loses the race for the device
+	// lock, and without this it never asks again — leaving a device that
+	// reports online while nothing holds its connection.
+	a.spawn(ctx, "supervisor", a.superviseDevices)
+	// A deletion in any process tells this one at its commit, so it lets go
+	// of the number before the next tick.
+	a.spawn(ctx, "excluded listener", a.listenExcluded)
+	// A token's narrowing in any process wakes this one's token sockets and
+	// streams at its commit; their one-second checks are the bound.
+	a.spawn(ctx, "token listener", a.listenTokens)
+	// The token usage counts go to the database every ten seconds.
+	a.spawn(ctx, "token use", a.checkerUse().Run)
+	// So do a reset and a new archive key, so ingest seals to the number's
+	// key as it is now, with no restart (DS49).
+	a.spawn(ctx, "archive key listener", a.listenArchiveKeys)
+
+	// The attachment queue lives in the database, so this starts whether or
+	// not anything is waiting and picks up whatever a previous process left.
+	a.spawn(ctx, "attachment worker", a.worker.Run)
+
+	// History sync chunks are ingested off the device's event goroutine.
+	// whatsmeow dispatches synchronously, so doing it inline would stop a
+	// device receiving anything at all for the length of a bootstrap.
+	a.spawn(ctx, "history worker", a.router.RunHistory)
+
+	// Retention windows and housekeeping, once an hour. Nothing here runs
+	// for a tenant that has not asked for it.
+	a.spawn(ctx, "janitor", a.maintain)
+
+	// Chats that predate the identity column get one now. Doing it here rather
+	// than in SQL keeps a single implementation of the derivation: a mismatch
+	// between a Go version and a SQL version would be silent, and would only
+	// surface as names that refuse to open.
+	a.started = append(a.started, "chat identity backfill")
+	if err := a.backfillChatIdentities(ctx); err != nil {
+		return err
+	}
+
+	// Beside the listener, not before it: over a minute for one busy number,
+	// and nobody could connect for all of it, although the names and groups of
+	// the last start are in the archive already.
+	a.spawn(ctx, "names and groups", a.refreshNames)
+	return nil
+}
+
+// refreshNames copies what WhatsApp knows of people and groups into the
+// archive, then keeps asking for their pictures: the names first, so that the
+// pictures land on rows that mean something, and one step after the other, as
+// each reads what the one before it wrote. Every step is idempotent and logs
+// its own failures, so a stop in the middle leaves the rest to the next start.
+func (a *app) refreshNames(ctx context.Context) {
+	began := time.Now()
+	for _, step := range a.nameSteps() {
+		if ctx.Err() != nil {
+			return
+		}
+		step.run(ctx)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	// The line a deploy waits for before it compares contacts and groups.
+	a.log.Info("names and groups are up to date", "took_ms", time.Since(began).Milliseconds())
+
+	// Profile pictures. Paced on purpose: each question is a query over the
+	// same socket that carries messages.
+	a.avatars.Run(ctx)
+}
+
+// nameStep is one of refreshNames' steps.
+type nameStep struct {
+	name string
+	run  func(context.Context)
+}
+
+// nameSteps are refreshNames' steps, in their order.
+func (a *app) nameSteps() []nameStep {
+	if a.ownNameSteps != nil {
+		return a.ownNameSteps
+	}
+	return []nameStep{
+		{"contact import", a.importContacts},
+		{"group sync", a.syncGroups},
+		{"group identities", a.seedGroupIdentities},
+		// Names before pictures: a group sender addressed by LID matches no
+		// contact until this runs, and everything downstream shows them as a
+		// stranger. After the groups, whose answer teaches whatsmeow the
+		// pairs this reads.
+		{"phone number backfill", a.linkPhoneNumbers},
+	}
+}
+
+// spawn runs run in a goroutine of its own, named in a.started.
+func (a *app) spawn(ctx context.Context, name string, run func(context.Context)) {
+	a.started = append(a.started, name)
+	go run(ctx)
 }
 
 // listenPatiently binds the port, waiting out a process that is still letting
@@ -924,6 +1108,54 @@ func (a *app) probes(mux *http.ServeMux) {
 	mux.Handle("GET /metrics", a.metrics.Handler())
 }
 
+// probesHandler is the probes' and metrics' own listener (WS_METRICS_ADDR),
+// whose every answer carries the maintenance header in a maintenance start:
+// the gate does not see this listener.
+func (a *app) probesHandler() http.Handler {
+	mux := http.NewServeMux()
+	a.probes(mux)
+	return a.maintenance.marked(mux)
+}
+
+// advertisedMCP is what discovery says of the connector: nothing in a
+// maintenance start, which mounts none of it.
+func (a *app) advertisedMCP() mcpEndpoints {
+	if a.maintenance != nil {
+		return mcpEndpoints{}
+	}
+	return advertisedMCP(a.cfg.MCP)
+}
+
+// newChecker is the one checker of every transport. Platform tokens read
+// the workspaces' own text and attachments switches in SQL, beneath the
+// operator's default and deny list, whether or not the connector is on:
+// nothing is loaded for them, so nothing can fail to load. A maintenance
+// start's takes a person's session only: with no Keys and no Tokens it
+// refuses every key and token, and with no Use it writes no usage row.
+func (a *app) newChecker() *access.Checker {
+	if a.maintenance != nil {
+		return &access.Checker{Users: a.users, Log: a.log}
+	}
+	tokens := store.NewTokens(a.pools.API)
+	return &access.Checker{
+		Keys: a.apiKeys, Users: a.users, Tokens: tokens,
+		Switches: store.TokenSwitches{Default: a.cfg.MCP.WorkspaceDefault, Deny: a.cfg.MCP.DenyTenants},
+		Use:      &access.TokenUse{Store: tokens, Log: a.log},
+		Limits:   access.NewTokenLimits(a.cfg.TrustedProxies, a.log),
+		Watch:    access.NewTokenWatch(),
+		Log:      a.log,
+	}
+}
+
+// routeKeys is the API keys the HTTP routes accept: none in a maintenance
+// start, whose REST and attachment routes take a person's session only.
+func (a *app) routeKeys() *store.APIKeys {
+	if a.maintenance != nil {
+		return nil
+	}
+	return a.apiKeys
+}
+
 // authHandler is the sign-up and sign-in routes' handler, with the
 // contract's part in every serving process (a.members, startContract).
 func (a *app) authHandler() *authapi.Handler {
@@ -965,14 +1197,15 @@ func (r *mcpReaders) TellRevoked(ctx context.Context, reader, id string) {
 
 func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
-	mcpServers := advertisedMCP(a.cfg.MCP)
+	mcpServers := a.advertisedMCP()
 	platform := a.platform.Discovery(a.cfg.Platform.LocalLogin)
+	// A maintenance start takes no token, so it advertises none.
 	var tokens *platformTokens
-	if a.apiKeys != nil {
+	if a.apiKeys != nil && a.maintenance == nil {
 		tokens = &platformTokens{read: a.apiKeys.KeysNarrowed, log: a.log}
 	}
-	mux.HandleFunc("GET /v1/discovery", discoveryWith(mcpServers, platform, tokens))
-	mux.HandleFunc("GET /.well-known/wappie", discoveryWith(mcpServers, platform, tokens))
+	mux.HandleFunc("GET /v1/discovery", discoveryIn(mcpServers, platform, tokens, a.maintenance != nil))
+	mux.HandleFunc("GET /.well-known/wappie", discoveryIn(mcpServers, platform, tokens, a.maintenance != nil))
 	if a.cfg.MetricsAddr == "" {
 		a.probes(mux)
 	}
@@ -981,7 +1214,7 @@ func (a *app) routes() http.Handler {
 	// credentials before it opens, and this is where credentials come from.
 	a.authHandler().Mount(mux)
 	(&restapi.Handler{
-		APIKeys: a.apiKeys, Users: a.users, Keys: a.keys, Devices: a.devices,
+		APIKeys: a.routeKeys(), Users: a.users, Keys: a.keys, Devices: a.devices,
 		Messages: a.messages, Contacts: a.contacts, Receipts: a.receipts, Log: a.log, Access: a.checker,
 		Running: func(deviceID string) bool {
 			device, ok := a.registry.Get(deviceID)
@@ -992,7 +1225,13 @@ func (a *app) routes() http.Handler {
 	// The hosted assistant connector: consents, the loopback relay to the
 	// reader process on this host and the signed relay to any attested
 	// reader, mounted only where a reader runs.
-	if a.cfg.MCP.Enabled {
+	// The operator hears when an attested reader cannot vouch for its clock
+	// (docs/mcp-enclave.md §5.1), with an operator address and a mail
+	// server, whatever sign-in through the platform is; the log says once
+	// whether it is on.
+	clockAlerts := readerClockAlerts(a.cfg, a.log)
+	// Never in a maintenance start, whatever WS_MCP_ENABLED says.
+	if a.cfg.MCP.Enabled && a.maintenance == nil {
 		a.mcp = &mcpauth.Handler{
 			Connections: store.NewMCPConnections(a.pools.API), APIKeys: a.apiKeys, Users: a.users,
 			Limits: a.limits, SetupLimits: a.setups,
@@ -1056,6 +1295,7 @@ func (a *app) routes() http.Handler {
 		} else if a.cfg.MCP.UnknownAllowed() {
 			a.log.Warn("untested assistants and tokens may connect, but no new-assistant e-mail can go (WS_SMTP_ADDR, WS_MAIL_FROM and WS_MCP_NOTICE_ORIGIN): text for them is refused")
 		}
+		a.mcp.ClockAlerts = clockAlerts
 		// The renewal notice carries no link, so it needs a mail server and
 		// nothing else (docs/mcp-enclave.md §19.35).
 		if a.cfg.Signup.SMTP.Configured() {
@@ -1094,11 +1334,11 @@ func (a *app) routes() http.Handler {
 	// from a time it was stay refused.
 	mediaGate := mcpauth.MediaGate(store.NewMCPConnections(a.pools.API), a.switches.Media, a.switches.AI)
 	mux.Handle("GET /v1/media/{uid}", &media.Handler{
-		Keys: a.apiKeys, Sessions: store.NewUsers(a.pools.API),
+		Keys: a.routeKeys(), Sessions: store.NewUsers(a.pools.API),
 		Media: a.media, Blob: a.blob, Gate: mediaGate, Access: a.checker, Log: a.log,
 	})
 	mux.Handle("HEAD /v1/media/{uid}", &media.Handler{
-		Keys: a.apiKeys, Sessions: store.NewUsers(a.pools.API),
+		Keys: a.routeKeys(), Sessions: store.NewUsers(a.pools.API),
 		Media: a.media, Blob: a.blob, Gate: mediaGate, Access: a.checker, Log: a.log,
 	})
 
@@ -1108,7 +1348,7 @@ func (a *app) routes() http.Handler {
 	// everything behind it and sitting in memory on both ends.
 	mux.Handle("POST /v1/upload", &media.UploadHandler{
 		Storage:  a.storage,
-		Keys:     a.apiKeys,
+		Keys:     a.routeKeys(),
 		Sessions: store.NewUsers(a.pools.API),
 		Devices:  a.devices,
 		Resolve: func(_ context.Context, _ uuid.UUID, deviceID string) (media.Uploader, error) {
@@ -1125,8 +1365,10 @@ func (a *app) routes() http.Handler {
 
 	// The web client, and the JSON 404 of the API's prefixes, take only what
 	// no route above claims (unrouted), so the client cannot shadow an
-	// endpoint nor a removed one answer with the console document.
-	return a.cfg.BrowserOrigins.Wrap(unrouted(mux, a.web))
+	// endpoint nor a removed one answer with the console document. A
+	// maintenance start refuses the writes it does not let through before
+	// either (maintenance.gate).
+	return a.cfg.BrowserOrigins.Wrap(a.maintenance.gate(mux, unrouted(mux, a.web)))
 }
 
 // listTenants prints the tenants in this database.
@@ -1283,7 +1525,8 @@ func issueKey(args []string) error {
 	return nil
 }
 
-// bootstrap creates a tenant and prints an API key.
+// bootstrap creates a tenant and prints an API key. Refused with the
+// contract at enforce, or when its state cannot be read.
 func bootstrap(args []string) error {
 	fs := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
 	name := fs.String("tenant", "", "tenant name (required)")
@@ -1310,6 +1553,17 @@ func bootstrap(args []string) error {
 	// Before the tenant: a refused bootstrap leaves nothing behind.
 	if err := cliKeysGate(ctx, a.apiKeys, *selfHosted); err != nil {
 		return fmt.Errorf("bootstrap: %w", err)
+	}
+
+	// At enforce workspaces come from the platform. There is no row to lock:
+	// a tenant made as the contract switches is one no document names, which
+	// "whatserverd tenants" shows.
+	contract, err := store.NewContract(a.pools.API).State(ctx)
+	if err != nil {
+		return fmt.Errorf("bootstrap: read the contract's state: %w", err)
+	}
+	if contract.Enforcing() {
+		return errors.New("bootstrap: workspaces come from The Happie Co while the contract is at enforce; create it there")
 	}
 
 	// Names are not unique — two real companies may share one — but creating a

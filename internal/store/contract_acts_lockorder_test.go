@@ -19,6 +19,7 @@ import (
 
 	"whatserver2/internal/domain"
 	"whatserver2/internal/obs"
+	"whatserver2/internal/pg"
 	"whatserver2/internal/store"
 	"whatserver2/internal/wa"
 )
@@ -187,7 +188,8 @@ func TestActsLockOrder(t *testing.T) {
 			"a new sub's document": func() error {
 				sub := uuid.New()
 				doc := store.ContractDoc{Sub: sub, Generation: cur, Version: 1, Status: "active",
-					Workspaces: []store.ContractDocWorkspace{{ID: w.tenant, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
+					Workspaces: []store.ContractDocWorkspace{{ID: uuid.New(), Kind: "personal", Role: "owner", Status: "open", WVersion: 1},
+						{ID: w.tenant, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
 				doc.Raw, _ = json.Marshal(map[string]any{"v": 1, "sub": sub})
 				_, err := w.c.StoreDocuments(lctx, store.ContractAnswer, doc)
 				return err
@@ -306,6 +308,7 @@ func TestFlagsActsLockOrder(t *testing.T) {
 	w := newActWorld(t)
 	admin, adminSub := w.actor(t, "admin", "admin")
 	target, targetSub := w.actor(t, "member", "member")
+	home := uuid.New()
 	raised, _ := w.actor(t, "member", "member")
 	device := w.number(t, "Vendas")
 	w.reads(t, w.owner, device)
@@ -390,7 +393,8 @@ func TestFlagsActsLockOrder(t *testing.T) {
 			},
 			"the follower's apply": func() error {
 				doc := store.ContractDoc{Sub: targetSub, Generation: cur, Version: int64(round) + 2, Status: "active",
-					Workspaces: []store.ContractDocWorkspace{{ID: w.tenant, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
+					Workspaces: []store.ContractDocWorkspace{{ID: home, Kind: "personal", Role: "owner", Status: "open", WVersion: 1},
+						{ID: w.tenant, Kind: "team", Role: "member", Status: "open", WVersion: 1}}}
 				doc.Raw, _ = json.Marshal(map[string]any{"v": 1, "sub": targetSub})
 				_, err := w.c.StoreDocuments(lctx, store.ContractAnswer, doc)
 				return err
@@ -444,6 +448,127 @@ func TestFlagsActsLockOrder(t *testing.T) {
 	}
 }
 
+// TestCloudActsLockOrder (R7's lock order): on one workspace, a Cloud act
+// (the record, its row, its wseq memory, the switch FOR KEY SHARE,
+// tenants, then billing's lock of tenants and the membership, and Cloud's
+// own table), a numbers act, the leader's stand-in (the record, then the
+// section), Cloud's measurement, the leader's refusal of a Cloud row, the
+// switch off and on again (the switch, then the sections), and a billing
+// REST add (tenants and the membership FOR UPDATE OF t, m, then Cloud's
+// table; it never takes the record), 200 rounds, Cloud on but stale:
+// nothing deadlocks (no 40P01, not even one retried), and every act writes
+// a result.
+func TestCloudActsLockOrder(t *testing.T) {
+	ctx := context.Background()
+	w := newActWorld(t)
+	w.marks(t)
+	admin, adminSub := w.actor(t, "admin", "admin")
+	renamed := w.number(t, "Vendas")
+	w.reads(t, admin, renamed)
+	logs := &syncBuffer{}
+	lctx := obs.WithLogger(ctx, slog.New(slog.NewTextHandler(logs, nil)))
+	// billing is wappie-billing's lock of a manager's membership
+	// (lockInstallationMembership): tenants and the membership, in one
+	// statement, in that order.
+	billing := func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `SELECT 1 FROM tenants t JOIN workspace_memberships m ON m.tenant_id = t.id
+			WHERE t.id = $1 AND m.user_id = $2 FOR UPDATE OF t, m`, w.tenant, admin)
+		return err
+	}
+	w.cloud(t, store.CloudOn, ago(121*time.Second))
+	if _, _, err := w.c.MeasureCloudSection(ctx, w.tenant, markRender(nil)); err != nil {
+		t.Fatal(err)
+	}
+	label := "Vendas"
+	for round := range 200 {
+		act := w.cloudCommand(t, admin, adminSub, false)
+		refused := w.cloudCommand(t, admin, adminSub, false)
+		rename := w.command(t, kc.OpItemRename, admin, adminSub)
+		after := fmt.Sprintf("Vendas %d", round)
+		calls := map[string]func() error{
+			"a Cloud act": func() error {
+				_, err := w.c.CloudAct(lctx, act, func(ctx context.Context, tx pgx.Tx) (store.CommandResult, error) {
+					if err := billing(ctx, tx); err != nil {
+						return store.CommandResult{}, err
+					}
+					return markBody(w.tenant, uuid.New())(ctx, tx)
+				}, markRender(nil))
+				return err
+			},
+			"a numbers act": func() error {
+				_, err := w.c.RunRename(lctx, rename, renamed, &label, after)
+				return err
+			},
+			"a stand-in": func() error {
+				_, err := w.c.CloudSectionOf(lctx, w.tenant)
+				return err
+			},
+			"a measurement": func() error {
+				// The switch below may have it off for a moment: then it
+				// measures nothing.
+				_, _, err := w.c.MeasureCloudSection(lctx, w.tenant, markRender(nil))
+				if errors.Is(err, store.ErrCloudOff) {
+					return nil
+				}
+				return err
+			},
+			"the switch": func() error {
+				if _, err := w.c.SetCloudMode(lctx, store.CloudOff, true); err != nil {
+					return err
+				}
+				_, err := w.c.SetCloudMode(lctx, store.CloudOn, true)
+				return err
+			},
+			"the leader's refusal": func() error {
+				err := w.c.RefuseCloudCommand(lctx, refused.ID, store.CommandResult{Code: store.CommandKindNotAccepted}, store.ProducerWappie)
+				return err
+			},
+			"a billing REST add": func() error {
+				return pg.InTenantTx(lctx, w.pool, w.tenant.String(), func(tx pgx.Tx) error {
+					if err := billing(lctx, tx); err != nil {
+						return err
+					}
+					_, err := tx.Exec(lctx, `INSERT INTO cloud_marks (id, tenant_id) VALUES ($1, $2)`, uuid.New(), w.tenant)
+					return err
+				})
+			},
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, len(calls))
+		start := make(chan struct{})
+		for name, call := range calls {
+			wg.Go(func() {
+				<-start
+				err := call()
+				if name == "a measurement" && sqlState(err) == "40001" {
+					err = nil
+				}
+				if err != nil {
+					errs <- fmt.Errorf("round %d, %s: %w", round, name, err)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Error(err)
+		}
+		if t.Failed() {
+			return
+		}
+		for name, id := range map[string]uuid.UUID{"Cloud act": act.ID, "refusal": refused.ID, "rename": rename.ID} {
+			if l := w.ledger(t, id); l.outcome == "" {
+				t.Fatalf("round %d: the %s has no result", round, name)
+			}
+		}
+		label = w.device(t, renamed).Label
+	}
+	if strings.Contains(logs.String(), "deadlocked") {
+		t.Fatalf("a deadlock, retried:\n%s", logs.String())
+	}
+}
+
 // TestOwnConnectionsLockOrder (the plan's 3.2 and 5.4, DS47, DS48, the
 // platform's 0061): a drop of read and a remove whose people have
 // connections and integrations of every kind on the number and another (a
@@ -463,6 +588,7 @@ func TestOwnConnectionsLockOrder(t *testing.T) {
 	w := newOwnWorld(t)
 	admin, adminSub := w.actor(t, "admin", "admin")
 	dropped, droppedSub := w.actor(t, "admin", "admin")
+	home := uuid.New()
 	screened, _ := w.actor(t, "admin", "admin")
 	logs := &syncBuffer{}
 	lctx := obs.WithLogger(ctx, slog.New(slog.NewTextHandler(logs, nil)))
@@ -615,7 +741,8 @@ func TestOwnConnectionsLockOrder(t *testing.T) {
 			},
 			"the follower's apply": func() error {
 				doc := store.ContractDoc{Sub: droppedSub, Generation: cur, Version: int64(round) + 2, Status: "active",
-					Workspaces: []store.ContractDocWorkspace{{ID: w.tenant, Kind: "team", Role: "admin", Status: "open", WVersion: 1}}}
+					Workspaces: []store.ContractDocWorkspace{{ID: home, Kind: "personal", Role: "owner", Status: "open", WVersion: 1},
+						{ID: w.tenant, Kind: "team", Role: "admin", Status: "open", WVersion: 1}}}
 				doc.Raw, _ = json.Marshal(map[string]any{"v": 1, "sub": droppedSub})
 				_, err := w.c.StoreDocuments(lctx, store.ContractAnswer, doc)
 				return err

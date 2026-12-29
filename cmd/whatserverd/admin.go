@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 	"whatserver2/internal/blob"
@@ -60,6 +59,9 @@ func issueInvite(args []string) error {
 	if errors.Is(err, store.ErrTokensAreThePlatforms) {
 		return errors.New("invite: this installation takes The Happie Co's API tokens; a standing service account's " +
 			"invitation is not issued (an MCP setup's provisional one still is)")
+	}
+	if errors.Is(err, store.ErrManagedElsewhere) {
+		return errors.New("invite: people join through The Happie Co's console (a service invitation still works: -role service)")
 	}
 	if errors.Is(err, store.ErrInvitationsPaused) {
 		return errors.New("invite: this team's people join through The Happie Co; person invitations are paused here " +
@@ -194,12 +196,12 @@ func removeObjects(ctx context.Context, a *app, tenant uuid.UUID, keys []string)
 	}
 	store, err := blob.New(a.cfg.Storage)
 	if err != nil || !store.Configured() {
-		fmt.Fprintf(os.Stderr, "object storage is not configured; %d object(s) left in place\n", len(keys))
+		fmt.Fprintf(stderr, "object storage is not configured; %d object(s) left in place\n", len(keys)) //nolint:errcheck // a message for a person
 		return 0, len(keys)
 	}
 	for _, key := range keys {
 		if err := a.storage.DeleteObject(ctx, tenant, key, store.Delete); err != nil {
-			fmt.Fprintf(os.Stderr, "could not remove %s: %v\n", key, err)
+			fmt.Fprintf(stderr, "could not remove %s: %v\n", key, err) //nolint:errcheck // a message for a person
 			failed++
 			continue
 		}

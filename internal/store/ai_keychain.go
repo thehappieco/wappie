@@ -82,6 +82,20 @@ func (a *AI) Keychain(ctx context.Context, tenant, user uuid.UUID) ([]AIKeychain
 // items per workspace (ErrAIKeychainFull); an id already taken, by anyone,
 // is ErrAIKeychainExists.
 func (a *AI) AddKeychainItem(ctx context.Context, tenant, user uuid.UUID, item AIKeychainItem) (AIKeychainItem, error) {
+	return a.addKeychainItem(ctx, tenant, user, uuid.Nil, item)
+}
+
+// AddKeychainItemInSession is AddKeychainItem for the person's own request:
+// the item is stored only while session, the one that asked, is live
+// (ErrNoSession).
+func (a *AI) AddKeychainItemInSession(ctx context.Context, tenant, user, session uuid.UUID, item AIKeychainItem) (AIKeychainItem, error) {
+	if session == uuid.Nil {
+		return AIKeychainItem{}, ErrNoSession
+	}
+	return a.addKeychainItem(ctx, tenant, user, session, item)
+}
+
+func (a *AI) addKeychainItem(ctx context.Context, tenant, user, session uuid.UUID, item AIKeychainItem) (AIKeychainItem, error) {
 	switch {
 	case item.ID == uuid.Nil, !slices.Contains(AIProviders, item.Provider), !ValidAILabel(item.Label),
 		!ValidAISuffix(item.Suffix), !ValidAIEnvelope(item.Envelope):
@@ -92,6 +106,9 @@ func (a *AI) AddKeychainItem(ctx context.Context, tenant, user uuid.UUID, item A
 		// The workspace's row serializes two adds of one person, so the
 		// count holds.
 		if _, err := activeRoleTx(ctx, tx, tenant, user); err != nil {
+			return err
+		}
+		if err := liveSessionTx(ctx, tx, tenant, user, session); err != nil {
 			return err
 		}
 		var live int
@@ -136,42 +153,54 @@ func (a *AI) DeleteKeychainItem(ctx context.Context, tenant, user, id uuid.UUID)
 		if err := lockWorkspaceAccess(ctx, tx, tenant); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE ai_keychain SET envelope='\x', deleted_at=now()
-			WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND deleted_at IS NULL`, id, tenant, user)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return ErrAINotFound
-		}
-		rows, err := tx.Query(ctx, `SELECT id::text, reader FROM mcp_connections
-			WHERE tenant_id=$1 AND kind='ai' AND status IN ('pending','active','reseal')
-			  AND EXISTS (SELECT 1 FROM jsonb_each(ai_config->'keys') k WHERE k.value->>'keychain_id' = $2)
-			ORDER BY id`, tenant, id.String())
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var e EndedConnection
-			if err := rows.Scan(&e.ID, &e.Reader); err != nil {
-				rows.Close()
-				return err
-			}
-			ended = append(ended, e)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, e := range ended {
-			if _, err := endMCPConnectionTx(ctx, tx, tenant, e.ID, statusRevoked, ReasonAIKeyDeleted); err != nil {
-				return err
-			}
-		}
-		return nil
+		var err error
+		ended, err = deleteKeychainItemTx(ctx, tx, tenant, user, id)
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	return ended, nil
+}
+
+// deleteKeychainItemTx is DeleteKeychainItem's write, in a transaction
+// that holds the workspace's tenants row (the console's ai.provider_key_delete
+// runs it too): the item emptied and marked deleted, ErrAINotFound for
+// another person's or one already deleted, and every live AI authorization
+// whose configuration names it ended with ReasonAIKeyDeleted.
+func deleteKeychainItemTx(ctx context.Context, tx pgx.Tx, tenant, user, id uuid.UUID) ([]EndedConnection, error) {
+	tag, err := tx.Exec(ctx, `UPDATE ai_keychain SET envelope='\x', deleted_at=now()
+		WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND deleted_at IS NULL`, id, tenant, user)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, ErrAINotFound
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text, reader FROM mcp_connections
+		WHERE tenant_id=$1 AND kind='ai' AND status IN ('pending','active','reseal')
+		  AND EXISTS (SELECT 1 FROM jsonb_each(ai_config->'keys') k WHERE k.value->>'keychain_id' = $2)
+		ORDER BY id`, tenant, id.String())
+	if err != nil {
+		return nil, err
+	}
+	var ended []EndedConnection
+	for rows.Next() {
+		var e EndedConnection
+		if err := rows.Scan(&e.ID, &e.Reader); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ended = append(ended, e)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, e := range ended {
+		if _, err := endMCPConnectionTx(ctx, tx, tenant, e.ID, statusRevoked, ReasonAIKeyDeleted); err != nil {
+			return nil, err
+		}
 	}
 	return ended, nil
 }

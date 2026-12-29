@@ -108,7 +108,7 @@ func TestAGrantAfterAStepUpAtTheProvider(t *testing.T) {
 	}
 	wrap := make([]byte, 61)
 	wrap[0] = 0x03 // the platform wrap's header (kit SPEC 6.8)
-	linked, err := c.users.LinkLegacy(ctx, store.LegacyLink{Ticket: ticket, Proof: store.LegacyProof{Email: email, Secret: "auth-" + email}, Wrap: wrap})
+	linked, _, err := c.users.LinkLegacy(ctx, store.LegacyLink{Ticket: ticket, Proof: store.LegacyProof{Email: email, Secret: "auth-" + email}, Wrap: wrap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestAGrantAfterAStepUpAtTheProvider(t *testing.T) {
 		})
 	}
 
-	token, session, err := c.users.StartPlatformSession(ctx, linked, "test", time.Time{})
+	token, session, err := c.users.StartPlatformSession(ctx, linked, "test", time.Time{}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestAGrantAfterAStepUpAtTheProvider(t *testing.T) {
 		"an old sign-in at the provider":    {time.Now().Add(-11 * time.Minute), false},
 		"a sign-in that named no auth_time": {time.Time{}, false},
 	} {
-		token, _, err := c.users.StartPlatformSession(ctx, linked, "test", tc.authTime)
+		token, _, err := c.users.StartPlatformSession(ctx, linked, "test", tc.authTime, time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}

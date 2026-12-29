@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 )
 
@@ -334,6 +335,13 @@ func (h *Handler) enclaveSend(w http.ResponseWriter, r *http.Request, caller *At
 		h.refuseSend(w, r.Context(), conn, refusal, store.ErrSendNotAllowed)
 		return
 	}
+	// A connection's send is the consenting person's, by their freshness
+	// (freshness.go). At enforce it waits for the verdict here, before the
+	// ledger.
+	binding := h.Membership != nil && h.Membership.Binding(r.Context())
+	if binding && !h.freshToSend(r.Context(), w, conn, refusal, req.ClientRef) {
+		return
+	}
 	started, prior, err := h.Connections.StartSend(r.Context(), conn, key,
 		store.NewSend{Kind: req.Kind, Device: device, ClientRef: req.ClientRef, TextOK: textOK}, h.sendLimits())
 	if err != nil {
@@ -344,11 +352,12 @@ func (h *Handler) enclaveSend(w http.ResponseWriter, r *http.Request, caller *At
 		h.recordedSend(w, *prior)
 		return
 	}
-	// A connection's send is the consenting person's, by their freshness:
-	// checked in the background on the stored freshness only, so the send
-	// never waits on it, once a minute per connection and number
-	// (freshness.go).
-	h.freshAtSend(r.Context(), conn.ID, conn.TenantID, device, conn.CreatedBy)
+	// Below enforce it is checked in the background on the stored freshness
+	// only, so the send never waits on it, once a minute per connection and
+	// number.
+	if !binding {
+		h.freshAtSend(r.Context(), conn.ID, conn.TenantID, device, conn.CreatedBy)
+	}
 
 	// The send and its record run to their end whoever hangs up: a reader
 	// that loses the answer calls it uncertain and never repeats it.
@@ -872,7 +881,8 @@ type pendingReply struct {
 }
 
 // consolePending lists a connection's waiting drafts, oldest first, for the
-// person who consented; anyone else in the workspace gets 403.
+// person who consented; an owner or an admin gets 403, and any other member
+// 404, as for an unknown id.
 func (h *Handler) consolePending(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
@@ -900,7 +910,8 @@ func (h *Handler) consolePending(w http.ResponseWriter, r *http.Request) {
 }
 
 // consoleOutbound is a page of a connection's ledger for the person who
-// consented, an owner or an admin.
+// consented, an owner or an admin; any other member gets 404, as for an
+// unknown id.
 func (h *Handler) consoleOutbound(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
@@ -938,8 +949,9 @@ type pauseRequest struct {
 
 // consolePause switches a connection's sending pause: the person who
 // consented, an owner or an admin may pause it, and only the person who
-// consented may take the pause off. Reading goes on either way. It answers
-// the connection as the list shows it.
+// consented may take the pause off. Reading goes on either way. Another
+// member gets 404 for someone else's, as for an unknown id. It answers the
+// connection as the list shows it.
 func (h *Handler) consolePause(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
@@ -959,6 +971,11 @@ func (h *Handler) consolePause(w http.ResponseWriter, r *http.Request) {
 		return
 	case req.Paused == nil:
 		fail(w, http.StatusBadRequest, "bad_request", "paused must be true or false")
+		return
+	}
+	// Sending on again is asked of the freshness hook; a pause never.
+	if !*req.Paused && (!h.freshTeam(r.Context(), w, actSendResume, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale}) ||
+		!h.stillIn(w, r, user)) {
 		return
 	}
 	if err := h.Connections.SetSendPaused(r.Context(), user.TenantID, user.ID, id, *req.Paused); err != nil {
@@ -1014,7 +1031,8 @@ const maxOutboundUIDs = 100
 
 // outboundMessages says which of a number's archived messages a connection
 // sent, for the conversation's "via" label: to a person who reads the
-// number.
+// number, every connection's to an owner or an admin and a member's own
+// connections' to a member.
 func (h *Handler) outboundMessages(w http.ResponseWriter, r *http.Request) {
 	_, user, ok := h.authenticate(w, r)
 	if !ok {
@@ -1054,7 +1072,7 @@ func (h *Handler) outboundMessages(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusForbidden, "not_authorized", "reading this number requires read permission and its key")
 		return
 	}
-	rows, err := h.Connections.OutboundMessages(r.Context(), user.TenantID, device, uids)
+	rows, err := h.Connections.OutboundMessages(r.Context(), user.TenantID, device, uids, user.ID, manager(user))
 	if err != nil {
 		h.log().Error("could not read which messages a connection sent", "error", err)
 		fail(w, http.StatusInternalServerError, "internal", "could not read the ledger")

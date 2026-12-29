@@ -11,7 +11,11 @@ import (
 	"testing"
 	"time"
 
+	kc "github.com/thehappieco/kit/contract"
+
 	"whatserver2/internal/membership/membershiptest"
+	"whatserver2/internal/numberacts"
+	"whatserver2/internal/wa"
 )
 
 var spoken = membershiptest.Spoken
@@ -23,10 +27,15 @@ var spoken = membershiptest.Spoken
 var timingsElsewhere = []string{
 	"fresh", "backup fresh", "clock skew", "orphan", "heartbeat", "long-poll", "snapshot not found", "event not found",
 	"event expiry", "call timeout", "feed grace", "check feed", "check snapshot", "check published", "check errors",
-	"check round", "check parked", "check events", "hot path", "hot path bound",
+	"check round", "check parked", "check events", "check apply", "closing late", "check closing", "check cancelled",
+	"check forgotten", "hot path", "hot path bound",
 	"section not found", "run backoff", "ledger", "check commands", "check results", "check taken", "check section",
 	"person not found", "resume repair", "check person", "start bound", "failed start wait",
-	"check token feed", "check token published", "check token held", "check acks", "check usage", "check token commit", "stop record lock",
+	"check entitlements feed", "check acknowledgement", "check GET", "check freshness", "check usage", "usage kept",
+	"cloud fresh", "check cloud again", "check assistants again", "integrations ended",
+	"connections ended", "activity window",
+	"check token feed", "check token published", "check token held", "check token acks", "check token usage", "check token commit",
+	"stop record lock",
 }
 
 // docs/contract.md's timings and limits that this package sets (the rest
@@ -41,12 +50,18 @@ func TestContractTimingsMatchTheDocs(t *testing.T) {
 	rows := membershiptest.Timings(t, "../../docs/contract.md")
 	span := func(least, most time.Duration) string { return spoken(least) + " to " + spoken(most) }
 	ours := map[string]string{
-		"call bound":       spoken(callBound),
-		"mode cache":       spoken(stateFor),
-		"pace":             spoken(roundPace),
-		"sweep":            spoken(sweepEvery),
-		"round":            spoken(roundEvery),
-		"leader retry":     spoken(leaderRetry),
+		"call bound":   spoken(callBound),
+		"mode cache":   spoken(stateFor),
+		"stale retry":  spoken(staleRetry),
+		"shared GET":   spoken(flightBound),
+		"pace":         spoken(roundPace),
+		"sweep":        spoken(sweepEvery),
+		"round":        spoken(roundEvery),
+		"leader retry": spoken(leaderRetry),
+		// The pass that applies the documents (apply_work.go).
+		"apply every":      spoken(applyEvery),
+		"apply late":       spoken(applyLate),
+		"orphan sweep":     spoken(orphanSweepEvery),
 		"peer checks":      spoken(peerRetry),
 		"feed backoff":     span(feedBackoffMin, feedBackoffMax),
 		"feed silent":      spoken(feedSilentAfter),
@@ -73,18 +88,61 @@ func TestContractTimingsMatchTheDocs(t *testing.T) {
 		"results backoff":     span(resultsBackoffMin, resultsBackoffMax),
 		"settings idle":       spoken(settingsIdle),
 		"ledger trim":         spoken(trimEvery),
+		"cloud look":          spoken(cloudLook),
+		"cloud wait":          spoken(cloudWait),
+		// The entitlements part's (entitlements.go).
+		"entitlements long-poll": spoken(time.Duration(EntitlementsConfig{}.wait()) * time.Second),
+		"entitlements backoff":   span(entBackoffMin, entBackoffMax),
+		"entitlements silent":    spoken(entSilentAfter),
+		"ack every":              spoken(entAckEvery),
+		"ack at least":           spoken(entAckAtLeast),
+		"ack failing":            spoken(entAckFailingAfter),
+		"GET backoff":            span(entGetBackoffMin, entGetBackoffMax),
+		"GET pace":               spoken(entGetPace),
+		"timeline look":          spoken(entTimelineEvery),
+		"cap look":               spoken(entCapEvery),
+		"entitlements idle":      spoken(entIdle),
+		// The trial key's and the link check's (trialkey.go, linkcheck.go).
+		"trial retry":    spoken(trialRetry),
+		"trial poll":     spoken(trialPoll),
+		"trial error":    spoken(trialErrorEvery),
+		"catch-up daily": spoken(trialDaily),
+		"catch-up pace":  spoken(trialPace),
+		"link GET wait":  spoken(linkGetWait),
+		"move check":     spoken(linkMoveBudget),
+		"link fresh":     spoken(linkFreshFor),
+		// The usage sender's (usage.go).
+		"usage look":     spoken(usageEvery),
+		"usage floor":    spoken(usageFloor),
+		"usage coalesce": spoken(usageCoalesce),
+		"usage backoff":  span(usageBackoffMin, usageBackoffMax),
+		"usage invalid":  spoken(usageInvalidRetry),
+		"usage crossing": spoken(usageCrossingDeadline),
+		"usage after":    spoken(usageAfterDeadline),
 		// The commands release's (commands_run.go).
 		"behind retry": spoken(behindRetry),
+		// The console's relink (kit v0.11.0; numberacts and wa).
+		"relink window":  spoken(wa.PairWindow),
+		"relink session": spoken(wa.RelinkWindow),
+		"QR ahead":       spoken(numberacts.PairingAheadMax),
+		"pairing hold":   spoken(kc.PairingHold),
+		// The closings of accounts (closings.go).
+		"closings every":      spoken(closingEvery),
+		"closing ask":         spoken(closingAskIdle),
+		"closing step ask":    spoken(closingAskEvery),
+		"closing ask backoff": spoken(closingAskMax),
+		"closing end":         span(closingEndMin, closingEndMax),
+		"closing files":       spoken(closingFilesWait),
 		// The token part's (tokens.go).
 		"token long-poll":   spoken(time.Duration((&Leader{}).wait()) * time.Second),
 		"token backoff":     span(tokenBackoffMin, tokenBackoffMax),
 		"token stale start": spoken(tokenStaleAfter),
 		"token commit":      spoken(tokenCommitSlow),
 		"judge":             spoken(judgeEvery),
-		"ack spacing":       spoken(ackSpacing),
-		"ack every":         spoken(ackEvery),
-		"ack backoff":       span(ackBackoffMin, ackBackoffMax),
-		"usage":             spoken(usageEvery),
+		"token ack spacing": spoken(ackSpacing),
+		"token ack every":   spoken(ackEvery),
+		"token ack backoff": span(ackBackoffMin, ackBackoffMax),
+		"token usage":       spoken(tokenUsageEvery),
 		"lookup":            spoken(lookupEvery),
 		"lookup retry":      spoken(lookupRetry),
 		"lookup backoff":    span(lookupRetry, lookupBadMax),

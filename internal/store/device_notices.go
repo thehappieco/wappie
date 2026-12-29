@@ -43,7 +43,8 @@ type DeviceNotice struct {
 	Pauses        int
 	SeveralActors bool
 	// RaisedByName is the person who acted, or a key's creator; nil when
-	// nobody is known.
+	// nobody is known, or when that person left the workspace over
+	// FormerMemberRetention ago.
 	RaisedByName *string
 	RaisedByKind string
 	Until        *time.Time
@@ -66,13 +67,13 @@ func (d *Devices) Notices(ctx context.Context, tenant, user uuid.UUID) ([]Device
 }
 
 // noticeColumns reads a notice as DeviceNotice holds it, with the name of
-// who raised it: the person, or a key's creator, or a former member's
-// address from the workspace's history.
-const noticeColumns = `SELECT n.id, n.device_id, n.kind, n.label, n.hint, n.raised_at, n.last_raised_at, n.pauses,
+// who raised it: the person, or a key's creator, while they are a member
+// (memberSQL), and a former member's address from the workspace's history.
+var noticeColumns = `SELECT n.id, n.device_id, n.kind, n.label, n.hint, n.raised_at, n.last_raised_at, n.pauses,
 	n.several_actors, nullif(coalesce(nullif(u.name, ''), u.email, h.email, ''), ''), n.raised_by_kind, n.until,
 	n.resumed_at, n.purged_at
 	FROM device_notices n
-	LEFT JOIN users u ON u.id = n.raised_by
+	LEFT JOIN users u ON u.id = n.raised_by AND ` + memberSQL("n.tenant_id", "n.raised_by") + `
 	LEFT JOIN workspace_member_history h ON h.tenant_id = n.tenant_id AND h.user_id = n.raised_by`
 
 func scanNotices(rows pgx.Rows) ([]DeviceNotice, error) {
@@ -203,8 +204,9 @@ func (d *Devices) Pause(ctx context.Context, tenant, device uuid.UUID, by PauseA
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Already paused: nobody is told, but the stop still counts, so
 			// a failed transfer's undo leaves the number paused, and it is
-			// now a person's pause, which a snapshot reports as theirs.
-			tag, err := tx.Exec(ctx, `UPDATE devices SET pause_cause = 'person', pause_seq = pause_seq + 1 WHERE id = $1`, device)
+			// now a person's pause, which a snapshot reports as theirs. A
+			// pause for no reader or no place stays Wappie's (keepsCause).
+			tag, err := tx.Exec(ctx, `UPDATE devices SET pause_cause = `+stoppedCauseSQL("'person'")+`, pause_seq = pause_seq + 1 WHERE id = $1`, device)
 			if err != nil {
 				return err
 			}

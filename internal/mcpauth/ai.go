@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/mcpview"
 	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 )
@@ -174,7 +175,7 @@ var aiRefusals = []string{"invalid_bundle", "grant_proof_failed", "ai_key_reject
 // configuration are held to the store's rules in one transaction;
 // and only then is the bundle relayed, with a 30-second wait. A refusal
 // undoes the consent.
-func (h *Handler) createAI(w http.ResponseWriter, r *http.Request, user store.User, req createRequest) {
+func (h *Handler) createAI(w http.ResponseWriter, r *http.Request, session store.Session, user store.User, req createRequest) {
 	in, ok := checkAICreate(w, req)
 	if !ok {
 		return
@@ -218,7 +219,7 @@ func (h *Handler) createAI(w http.ResponseWriter, r *http.Request, user store.Us
 	if !h.fresh(ctx, w, actAIConnect, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale}) {
 		return
 	}
-	conn, err := h.Connections.Create(ctx, user.TenantID, user.ID, in)
+	conn, err := h.Connections.CreateInSession(ctx, user.TenantID, user.ID, session.ID, in)
 	if err != nil {
 		h.aiConnectionError(w, err)
 		return
@@ -301,10 +302,7 @@ type AIAuthorizationInfo struct {
 // deadline is listed expired, as the reader is told; it is renewable by its
 // creator while it is live and AI is allowed.
 func ListedAIAuthorization(a store.AIAuthorization, viewer uuid.UUID, allowed bool, now time.Time) AIAuthorizationInfo {
-	status := a.Status
-	if (status == "active" || status == "reseal") && !a.ExpiresAt.After(now) {
-		status = "expired"
-	}
+	status := mcpview.ListedStatus(a.Status, a.ExpiresAt, now)
 	info := AIAuthorizationInfo{
 		ID: a.ID, CreatedBy: a.CreatedBy.String(), Status: status, ExpiresAt: a.ExpiresAt.UTC(), DeviceCount: a.DeviceCount,
 		AIConfig: a.Config, Paused: a.PausedAt != nil, Off: a.Off, CapTokens: a.CapTokens, Alerts: a.Alerts,

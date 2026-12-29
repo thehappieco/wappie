@@ -1013,15 +1013,34 @@ Profile pictures go through the same door.
 **The wire log is a separate logger, not a level.** whatsmeow's debug output
 is every protocol node in both directions, which is every message in the
 clear. `WS_LOG_LEVEL=debug` used to put that in the log; now debug from
-whatsmeow is dropped unless `WS_LOG_WIRE` asks for it, and prod refuses the
-ask. A log level is a knob somebody turns during an incident.
+whatsmeow is dropped unless `WS_LOG_WIRE` asks for it, and only a server with
+`WS_ENV=dev` set takes the ask. A log level is a knob somebody turns during an incident.
 
 **Identifiers are masked in every log line.** Numbers and JIDs reached the log
 at INFO on boot and on every error path, and the account's email on every
 line of a session — the social graph, without the row-level security. The
-handler masks on the way out, on every string attribute, so the list of keys
+handler masks on the way out, on every attribute, so the list of keys
 cannot drift. A JID keeps its server and last four digits, enough to match a
 line to a row for somebody with the database.
+
+**An error's text is masked too (2026-12-26).** The handler used to mask only
+strings, so an error went through whole, and an error repeats what we sent:
+net/http's own names the URL, and WhatsApp's upload and delete URLs carry a
+live token in their query. A URL now loses its query and its password, a
+secret written as `key=value` loses its value, one of our own keys goes by its
+shape, and an error, a list or a struct is masked like a string. A database's
+address keeps its other settings: the deploy compares the start's
+configuration line before and after. The same goes for what an upload that failed
+answers its caller, and for `media.download_error`. A node that whatsmeow
+prints at WARN or ERROR is cut to its tag, its kind and its children's tags,
+since no pattern can tell a person's name in it. For the same reason a value
+that a database error quotes, or a reply that Go's HTTP client cannot read or
+never asked for, is cut whole. What a program writes to
+stderr without its logger (the error it stops with, and Go's own log package,
+which net/http's servers use) goes through the same mask, since a unit's
+stderr is its journal, and the Signal library, which printed to stdout, has the
+logger. Only a crash of the Go runtime itself does not. A search of the pilot's whole
+log found that no secret had ever been written this way.
 
 **The account wrap is bound to the address.** Every other seal carries its row
 as additional data; this one did not, so whoever could write the users table
@@ -1748,7 +1767,7 @@ console alike; a key keeps Manage.
 ## The contract's settings part (2026-11-08)
 
 Step 12a puts Wappie's `numbers` section in the platform's console through
-the contract's settings part (kit v0.10.1; the platform's spec, section 14).
+the contract's settings part (kit v0.10.1, now v0.13.0; the platform's spec, section 14).
 It ships in two releases: "read" sends the sections with `accepts: []`,
 follows the command feed and answers every command `kind_not_accepted`;
 "commands" runs the kinds. One migration, 0052, holds the schema of both.
@@ -2860,6 +2879,13 @@ lender's fingerprint is checked against the vectors file.
 that `wsctl grant` sends it. `packages/client`'s own tests for it are on
 `codex/reader-061`.
 
+**Update, 2026-11-21 (plan D1).** Reader 0.6.1 is the clock release
+(`codex/reader-clock`, docs/mcp-enclave.md §10.5), shipped alone. The
+branch `codex/reader-061` (c2fc4b9 and 09b1754) becomes **reader 0.6.2**.
+Where this entry and DS50 say "reader 0.6.1" for that work, read 0.6.2;
+the release that moves both checks' baselines for it is 0.6.2's. The text
+above is kept as it was decided.
+
 **DS50. A contact's names each name their own content key** (from the
 review of DS49; the platform: names that become unreadable are a defect,
 to fix in (b)'s release if it is ready).
@@ -2934,9 +2960,9 @@ What changes:
   name, and the check at the write missed it.
 
 **The import's cost at each start** (the platform asked). `ImportContacts`
-runs at every start of `wappie-api`, for every linked number, before the
-API listens (cmd/whatserverd: `importContacts`, then the groups, then
-`srv.Serve`). It reads every contact whatsmeow caches for the number
+runs at every start of `wappie-api`, for every linked number, then before
+the API listened and since DS65 beside it (cmd/whatserverd:
+`importContacts`, then the groups). It reads every contact whatsmeow caches for the number
 (`dev.Contacts`), and, as before this change, seals every name it has
 and upserts each contact with a name, one transaction each. Nothing
 skips an unchanged name, before or now: the server cannot compare a
@@ -2961,7 +2987,7 @@ from -1.9 s to +8.0 s. The earlier figure of +6 s came from three noisy
 runs. The per-write timing agrees: a contact write took 2.40 ms without
 the check and 2.87 ms with it, and 7671 writes at +0.47 ms is +3.6 s. So
 expect about +3 s on the test database, up to +8 s on a loaded machine.
-`syncGroups`, which also runs before the API listens, pays the same check
+`syncGroups`, which runs right after it, pays the same check
 once per group. The pilot's own interval from start to listening, before
 and after the release, is the number that counts. The grouping saves
 about 12 ms. An import used to leave about one contact a start with its
@@ -3046,6 +3072,13 @@ checks `resolve_contact` makes one keys request for names off the row's
 key. The Go frames fixture (`internal/wsapi/testdata/frames.json`) is
 the kit's copy (`TestFixturesMatchTheKit`), so it is not regenerated for
 this.
+
+**Update, 2026-11-21 (plan D1).** The attested reader and the local MCP
+reader get this at **reader 0.6.2**, `codex/reader-061` (09b1754), not
+0.6.1: 0.6.1 is the clock release (DS49's update). Where this entry says
+0.6.1, read 0.6.2. The reader-inputs baseline named above has moved
+since, from f7babbe to a9b06bc, reader 0.6.1's release commit; 0.6.1
+measures c9ec561's client (release A's), the client-dist gate's baseline.
 
 **DS51. A message that fills a placeholder is sealed to the
 placeholder's uid** (from the contact-names review, X1).
@@ -3318,8 +3351,8 @@ The rule, in core:
   account is the platform's and nothing changes. It does not depend on the
   contract's mode.
 - `POST /v1/auth/workspaces` answers `409 managed_elsewhere` ("The Happie
-  Co's console manages this account's workspaces and members; create
-  workspaces and invite people there") before anything is read or written.
+  Co's console manages this workspace's name, people and invitations; make
+  this change there") before anything is read or written.
 - `POST /v1/auth/workspaces/invites` for a person (owner, admin or member)
   answers the same, and so does `POST .../invites/{id}/regenerate` of a
   person's invitation, which would issue a new code; the old code is not
@@ -3354,6 +3387,535 @@ person's regeneration, with the old code kept; the pending code is listed,
 revealed and redeemed; a service invitation is issued and regenerated; a
 local owner of the same team, and the platform account with the provider
 unset, invite a person).
+
+## The console's relink, kit v0.11.0 (2026-11-25)
+
+Kit v0.11.0 (its SPEC 11.19, "Linking a number again"; the platform's spec
+14.13 and decision 0057) lets the console link a logged-out number again:
+`item.relink`, a numbers row's `can_relink`, and the pairing route that
+carries WhatsApp's link code to the console's page. Core runs it on the
+relink Wappie's own socket already runs (`internal/relink`), with no
+migration: 0052's ledger already allows `in_progress`.
+
+**DS54. No switch.** The spec lets an app list a kind, answer a code and
+send a member only once the platform's release that knows them is live.
+The owner confirmed that release live on 2026-11-25, so `item.relink` is
+in `runs`, `can_relink` is always sent, a rename to a name Wappie keeps
+none of is `label_changed` with `{"cleaned": null}` (superseding DS10's
+`not_authorized`), all with no setting, as DS46 shipped the flags kinds.
+The platform is never rolled back below that release while Wappie runs
+this.
+
+**DS55. can_relink is Check's table, with no side effect.** One table,
+`relink.Judge`, answers both the check before any QR and the row's
+`can_relink` (the owner's decision: exactly what Check computes; a
+logged_out_deletion number recovered since is relinkable; nothing is asked
+of `logout_cause`). The section fills a missing half of a number's identity
+from whatsmeow's LID map as the check does, so the two agree; it reads
+`HeldElsewhere` from the section's own rows (the same predicate as the
+store's), since the filled identity is known only after the store's read.
+It never calls `ReleaseStale`: `NumberLooks` offers no way to, so a hold of
+the process reads as passing, where the check would release a stale one
+or answer `item_busy`. It is `false` while a pairing of the number runs or
+a move out of the workspace runs (the platform's question 2's default, and
+DS56), which are retries on time; the pairing look re-sends the section when such a
+pairing starts or ends, and when whatsmeow's map learns a half of a
+logged-out number's identity it could not fill at the last send (every
+look, 10 s, asks the map again for those rows only), so a fill that makes
+the check pass shows as `can_relink` `true` with no row change. A section
+that leaves out a row the wire refuses judges `can_relink` over every row
+it measured, the one left out included. The pairing a row's `can_relink`
+reads is the leader's process's: a pairing that runs in another process
+(Wappie's own sheet on another process during an overlap of two deploys)
+shows `can_relink` `true`, and the relink is then `item_busy` at its
+start, the registry's lock refusing it.
+
+**DS56. A move holds the workspace: workspace_busy.** The platform's
+binding answer to question 1 (spec 14.13, "Capture and places", and
+14.6): while a move runs in the workspace, a relink is `workspace_busy`,
+judged before the storage pause; `item_busy` is only another pairing of
+the same number. Core has no contract `item.move_out` runner, so the move
+is Wappie's own transfer to Personal, and both paths answer alike.
+
+How core tells a running move from a finished one. The transfer's pause
+(`pause_cause` move) stays on the number once the move has moved it, and
+a crash between the pause and its undo leaves it too, so the pause alone
+says nothing of a move that runs. The transfer handler holds the
+workspace and the number from before its pause to its end
+(`Devices.HoldMove`): two shared advisory locks, `move:` and the
+workspace's id (`store.MoveHoldKey`), and the same with the number's id
+after it (`store.NumberMoveKey`). Both sit on one connection of the API
+pool, kept for the move, so each running move takes one connection out
+of that pool until it ends, as a device lock does. Any process sees them
+(`pg.AdvisoryHeld`); a process that dies ends them with its connection;
+two moves of a workspace run as before. A move ends its hold once it
+committed or undid its pause, and the release makes the workspace's
+sections measure again.
+
+The relink's answers. At its entry (`relink.Judge` with `MoveRunning`,
+`JudgeRelink` after `item_busy` and before the role,
+`StartRelinkCommand`, and the pairing's start once it holds the device
+lock, `RelinkStartCheck`), any move of the workspace is `workspace_busy`,
+`retry_after` 10 s (`store.MoveBusyRetry`: a move takes seconds, at most
+the handler's 2 minutes, and a retry that finds it still running waits
+again; the kit allows 1 to 3600). While it pairs (each QR's recheck, the
+attach, the pairing's end, the leader's sweep of a row left
+`in_progress`), only a move of the number itself that runs
+(`NumberMoveKey`) and whose pause the number shows is `workspace_busy`
+(`ErrRelinkWorkspaceBusy`, judged before the storage pause and before the
+`pause_seq` the move counted). So another number's move never ends a
+scan, even of a number that shows a pause a finished move left. It is never `state_changed` or `item_busy` while
+the move runs. A number the move has moved away is no longer the
+workspace's: `state_changed`, as README 14.13 step 5 has it for a deleted
+number. `can_relink` is `false` while a move of the workspace runs, as
+`Judge` has it.
+
+A move that has ended holds nothing. Its pause (`paused_by` app) is one
+the relink lifts, as a person's or a key's: on `ran` capture is `on`.
+`based_on` needs no exemption: the console drew the number with the
+pause, so the pause is not later than `based_on.state_seq`. A move's pause
+since the relink's check, its move ended, is a pause later than the start,
+`state_changed`.
+
+A move started while a relink pairs the number is refused, `item_busy`
+with the seconds left in WhatsApp's window (another process's pairing:
+the whole window), before anything is paused, and the relink runs on. The
+handler takes its hold first, then looks for a pairing: a console relink
+or a pairing of the logged-out number in this process, or, in any
+process, the relink's own hold (`store.RelinkHoldKey`, an advisory lock
+`relink.Service.Start` takes before its pairing and lets go at its end,
+on a pooled connection as the move's). The number's device lock
+(`wa.DeviceLockKey`) is not that look: a process also keeps it for a
+number logged out while it held it, until something stops that client,
+and nothing pairs then. Such a lock still refuses the move in the store,
+as before (`TransferDenied`, the pause undone). The relink takes its hold
+first, then looks at the move's. One of the two always sees the other, so
+a move's pause never lands on a pairing it missed. Past its look, the
+handler still cancels the number's pairings, for a new number's pairing;
+a relink found there began between its hold and its look at the move's,
+and it ends `workspace_busy` as well.
+
+That `item_busy` is Wappie's own socket transfer, which is not on the
+contract wire. A contract `item.move_out` has no runner in core. Once it
+has one, the move answers `item_busy` while a relink of its number pairs
+only once the platform's release that knows `item_busy` on
+`item.move_out` is live (README's compatibility rule), and
+`workspace_busy` before that, as the earlier kit has it.
+
+**DS57. A result in two steps.** `in_progress` is written in the
+transaction that starts the act, at the act's seq (always a value: the
+platform's question 6's default), before the pairing starts and before
+any QR, so a started relink is never run again and the workspace's next
+command runs while the person scans. The first PUT goes only once the
+`in_progress` was posted (question 5's default): the QR pump holds the
+newest QR, asks the ledger every 250 ms whether the platform answered the
+`in_progress`, drops a held QR once it is stale, and sends none once a
+final result replaced it; a results poster in backoff delays the QRs, never
+the order. The final
+result replaces it by compare-and-set: `ran` in the attach's own
+transaction (record, command, wseq, scope, tenants, number), any other
+end over the `in_progress` with the judged seq. The settle of an answer
+compares `result_at`: before, an `in_progress` posted while its final
+result replaced it would have marked the final one delivered unsent, and
+so would a park.
+
+**DS58. The sweep, and the end of leadership.** The leader answers a
+relink row left `in_progress` at its start, before any row runs, and with
+each ledger trim, once no pairing of its number runs in its process:
+`state_changed` for a number deleted or no longer logged out, else
+`connect_failed` (the platform's question 7's default). The leader cancels
+its process's console relinks when it stops leading, so their ends are
+written at once; an old process whose pairing outlived its leadership and
+is scanned after the sweep fails the attach's compare-and-set, and the
+link is discarded. "Once it holds the number again" is read across
+processes: a row whose number this process pairs waits, and so does one
+whose number another process's registry holds (its advisory lock, looked
+at in `pg_locks` with `pg.AdvisoryHeld`, never taken), since an old
+leader still pairs it until it sees its lock go; a later sweep answers
+it. A relink's final result that cannot be written is tried five times,
+the wait doubling from a second, before the sweep is left to answer it
+`connect_failed`. Processes are not assumed single: a stop, a deletion
+or a storage stop handled by a process that is not the leader cancels no
+pairing there, so each QR's rotation reads the number again
+(`RelinkState`) and ends the pairing that finds it changed, within a
+rotation and before its QR goes.
+
+**DS59. The QRs.** Each QR goes with its own expiry, capped at 85 seconds
+ahead of Wappie's clock (the kit allows 90 on the platform's; question
+4's default leaves 5 for skew) and at the window's end; `seq` rises with
+every QR, a stale one is never sent. `accepted: false` counts as
+delivered. A signed `not_found` stops the PUTs and the pairing waits on to
+its own end (question 3's default), as the reference app does.
+
+**DS60. Checks the console's path makes.** No step-up: the platform asks a
+sign-in at most 10 minutes old when it issues the command, and the kit
+never answers `app_only`; the socket's relink keeps its own step-up. The
+actor's fresh memberships in a team, as the socket asks `freshPairing`. A
+pause later than `based_on.state_seq` is compared in milliseconds of
+`paused_at` against that seq, the workspace's clock in milliseconds; a seq
+that ran ahead of the clock (`seq + 1`) could let a pause a few
+milliseconds later pass, which the attach's `pause_seq` compare-and-set
+still catches when the pause came after the check. A sync now of a number
+this process pairs is `item_busy`, judged before its other refusals, as
+the spec's 14.6 holds a relink's number, and before the role, as the
+relink's own `item_busy` and as the reference app judges both.
+
+Tests: `TestJudgeTable`, `TestCheckTable` (unchanged),
+`TestStartUsesGivenAttach`, `TestRunning`; the store's
+`TestJudgeRelink`, `TestStartRelinkCommand`, `TestFinishInProgressOnly`,
+`TestResultsPostedKeepsALaterFinal`, `TestAttachRelinkCommand`,
+`TestInProgressRelinks`, `TestNumbersRelinkColumns`; the executor's
+`TestRelinkFromTheConsole`, `TestRelinkQRPump`, `TestRelinkEnds`,
+`TestRelinkLeftInProgressAtStart`, `TestRelinkOrder`,
+`TestDeleteRecoverRelink`, `TestRelinkDeletedWhilePairing`,
+`TestRelinkFirstQRAfterInProgress`, `TestRelinkPumpRechecks`,
+`TestRelinkEndsAtStartAndAttach`, `TestRelinkLeaderStops`,
+`TestRelinkSweepWaitsForTheNumber`, `TestNumbersCanRelinkLearnsTheMap`,
+`TestSectionLeavesOutRefusedRowsCanRelink`, `TestAdvisoryHeld`,
+`TestNumbersCanRelink`, `TestRelinkResultsValidate`, and the vectors of
+`wire-pairing.json` and `wire-v011.json` (`TestPairingVectors`,
+`TestV011Vectors`).
+
+## Membership at enforce
+
+**DS61. The engine and the hold.** At enforce the tables say what the
+stored documents say (`contract_apply.go`), and nothing is refused on the
+platform's behalf: a removal applies at once, whatever it leaves behind.
+
+*What a removal would destroy is held.* Wappie cannot remake a key. When a
+removal would leave a number with no person able to read it, or a team with
+no active owner, or comes from a generation that is not settled, the person's
+envelopes and flags are copied into the hold in the removal's own
+transaction, and the live rows go. All of them, whoever else can read the
+number, so a wrong removal is undone whole. Their saved AI keys, which Wappie
+cannot remake either, stay in `ai_keychain` until the hold ends: they are
+sealed by the person's own browser and only a member reads them. They are the
+person's credential, not the workspace's, so a closed account's go once the
+generation is settled, whatever the hold keeps (the platform's decision
+0079). The held rows are
+their own tables, not a mark on the live ones, so no query that decides who
+reads a number can count a held person by mistake;
+`TestHoldTablesHaveOneReader` keeps them to one file.
+
+*Settled* is a confirmed generation whose own dry run an operator read. A
+platform restored from an old backup starts a new generation: until both,
+every removal is held and nobody held comes back.
+
+*Nothing that destroys a number's key runs by itself.* Another person's grant
+is a row, and a row of random bytes looks the same, so no pass ends a hold
+that keeps a key. One that keeps none ends once the generation is settled,
+and the saved AI keys go with it, as in any settled removal: the dry run that
+settled it counts them. A release is an operator's, and stands on a signed
+answer newer than the hold. That answer must be of the stored document's
+version too: an older one that agreed with the document of its day says
+nothing of the one a feed page stored since.
+
+*A suspension keeps, a recovery replaces.* A suspended person may come
+back tomorrow, so what cannot be remade stays (memberships, flags, key
+envelopes) and what can be used against them ends. Their pending
+invitations end too: a code from before would let its holder in after the
+enable. An enable must carry the disable it ends. The disable's time is
+the one thing a restored platform cannot have, so a document without it is
+an old one, and waits for an operator.
+
+*What a recovery ends* is what somebody with the person's old session could
+have made. Its time alone would miss a key made between the recovery and
+the pass that applies it, so whatever an old session was alive to make
+counts as well, for as long as its row is kept. The apply asks for the
+workspace of each such session before it ends it: an act that makes a
+credential takes that row first and then looks at its session, so either
+the credential is seen or the session is gone. In a workspace that could
+not be had, sessions and API keys end anyway, and the time stays pending. The
+one exception is a key whose row another transaction holds: a move writes
+those of its person early and keeps them to its commit, so there the apply
+skips a held row rather than wait, and the next pass ends it. For the same
+reason it locks the person's row `FOR NO KEY UPDATE`: the move's last rows
+name the person, and only a stronger lock would wait for them.
+The inviter of a service account is its own row, since housekeeping
+deletes the invitation after 30 days and a recovery may come years later.
+
+*A kept service account.* When a recovery stops a service account that
+alone reads a number, removing it would destroy the history, and leaving
+it would leave the intruder's way in. So it stays with its envelopes and
+Read, and with no API key: a trigger refuses one (WS004), so no path that
+issues or renews a key has to remember. No pass ends it, as none ends a
+hold that keeps a key, and no act of the console does: another holder's row
+does not prove that they have the key. Nor is it a backup in Wappie's own
+last-reader refusals, which would then let the last person go. The database's
+`sole_key_holders` still counts it, as the snapshot's `other_backups` does.
+The orphan sweep stops at the same line: it revokes an orphan's API keys at
+once, and leaves the envelopes of a number that no person reads.
+
+*The notice is written before it can be sent.* The wire refuses a code it
+does not know, so the recovery's notice is stored from the first enforce,
+apart from the numbers' notices, and `PersonOf` says nothing of it. It has
+its own table because a number's notice has a workspace, a number
+and a membership, and this has none.
+
+*Locks.* `contract_state` shared, the account's row, the workspaces'
+records, their `tenants` rows, the passkey lock, the person, the holds,
+the rows, `contract_sections`. An apply first looks at what it would write
+and locks only those workspaces: one that changes nothing in the owner's
+personal workspace never waits there. A move holds two workspaces' rows
+for up to two minutes, so a workspace that is moving, or whose row is not
+free within half a second, is left for the next pass and the rest of the
+document applies. `contract_state`'s own wait is under the limit too. A
+credential or a sign-in holds `tenants` and then asks for the person's
+row, the other way round from the apply; the half second is what ends that
+wait before a deadlock does.
+
+*Who applies.* Whoever answers a person applies that person's document first
+(a sign-in, a link, an act's GET), so nobody gets a session, or a verdict,
+from tables their own document has already changed. Everything else is one
+pass of the contract's leader, woken when a document is stored and never run
+by the feed's own loop: an apply may wait for a lock, and the feed must not.
+A person with nothing pending takes no lock at all, or any long change of a
+team would keep its people out. A part that waits because a number is moving
+is a refusal for that person (`503`, a minute), since they may still be in
+the team; a removal that is held is not, since their access is gone. Nor is
+a team's own change that waits, its new name say: that takes nothing from
+the person, and one busy team would keep all its people out. A closing does,
+so it refuses until it is applied. What an apply ended is told only after its
+commit, and also when a later step failed: this process's sockets first, the
+readers beside it, since a reader that does not answer must not hold up the
+next removal. One failure stops nobody else, and is an ERROR only once it has
+lasted: a lock lost for a moment is no fault. A pass that cannot go on at all
+counts as one.
+
+*An act looks at its session again.* The document an act's own GET brings is
+applied before the verdict, and may end the very session that asks, or lower
+its role. So at enforce an act that was let through reads both again, unless
+its own transaction already does (`liveSessionTx`).
+
+*No session begins behind a stored document.* It reads the person's status
+again under the row lock a suspension takes, and a workspace lost since it
+was chosen is chosen again, once. At enforce a sign-in through id. is
+also refused when the stored "sign out everywhere" is later than the moment
+this process began to verify it, or than the making of the ticket it spent.
+Not `auth_time`: a password change that keeps the browser signed in at id. is
+later than that browser's `auth_time`, and comparing the two would lock the
+person out. Only a document already stored counts here.
+
+*A session is as old as its sign-in.* A sign-in verified just before a "sign
+out everywhere" or a recovery, whose session begins just after it and before
+the document arrives, would outlive it if the apply looked only at when
+sessions began. So a session keeps that moment (`sessions.verified_at`,
+migration 0058; a workspace switch copies it), and the apply ends one that
+began before the time, or whose sign-in was verified before it. What such a
+session made ends with a recovery by the same rule. A session with no such
+moment, begun before 0058 or by a sign-in that is not through id., is judged
+by when it began. Its limit: a sign-in that needed a ticket, a new account's
+or a link's, counts from the ticket's making, a moment after id. answered.
+The command `person.sign_out_everywhere` keeps its own rule (DS11).
+
+*Stored before 0057.* A document with no personal workspace, two, or one
+that is not first is refused now, and one still stored is no document: it
+neither removes anybody nor stays pending.
+
+Tests: `contract_apply_test.go`, `contract_apply_account_test.go`,
+`contract_holds_test.go` and `contract_apply_race_test.go` in `internal/store`;
+`apply_test.go` in `internal/membership` and `internal/wsapi`, and
+`platform_enforce_test.go` in `internal/authapi`.
+
+**DS62. The dry run and the switch.** Enforce goes on what an operator read.
+The switch to enforce may remove people and end their keys within seconds,
+so nobody makes it on a mode's name alone. `contract apply -dry-run`
+prints what the first pass would do, and the switch takes the digest of
+those lines: it takes the plan again under the lock every document takes,
+and refuses when one line differs. The same reading settles a new
+generation after the platform was restored (`contract apply -read`).
+`contract mode enforce -digest HEX -by NAME` is the only command that makes
+the switch, and it asks for the digest, never for the findings to be none:
+that is for whoever read them.
+
+*The dry run is the engine.* It is the apply with nothing written, not a
+second description of it, so it cannot fall behind. Two things are its own.
+It keeps what its earlier steps would have changed, since the rows still
+say otherwise: of two people who are each other's only backup, removed
+together, the first strands nothing and the second does. And it ignores how
+far each document was applied, which the switch clears with `apply_last_at`,
+so the first pass goes over everyone in the plan's order. The times applied
+stay: cleared, a second switch would end again what came after them.
+
+*It says who is missing.* The engine skips a person with no document; the
+plan names them, and the rest a pass cannot see: a member no document can
+list, a service account no recovery reaches, what an old session made when
+its row is gone. Those are findings, and the pilot switches only when there
+are none.
+
+*It says what a move holds back.* While a number moves out of a team, a pass
+leaves that team's part for the next one. The dry run names the part held
+and also says the whole of it, a removal with its counts: whoever reads the
+dry run, or settles a generation by it, answers for what comes after the
+move. And no line has a name, so a created or renamed team has the version
+its name comes from, which another name changes.
+
+*One lock before the snapshot.* The switch reads in one REPEATABLE READ
+transaction. A row lock would take its snapshot before it waits, and a
+document stored meanwhile would be missing from the plan; `LOCK TABLE`
+waits first. What it writes that changed since makes it start again.
+
+*An answer is not a fresh feed.* A feed page says that nothing changed for
+those whose versions agree, and a platform restored from a backup without a
+new generation says that too. So the switch asks for each person's own
+signed answer of the last hour that is the stored document, and
+`contract ask` has the leader get them: a command holds no secret and
+calls nobody. It names the person whose answer is another version.
+
+*The way back asks for nothing.* A switch from off to observe waits for a
+server with a transport and a secret, or every sign-up would be refused for
+good. From enforce to observe the same question would keep Wappie at enforce
+exactly when the platform, the socket or the server is what failed, so it
+asks only when leaving off. It undoes nothing, and says what stays: a lift is
+an operator's decision, one hold or suspension at a time.
+
+Tests: `contract_plan_test.go` and `contract_switch_test.go` in
+`internal/store`, `asks_test.go` in `internal/membership`,
+`contract_apply_test.go` and `contract_mode_test.go` in `cmd/whatserverd`.
+
+**DS63. What an operator does by hand.** Whatever the documents did wrongly
+has to be undone when the platform, its socket and the server may all be the
+problem. So the operator's commands need the database and nothing else, take
+the engine's own functions, locks and refusals, and each records its act in
+its own transaction.
+
+*The document wins at enforce.* A lift over a document that still says
+otherwise would last until the next pass, so it is refused there, and the
+way is back to `observe`. An enable that waits for its proof is the
+exception: the document already says active.
+
+*A release is the one act that destroys,* so it alone needs the platform:
+a new signed answer that the person is out, and from the operator the
+number of numbers nobody will read, which is counted again under the locks.
+
+*A removal by hand is the document's,* with its event and its hold, and at
+enforce it is the platform's alone. A person with no `sub` is removed by
+hand in any mode, and never held: no document could repeat the removal, so
+nothing could ever end the hold but the operator's own word.
+
+*An inviter said by hand* has no time of the invitation. It takes the
+earliest it can have been, 7 days before the account, so a recovery in
+between stops the service: one stopped by mistake is made again, and one
+left to an intruder is not seen. That holds for a recovery applied before
+the inviter was said, which knew nothing of the service: the command clears
+that recovery's applied time, and the next pass at enforce takes it again.
+What else it names has ended already.
+
+Tests: `contract_operator_test.go` in `cmd/whatserverd`, where a person
+signs in and opens an old message after each lift.
+
+**DS64. The recovery's notice has its own switch.** The platform's releases
+before kit v0.13.0 refuse a whole person's document over a notice they do not
+know, pauses and all. So Wappie sends it only while an operator's switch is
+on, apart from every other switch and off by default.
+
+*Off can be proven.* The platform goes back below its release only once no
+document it holds carries the notice, and "everyone was made due" does not
+say that. So each person's row keeps the number of the last document made
+with the notice, written in the transaction that makes it, before anything is
+sent, and only an accepted later one without it clears the mark. The mark may
+say "perhaps" of a document that never left, never "no" of one that did.
+
+*Off comes first.* A document reads the switch and holds its row to its
+commit, so turning it off waits for the ones being made and finds their
+marks; one that read the switch before and comes after runs again.
+
+*A separate migration, 0058.* Nothing in 0057 could hold either, and 0057 may
+be applied already. No new table: a column for the switch, its time, and the
+mark. It also carries `sessions.verified_at`, which is DS61's.
+
+*A refusal after off does not park.* The older platform refuses the document
+that was in flight when the switch went off. Parked, the person would get no
+document at all, so that refusal leaves them due, to be sent again without
+the notice.
+
+*What the record cannot say, an operator does.* A restored copy's marks say
+nothing of what was sent since, so `off -all` marks everyone. A closed
+account is sent nothing that could end its mark, so `closed -sub` ends it
+once the platform gave its word. Neither is guessed from a time.
+
+*The kit's address book is left alone.* Kit v0.13.0 reads a new member of the
+account's document, `address_book`. Nothing here uses it, so `DocOf` drops it
+and `contract_accounts.doc` holds what it held with v0.12.0. One thing does
+change, in every mode: a malformed `address_book` was ignored and now refuses
+the account's whole document, as any other malformed member does.
+
+*A disabled account's notice waits*, as its workspaces' notices do, and goes
+when the account is active again.
+
+Tests: `contract_person_notices_test.go` in `internal/store`,
+`recovery_notice_test.go` in `internal/membership` and `internal/migrate`,
+`contract_recovery_notice_test.go` in `cmd/whatserverd`.
+
+## The port opens before the names (2026-12-26)
+
+**DS65. A start listens as soon as the numbers are resumed.** Names, groups
+and group pictures' rows were brought up to date before the API opened its
+port: 76 to 79 s on the pilot, in which every page and every reader met a 502
+while the numbers were already receiving. They are now brought up to date
+beside the listener (`refreshNames`), in the order they always had, then the
+pictures.
+
+*Nothing needs them first.* Each step is idempotent, repeats what the last
+start wrote and logs its own failures, and the numbers were already connected
+while it ran, so new messages always met it half done. What a page may see for
+that minute is a name as it was before the restart.
+
+*A change made meanwhile wins.* All of a number's groups come in one answer
+that takes many seconds to write, and people are connected now: a timer just
+turned on would go off again, and a member just removed would come back with an
+"add" that never happened. So every writer of a group says so first
+(`Router.GroupChanging`), and the pass (`GroupSync`) asks WhatsApp again for a
+group that changed since it began, instead of writing the old answer. This also
+closes the same gap for changes made on a phone, which was there before.
+
+*One short step stays before the port:* the chat identities, whose failure
+stops a start.
+
+*The log says when it ends:* `names and groups are up to date`, with
+`took_ms`. A deploy that compares contacts or groups waits for that line, not
+for the port.
+
+Tests: `start_names_test.go` in `cmd/whatserverd`, `groupsync_test.go` in
+`internal/ingest`.
+
+## A recovery with no place in the plan (2026-12-26)
+
+**DS66. A recovery is never refused for want of a place.** The number comes
+back paused, with a cause of its own (`no_place`, migration 0060), and [waits
+for a place](devices.md#a-number-that-waits-for-a-place). Before, the only way
+to keep a deleted number was to delete another or change the plan within its
+30 days.
+
+*The place is asked, never stored.* The one cause says why the number is
+paused. Whether there is a place now is counted each time, under the
+workspace's row when an act depends on it, the lock every act that takes a
+place holds. So a freed place needs no job, and two acts never take one.
+
+*It keeps its number in the count.* Else a new number could be linked into the
+place it waits for, and it would wait for ever.
+
+*A person ends it.* Nothing connects by itself, as after any recovery: the
+usual one is logged out, and needs a scan.
+
+*A closing's end and a replay of the ledger keep `person`.* The plan never
+stood in their way, and the person of a cancelled closing gets back what they
+had.
+
+*The contract has no word for it.* The snapshot says `by_person`, before
+`quota`, and the row says `can_resume` and `can_relink` `false`. That is
+certain only while the session is left ([a number that waits for a
+place](contract.md#a-number-that-waits-for-a-place)).
+
+*The reason is one read away.* The platform sends an owner or an admin of a
+logged-out number to Wappie's page for it, and `device.info` says it there
+([`relink`](devices.md#linking-a-number-again)): what the relink's checks
+answer now, with no recent sign-in, no pairing and no hold released. The page
+does not work it out from what else it reads: only the core knows a half of an
+identity it can fill, or whose key counts.
+
+Tests: `places_test.go` in `internal/store`, `no_place_test.go` in
+`internal/membership`, `internal/migrate` and `cmd/whatserverd`.
 
 ## Platform tokens in Wappie (step 7)
 

@@ -169,8 +169,8 @@ type Hello struct {
 	APIKey  string `json:"api_key,omitempty"`
 	Session string `json:"session,omitempty"`
 	Version int    `json:"version"`
-	// ClientID is free-form and appears in server logs. Useful when several
-	// consumers share one key.
+	// ClientID is free-form, and appears in server logs when it is a short
+	// name (loggedClient). Useful when several consumers share one key.
 	ClientID string `json:"client_id,omitempty"`
 }
 
@@ -307,7 +307,12 @@ type DeviceInfo struct {
 	ReaderReceiptMode string `json:"reader_receipt_mode,omitempty"`
 	Running           bool   `json:"running"`
 	Paused            bool   `json:"paused"`
-	CanManage         bool   `json:"can_manage"`
+	// Place is only on a recovered number that waits for a place in the
+	// plan: "waiting" while there is none for it (device.start and a relink
+	// answer capacity_reached), "free" once there is one, until a person
+	// resumes it or links it again. Absent on every other number.
+	Place     string `json:"place,omitempty"`
+	CanManage bool   `json:"can_manage"`
 	// CanPause is whether this caller may pause and resume the number's
 	// capture (device.stop, and device.start on a paused number): a person
 	// by role only, an owner or an admin, never through Manage; a key as
@@ -400,6 +405,26 @@ type DeviceDetail struct {
 	// Epoch is the archive key generation this device seals under. Zero means
 	// it has no key, which stops ingest rather than storing plaintext.
 	Epoch int `json:"epoch"`
+	// Relink is whether a logged-out number may be linked again now, and
+	// why not, to an owner or an admin (device.info and device.rename).
+	// Absent for anyone else, for a number that is not logged out, and when
+	// the server cannot say.
+	Relink *RelinkLook `json:"relink,omitempty"`
+}
+
+// RelinkLook is what a relink of the number would answer now, by the
+// relink's own checks of the number (relink.Judge; the contract's
+// can_relink). A read: the relink judges again. What it cannot see, only the
+// relink answers: storage_paused, memberships_unconfirmed, and a hold of the
+// number that is not a pairing (item_busy).
+type RelinkLook struct {
+	// Code is why it may not be: item_busy, workspace_busy, read_only,
+	// no_reader, number_held or capacity_reached. Always sent, "" when it
+	// may be.
+	Code string `json:"code"`
+	// RetryAfter is the seconds to wait, only with item_busy and
+	// workspace_busy, which pass by themselves.
+	RetryAfter int `json:"retry_after,omitempty"`
 }
 
 // DeleteRequest asks for a number to be deleted (decision 0038): an owner's
@@ -489,27 +514,43 @@ type DeletedNumber struct {
 	DeletedByName    string    `json:"deleted_by_name,omitempty"`
 	RecoverableUntil time.Time `json:"recoverable_until"`
 	// Recoverable is inside the 30 days with no purge started; Purging is a
-	// purge under way. The database's clock decides both.
-	Recoverable bool  `json:"recoverable"`
-	Purging     bool  `json:"purging"`
-	Bytes       int64 `json:"bytes"`
+	// purge under way. The database's clock decides both. Neither, with
+	// PurgeStarted: the end of an account's closing left it half purged, until
+	// a purge at once. Neither, without it: it is whole, past its date or in
+	// an account that is closing.
+	Recoverable bool `json:"recoverable"`
+	Purging     bool `json:"purging"`
+	// PurgeStarted is a purge that began, going on or left half done: part of
+	// the number may be gone, and it is never recovered.
+	PurgeStarted bool  `json:"purge_started"`
+	Bytes        int64 `json:"bytes"`
 	// Unlinked and NoteCode are the deletion's word on WhatsApp, as an
 	// already:true reply to device.delete carries them, from what the server
 	// stored.
 	Unlinked bool   `json:"unlinked"`
 	NoteCode string `json:"note_code"`
 	RecoveryStatus
+	// Relink is what a relink of the number would answer once it is
+	// recovered, if WhatsApp has unlinked it: DeviceDetail's, with read_only,
+	// no_reader, number_held, capacity_reached (Place is waiting) or "" only.
+	// Absent for a banned number, for one whose purge started, and when the
+	// server cannot say.
+	Relink *RelinkLook `json:"relink,omitempty"`
 }
 
 // RecoveryStatus is how a number comes back. LoggedOut: WhatsApp confirmed
 // the logout, so it comes back read-only; CanResume: its sync can start
-// again; KeyHolders: who can still open its current archive.
+// again; KeyHolders: who can still open its current archive. Place is
+// DeviceInfo's; of a deleted number, "waiting" when it would come back with
+// no free place in the plan, else absent. While it is waiting, CanResume is
+// false.
 type RecoveryStatus struct {
 	Status       string `json:"status"`
 	StatusReason string `json:"status_reason"`
 	LoggedOut    bool   `json:"logged_out"`
 	CanResume    bool   `json:"can_resume"`
 	KeyHolders   int    `json:"key_holders"`
+	Place        string `json:"place,omitempty"`
 }
 
 // DeletedNumbers is the reply to devices.deleted.
@@ -535,7 +576,10 @@ type DeviceRecoverChecked struct {
 	Others          []store.OtherAccess       `json:"others"`
 	AllNumberKeys   []store.AllNumberKey      `json:"all_number_keys"`
 	Recoverable     bool                      `json:"recoverable"`
+	// PurgeStarted and Relink are DeletedNumber's.
+	PurgeStarted bool `json:"purge_started"`
 	RecoveryStatus
+	Relink *RelinkLook `json:"relink,omitempty"`
 }
 
 // DeviceRecovered is the recovered number, paused. Already: it was live.
@@ -619,12 +663,17 @@ type APIKeyInfo struct {
 	ActsAs   string `json:"acts_as,omitempty"`
 	ActsAsID string `json:"acts_as_id,omitempty"`
 	// An empty restricted list means no devices, never all devices.
-	DevicesRestricted bool       `json:"devices_restricted"`
-	DeviceIDs         []string   `json:"device_ids"`
-	CreatedBy         string     `json:"created_by,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
-	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
-	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
+	DevicesRestricted bool     `json:"devices_restricted"`
+	DeviceIDs         []string `json:"device_ids"`
+	// CreatedBy is the address of whoever made the key: absent for a key
+	// from the command line, and 13 months after that person left the
+	// workspace. CreatedByFormer says they are no longer a member, so a
+	// client shows "a former member" when no address comes with it.
+	CreatedBy       string     `json:"created_by,omitempty"`
+	CreatedByFormer bool       `json:"created_by_former,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	LastUsedAt      *time.Time `json:"last_used_at,omitempty"`
+	RevokedAt       *time.Time `json:"revoked_at,omitempty"`
 	// ExpiresAt is the deadline the key stops working at; absent for a key
 	// that lives until revoked.
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
@@ -1986,7 +2035,9 @@ const (
 	// ErrCodeDeviceHasReaders is a deletion whose readers were not all
 	// acknowledged; the error carries them as they are now.
 	ErrCodeDeviceHasReaders = "device_has_readers"
-	// ErrCodeCapacityReached is a recovery with no free slot in the plan.
+	// ErrCodeCapacityReached is a resume, or a relink, of a recovered number
+	// that waits for a place in the plan (DeviceInfo's place), with none for
+	// it. A server before 0060 also answers it to a recovery.
 	ErrCodeCapacityReached = "capacity_reached"
 	// ErrCodeIdentityInUse is a recovery of a phone linked again since.
 	ErrCodeIdentityInUse = "identity_in_use"
@@ -2005,8 +2056,8 @@ const (
 	ErrCodeOthersHaveAccess = "others_have_access"
 	// ErrCodeMembershipsUnconfirmed refuses an act README 7.1 gates while
 	// the platform has not confirmed the memberships it needs for over an
-	// hour (decision 0040). Only the enforce release answers it; release B
-	// logs what it would refuse.
+	// hour (decision 0040). It is answered only while the contract is at
+	// enforce; below it the refusal is logged.
 	ErrCodeMembershipsUnconfirmed = "memberships_unconfirmed"
 	// ErrCodeStoragePaused is an act refused while the workspace's storage
 	// is paused.
@@ -2025,7 +2076,12 @@ const (
 	ErrCodeNumberHeld    = "number_held"
 	ErrCodeReadOnly      = "read_only"
 	ErrCodeNoReader      = "no_reader"
-	ErrCodeItemBusy      = "item_busy"
+	// ErrCodeItemBusy is also a move refused while a relink pairs the
+	// number (DS56).
+	ErrCodeItemBusy = "item_busy"
+	// ErrCodeWorkspaceBusy is a relink while a move out of the workspace
+	// runs (DS56).
+	ErrCodeWorkspaceBusy = "workspace_busy"
 	ErrCodeStateChanged  = "state_changed"
 
 	// The refusals of token.grant: the token is not live here (revoked,
@@ -2038,6 +2094,12 @@ const (
 	ErrCodeReadingKeyChanged = "reading_key_changed"
 	ErrCodeTokenUnconfirmed  = "token_unconfirmed"
 	ErrCodeTokenNoRead       = "token_no_read"
+
+	// ErrCodeMaintenance answers what a maintenance start refuses: a
+	// hello with an API key or a platform token, and a frame that is neither one of its reads
+	// nor a write it was told to allow (maintenance.go;
+	// docs/deployment.md, "Maintenance start").
+	ErrCodeMaintenance = "maintenance"
 )
 
 // Error is the failure payload. Readers comes with device_has_readers, and
@@ -2047,7 +2109,8 @@ type Error struct {
 	Message string                 `json:"message"`
 	Readers []store.Person         `json:"readers,omitempty"`
 	Others  []store.TransferAccess `json:"others,omitempty"`
-	// RetryAfter is whole seconds, at least 1, with item_busy.
+	// RetryAfter is whole seconds, at least 1, with item_busy and
+	// workspace_busy.
 	RetryAfter int `json:"retry_after,omitempty"`
 }
 

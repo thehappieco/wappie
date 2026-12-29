@@ -27,6 +27,9 @@ import (
 //     SeenNotice acknowledges it), else 1; the label stored with it, but
 //     one stored before 0052 (the label cutover) only when today's rule
 //     gives the same text now; params with the actor's sub, never a name.
+//     While its switch is on (0058), a recovery's notice of the person's own
+//     account is among them, with no workspace, number or label: its version
+//     is the recoveries folded in, its params the counts alone.
 //
 // A row the wire refuses (a label or a hint the kit refuses, a
 // number_deleted with no purge date) is left out and the document marked
@@ -69,9 +72,18 @@ func personDoc(read store.ContractPerson, mode string) (kc.PersonSettingsDoc, in
 
 // noticeRow is one notice as the wire carries it.
 func noticeRow(n store.ContractNotice, cutover time.Time) (kc.Notice, error) {
+	row := kc.Notice{ID: strconv.FormatInt(n.ID, 10), Code: n.Kind, At: kc.T(n.At()), Version: 1}
+	var err error
+	if r := n.Recovery; n.Kind == store.NoticeCredentialsRevoked && r != nil {
+		row.Version = r.Version
+		c := r.Counts
+		row.Params, err = encodeData(kc.CredentialsRevokedParams{RecoveredAt: kc.T(r.RecoveredAt), Sessions: c.Sessions, APIKeys: c.APIKeys,
+			Assistants: c.Assistants, AIConnections: c.AIConnections, AIProviderKeys: c.AIProviderKeys, ServiceAccounts: c.ServiceAccounts,
+			ServiceAccountsKept: c.ServiceAccountsKept, Invitations: c.Invitations})
+		return row, err
+	}
 	ws, item := n.Workspace.String(), n.Device.String()
-	row := kc.Notice{ID: strconv.FormatInt(n.ID, 10), Code: n.Kind, WorkspaceID: &ws, Item: &item, At: kc.T(n.At()), Version: 1,
-		Label: noticeLabel(n, cutover), Hint: n.Hint}
+	row.WorkspaceID, row.Item, row.Label, row.Hint = &ws, &item, noticeLabel(n, cutover), n.Hint
 	var actor *string
 	if n.ActorSub != nil {
 		sub := n.ActorSub.String()
@@ -96,7 +108,6 @@ func noticeRow(n store.ContractNotice, cutover time.Time) (kc.Notice, error) {
 	default:
 		return row, fmt.Errorf("membership: a notice of kind %q", n.Kind)
 	}
-	var err error
 	row.Params, err = encodeData(params)
 	return row, err
 }

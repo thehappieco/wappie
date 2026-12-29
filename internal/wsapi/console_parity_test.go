@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	kc "github.com/thehappieco/kit/contract"
+	"go.mau.fi/whatsmeow"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -76,6 +77,11 @@ func newParityWith(t *testing.T, readers wsapi.MCPReaders) *parity {
 	unlinker := &fakeUnlinker{pool: pool}
 	registry, err := wa.NewRegistry(wa.RegistryConfig{Container: &sqlstore.Container{}, Store: devices, Log: slog.New(slog.DiscardHandler),
 		NewClient: func(*waStore.Device, waLog.Logger) wa.Client { return fakewa.New() },
+		// A pairing (a paused number's retry, TestRetryMarksResumed) on the
+		// fake client too: whatsmeow's own dialled WhatsApp from CI, and
+		// failed once WhatsApp refused its version (internal/nonet).
+		NewPairingDevice: func() *waStore.Device { return (&sqlstore.Container{}).NewDevice() },
+		NewPairingClient: func(*waStore.Device, waLog.Logger) wa.Client { return qrFake{fakewa.New()} },
 		LoadSession: func(ctx context.Context, jid types.JID) (*waStore.Device, error) {
 			var stored bool
 			if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM whatsmeow_device WHERE jid=$1)`, jid.String()).Scan(&stored); err != nil || !stored {
@@ -109,6 +115,18 @@ func newParityWith(t *testing.T, readers wsapi.MCPReaders) *parity {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// qrFake is a pairing's fake client: it shows one QR code, as WhatsApp's
+// first answer to a pairing socket does.
+type qrFake struct{ *fakewa.Client }
+
+func (c qrFake) GetQRChannel(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error) {
+	ch, err := c.Client.GetQRChannel(ctx)
+	if err == nil {
+		c.PushQR(whatsmeow.QRChannelItem{Event: whatsmeow.QRChannelEventCode, Code: "2@parity", Timeout: time.Minute})
+	}
+	return ch, err
 }
 
 // link gives user a sub, whose stored document names the team with role.
@@ -429,11 +447,14 @@ func TestConsoleParityRename(t *testing.T) {
 	}
 	// The one divergence (DS10): a label Wappie sets aside. The frame
 	// stores it, as Wappie's own screens take it; the runner refuses it,
-	// since the console sees only the label the snapshot publishes, null.
+	// since the console sees only the label the snapshot publishes, null:
+	// label_changed with a null cleaned (kit v0.11.0).
 	before = "Vendas SP"
-	co = p.outcome(p.runner.Rename(ctx, p.command(t, kc.OpItemRename, manager, managerSub), console, &before, "Número sem nome"))
-	if fo := rename(managerToken, frame, "Número sem nome"); fo != "ok" || co != kc.CodeNotAuthorized {
-		t.Fatalf("a label set aside: the frame %s, the runner %s", fo, co)
+	act, err := p.runner.Rename(ctx, p.command(t, kc.OpItemRename, manager, managerSub), console, &before, "Número sem nome")
+	co = p.outcome(act, err)
+	if fo := rename(managerToken, frame, "Número sem nome"); fo != "ok" || co != kc.CodeLabelChanged ||
+		string(act.Result.Detail) != `{"cleaned":null}` {
+		t.Fatalf("a label set aside: the frame %s, the runner %s %s", fo, co, act.Result.Detail)
 	}
 	if f, c := p.numberRow(t, frame), p.numberRow(t, console); f.Label != "Número sem nome" || c.Label != "Vendas SP" {
 		t.Fatalf("a label set aside: the frame's %q, the runner's %q", f.Label, c.Label)

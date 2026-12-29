@@ -11,8 +11,9 @@ import (
 // platform's console manages both (decision 0040). Nothing stored changes:
 // its workspaces, members and pending invitations stay, a pending code is
 // still revealed, revoked and redeemed, and service invitations, the
-// provisional ones included, stay open (step 7 decides those). Self-hosted
-// builds and local accounts are unchanged.
+// provisional ones included, stay open. Self-hosted builds and local
+// accounts are unchanged. With the contract at enforce the store refuses
+// more, for every account (store.ErrManagedElsewhere).
 
 // platformManaged reports whether an account is the platform's on this
 // server: one that signs in through the identity provider (auth_source
@@ -24,10 +25,11 @@ func (h *Handler) platformManaged(user store.User) bool {
 }
 
 // managedElsewhereMessage is the 409's message: where these acts went.
-const managedElsewhereMessage = "The Happie Co's console manages this account's workspaces and members; create workspaces and invite people there"
+const managedElsewhereMessage = "The Happie Co's console manages this workspace's name, people and invitations; make this change there"
 
-// managedElsewhere answers an act the platform's console owns for a
-// platform account: 409, the code enforce widens to member changes (E3).
+// managedElsewhere answers an act the platform's console owns: a platform
+// account's in every mode (DS53), and at enforce anyone's that
+// store.ErrManagedElsewhere refuses. 409, and nothing is written or spent.
 func managedElsewhere(w http.ResponseWriter) {
 	fail(w, http.StatusConflict, "managed_elsewhere", managedElsewhereMessage)
 }

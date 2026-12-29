@@ -135,6 +135,10 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/auth/workspaces/invites", h.inviteMember)
 	mux.HandleFunc("POST /v1/auth/workspaces/accept-invite", h.acceptWorkspaceInvite)
 	mux.HandleFunc("POST /v1/auth/workspaces/session", h.workspaceSession)
+	// An owner's "delete for good now" of a deleted number (purge.go): a
+	// person's act with a step-up, so here rather than in the archive's
+	// read-only routes (internal/restapi), whose paths it shares.
+	mux.HandleFunc("POST /v1/devices/{id}/purge", h.purgeNow)
 	// The way back from a forgotten password, in two steps that share one
 	// proof: open returns the wrap, finish replaces everything.
 	mux.HandleFunc("POST /v1/auth/recover/open", h.local(false, h.recoverOpen))
@@ -403,8 +407,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	}
 	user, err := h.Users.Authenticate(r.Context(), req.Email, req.AuthKey)
 	if errors.Is(err, store.ErrBadCredentials) {
-		// One message for a wrong password and for an address with no account.
-		fail(w, http.StatusUnauthorized, "bad_credentials", "email or password is wrong")
+		badCredentials(w)
 		return
 	}
 	if err != nil {
@@ -415,8 +418,38 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	h.issue(w, r, user)
 }
 
+// badCredentials is one message for a wrong password, for an address with no
+// account and for a disabled one.
+func badCredentials(w http.ResponseWriter) {
+	fail(w, http.StatusUnauthorized, "bad_credentials", "email or password is wrong")
+}
+
+// begin starts a session of user with start. A workspace lost since it was
+// chosen for them (a removal, a closing) is chosen again, once: the user it
+// returns is the session's.
+func (h *Handler) begin(ctx context.Context, user store.User, start func(context.Context, store.User) (string, store.Session, error)) (string, store.Session, store.User, error) {
+	token, session, err := start(ctx, user)
+	if errors.Is(err, store.ErrNoSession) && !errors.Is(err, store.ErrAccountDisabled) {
+		again, cerr := h.Users.PlatformSignIn(ctx, user)
+		if cerr != nil {
+			return "", store.Session{}, user, cerr
+		}
+		user = again
+		token, session, err = start(ctx, user)
+	}
+	return token, session, user, err
+}
+
 func (h *Handler) issue(w http.ResponseWriter, r *http.Request, user store.User) {
-	token, session, err := h.Users.StartSession(r.Context(), user, r.UserAgent())
+	token, session, user, err := h.begin(r.Context(), user, func(ctx context.Context, user store.User) (string, store.Session, error) {
+		return h.Users.StartSession(ctx, user, r.UserAgent())
+	})
+	if errors.Is(err, store.ErrAccountDisabled) {
+		// Disabled since the password was checked: answered as login answers
+		// a disabled account.
+		badCredentials(w)
+		return
+	}
 	if err != nil {
 		h.log().Error("could not start a session", "error", err)
 		fail(w, http.StatusInternalServerError, "internal", "could not start a session")
@@ -460,10 +493,12 @@ func (h *Handler) signupError(w http.ResponseWriter, err error) bool {
 		return false
 	}
 	switch {
-	case errors.Is(err, store.ErrInvitationsPaused):
+	case errors.Is(err, store.ErrInvitationsPaused), errors.Is(err, store.ErrMembershipHeld):
 		invitationsPaused(w)
 	case errors.Is(err, store.ErrTokensAreThePlatforms):
 		tokensAreThePlatforms(w)
+	case errors.Is(err, store.ErrManagedElsewhere):
+		managedElsewhere(w)
 	case errors.Is(err, store.ErrInviteEmailMismatch):
 		fail(w, http.StatusForbidden, "invite_email_mismatch", "this invitation belongs to another email address; the code remains valid")
 	case errors.Is(err, store.ErrInviteInvalid):

@@ -71,6 +71,9 @@ func numbersRead(t *testing.T) (store.ContractNumbers, map[string]uuid.UUID) {
 		{ID: id("by a key with no sub"), Status: "offline", Known: true, Paused: true, PauseCause: "person", PausedAt: &at,
 			PausedByKind: kc.ActorKey, Epoch: 1},
 		{ID: id("moved"), Status: "offline", Known: true, Paused: true, PauseCause: "move", PausedAt: &at, PausedByKind: kc.ActorApp, Epoch: 1},
+		{ID: id("no reader"), Status: "offline", Known: true, Paused: true, PauseCause: "no_reader", PausedAt: &at, PausedByKind: kc.ActorApp, Epoch: 1},
+		{ID: id("no reader, a key held"), Status: "offline", Known: true, Paused: true, PauseCause: "no_reader", PausedAt: &at,
+			PausedByKind: kc.ActorApp, Epoch: 1, KeyHeld: true},
 		{ID: id("told nobody"), Status: "online", Known: true, Paused: true, PauseCause: "person", Epoch: 1},
 		{ID: id("a time, no actor"), Status: "online", Known: true, Paused: true, PauseCause: "person", PausedAt: &at, Epoch: 1},
 		{ID: id("no time"), Status: "online", Known: true, Paused: true, PauseCause: "person", PausedByKind: kc.ActorPerson, PausedBySub: &sub},
@@ -156,7 +159,7 @@ func TestNumbersDocMatchesTheKit(t *testing.T) {
 			t.Errorf("%s: connection %s, want %s", name, got, want)
 		}
 	}
-	for name, want := range map[string]string{"by a person": kc.ActorPerson, "by a key": kc.ActorKey, "moved": kc.ActorApp,
+	for name, want := range map[string]string{"by a person": kc.ActorPerson, "by a key": kc.ActorKey, "moved": kc.ActorApp, "no reader": kc.ActorApp,
 		"by a key with no sub": kc.ActorKey, "deleted": kc.ActorApp} {
 		p := row(name).PausedBy
 		if p == nil || p.Kind != want || p.At.IsZero() || (p.Sub != nil) != (name == "by a person" || name == "by a key") {
@@ -168,9 +171,15 @@ func TestNumbersDocMatchesTheKit(t *testing.T) {
 			t.Errorf("%s: paused_by %+v, want null", name, row(name).PausedBy)
 		}
 	}
-	for name, want := range map[string]bool{"by a person": true, "moved": true, "told nobody": true, "deleted": false, "online": false} {
+	for name, want := range map[string]bool{"by a person": true, "moved": true, "told nobody": true, "no reader": false,
+		"no reader, a key held": true, "deleted": false, "online": false} {
 		if got := row(name).CanResume; got != want {
 			t.Errorf("%s: can_resume %v, want %v", name, got, want)
+		}
+	}
+	for _, name := range []string{"no reader", "no reader, a key held"} {
+		if can := row(name).CanRelink; can == nil || *can {
+			t.Errorf("%s: can_relink %v, want false", name, can)
 		}
 	}
 	for name, want := range map[string]bool{"phone": true, "banned": true, "deleted": true, "pairing row": true, "online": false,
@@ -284,11 +293,11 @@ func TestSettingsEncoding(t *testing.T) {
 		}
 		// read lists no kind; on the numbers kinds the commands releases
 		// run, item.sync_now among them since the frame asks Read too (DS13),
-		// and the three flags kinds (DS46).
+		// the three flags kinds (DS46), and item.relink (DS54).
 		want := []string{}
 		if mode == store.SettingsOn {
 			want = []string{kc.OpItemRename, kc.OpItemSyncStop, kc.OpItemSyncResume, kc.OpItemSyncNow, kc.OpItemRegistrationDelete,
-				kc.OpItemFlagsRaise, kc.OpItemFlagsDrop, kc.OpItemAccessRemove}
+				kc.OpItemFlagsRaise, kc.OpItemFlagsDrop, kc.OpItemAccessRemove, kc.OpItemRelink}
 		}
 		if doc.Accepts == nil || !slices.Equal(doc.Accepts, want) {
 			t.Errorf("%s: accepts %#v", mode, doc.Accepts)
@@ -405,7 +414,7 @@ func TestNumbersDeletedRow(t *testing.T) {
 		t.Fatalf("the deleted number's row: %+v", rows)
 	}
 	unpaused := store.ContractNumber{ID: uuid.New(), Status: "online", Known: true, Deleted: true}
-	if r := numberRow(unpaused); r.Capture != "paused" || !r.ReadOnly || r.PausedBy != nil {
+	if r := numberRow(unpaused, nil, nil); r.Capture != "paused" || !r.ReadOnly || r.PausedBy != nil {
 		t.Fatalf("a deleted row not paused: %+v", r)
 	}
 }
@@ -520,7 +529,7 @@ func TestSectionRefusedLocally(t *testing.T) {
 		t.Fatalf("a valid section: %s %v", why, rule)
 	}
 	bad := doc
-	bad.Accepts = []string{"item.relink"}
+	bad.Accepts = []string{"item.teleport"}
 	if why, rule := sectionRule(bad); why != "invalid" || rule == nil {
 		t.Errorf("a kind the kit does not know in accepts: %q %v", why, rule)
 	}
@@ -617,5 +626,36 @@ func TestSectionLeavesOutRefusedRows(t *testing.T) {
 	twice.Items = append(append([]store.ContractNumber{}, read.Items...), read.Items[0])
 	if _, dropped, why, _ := numbersSection(twice, store.SettingsRead, nil); why != "invalid" || len(dropped) != 0 {
 		t.Fatalf("an item twice: %q %v", why, dropped)
+	}
+}
+
+// TestSectionLeavesOutRefusedRowsCanRelink: a row left out because the
+// wire refuses it still counts toward the kept rows' can_relink: the live
+// number holding a logged-out number's account makes that row's
+// can_relink false, as the relink's Check answers number_held.
+func TestSectionLeavesOutRefusedRowsCanRelink(t *testing.T) {
+	read, _ := numbersRead(t)
+	read.Items, read.Pending = nil, nil
+	logged := store.ContractNumber{ID: uuid.New(), Status: "logged_out", LogoutCause: "phone", Known: true, Epoch: 1, KeyHeld: true,
+		PN: "155501099001:3@s.whatsapp.net", LID: "100000000099001:3@lid"}
+	read.Items = []store.ContractNumber{logged}
+	l := looks{}
+	doc, dropped, why, _ := numbersSection(read, store.SettingsOn, l)
+	if why != "" || len(dropped) != 0 || !*rowsOf(t, doc).Items[0].CanRelink {
+		t.Fatalf("alone: can_relink true, %q %v", why, dropped)
+	}
+	// The account's live number, with a paused_by kind no database row
+	// holds: the wire refuses it, and the section leaves it out.
+	at := time.Date(2026, 11, 8, 11, 0, 0, 0, time.UTC)
+	holder := store.ContractNumber{ID: uuid.New(), Status: "online", Known: true, Paused: true, PauseCause: "person", PausedAt: &at,
+		PausedByKind: "robot", Epoch: 1, PN: "155501099001:7@s.whatsapp.net"}
+	read.Items = append(read.Items, holder)
+	doc, dropped, why, _ = numbersSection(read, store.SettingsOn, l)
+	if why != "" || len(dropped) != 1 || dropped[0] != holder.ID || !doc.Truncated {
+		t.Fatalf("the holder left out: %q %v truncated=%v", why, dropped, doc.Truncated)
+	}
+	rows := rowsOf(t, doc).Items
+	if len(rows) != 1 || rows[0].ID != logged.ID.String() || rows[0].CanRelink == nil || *rows[0].CanRelink {
+		t.Fatalf("the kept row's can_relink with its account held by a row left out: %+v", rows)
 	}
 }

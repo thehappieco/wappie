@@ -14,19 +14,21 @@ import (
 // The contract's freshness hook at the socket's gated acts (README 7.1;
 // design 2.6; the plan's 4.9 and 4.12). Each rare act asks before its
 // store transaction, never inside one, so no platform call ever holds a
-// lock: a team's delete, recover and person's stop (IfStale), a move out
-// of a team (Always, with the mover's role, once the preview finds the move
-// possible), a pairing (IfStale, its grants' recipients Always), a grant
-// (the actor IfStale, a person recipient Always), a grant's revocation (the
+// lock: a team's delete, recover and person's stop and resume (IfStale), a
+// move out of a team (Always, with the mover's role, once the preview finds
+// the move possible), a pairing (IfStale, its grants' recipients Always), a
+// grant (the actor IfStale, a person recipient Always), a grant's revocation (the
 // minute rule for the remaining key holders) and an API key's creation
-// (IfStale). A person's sends and group administration from a number are
-// checked in the background on the stored freshness only (Stored): a send
-// never waits and the platform gets no call for it. An API key's own acts
-// are never gated (README 7.1, "Never gated"). The acts on a team's number
-// are gated in a team only; a grant and an API key, which widen access, in
-// a personal workspace too, on the person's own status, never waiting.
-// Release B only logs the verdicts (DB4); with the enforce flag a refusal
-// is answered memberships_unconfirmed and the act changes nothing.
+// (IfStale). A person's sends and group administration from a number are,
+// below enforce, checked in the background on the stored freshness only
+// (Stored): a send never waits and the platform gets no call for it. At
+// enforce they wait for their verdict (IfStale, freshToAct). An API key's
+// own acts are never gated (README 7.1, "Never gated"). The acts on a
+// team's number are gated in a team only; a grant and an API key, which
+// widen access, in a personal workspace too, on the person's own status,
+// never waiting. Below enforce the verdicts are only logged; at enforce a
+// refusal is answered memberships_unconfirmed and the act changes nothing,
+// and an act let through asks again whether its session stands (stillIn).
 
 const (
 	// atActsInFlight bounds the background checks running at once, across
@@ -57,7 +59,7 @@ func (s *session) fresh(ctx context.Context, reqID, act string, parties ...membe
 		return true
 	}
 	_, err = m.RequireFresh(ctx, act, tenant, parties...)
-	return s.freshAnswer(reqID, err)
+	return s.freshAnswer(ctx, reqID, err)
 }
 
 // widening is fresh for an act that widens access (sharing a key, an API
@@ -72,7 +74,7 @@ func (s *session) widening(ctx context.Context, reqID, act string, parties ...me
 		return true
 	}
 	_, err = m.RequireWidening(ctx, act, tenant, parties...)
-	return s.freshAnswer(reqID, err)
+	return s.freshAnswer(ctx, reqID, err)
 }
 
 // freshBackups is fresh for an act that narrows who holds device's key:
@@ -83,7 +85,7 @@ func (s *session) freshBackups(ctx context.Context, reqID, act string, tenant, d
 		return true
 	}
 	_, err := m.RequireBackups(ctx, act, tenant, device, losing)
-	return s.freshAnswer(reqID, err)
+	return s.freshAnswer(ctx, reqID, err)
 }
 
 // freshMover is fresh for a move out of a team by actor.
@@ -93,14 +95,17 @@ func (s *session) freshMover(ctx context.Context, reqID string, tenant, actor uu
 		return true
 	}
 	_, err := m.RequireMover(ctx, tenant, actor)
-	return s.freshAnswer(reqID, err)
+	return s.freshAnswer(ctx, reqID, err)
 }
 
-// freshAnswer answers a hook's refusal, which only the enforce flag makes.
-func (s *session) freshAnswer(reqID string, err error) bool {
+// freshAnswer answers a hook's refusal, which only enforce makes, and asks
+// of an act it lets go on whether its session still stands.
+func (s *session) freshAnswer(ctx context.Context, reqID string, err error) bool {
 	switch {
 	case err == nil:
-		return true
+		return s.stillIn(ctx)
+	case errors.Is(err, membership.ErrMoverNotOwner):
+		s.replyError(reqID, ErrCodeOwnerOnly, "Somente o proprietário do Team pode mover este número.")
 	case errors.Is(err, membership.ErrNotTheOnlyOwner):
 		s.replyError(reqID, ErrCodeConflict, "O Team precisa ter você como único proprietário.")
 	default:
@@ -108,6 +113,16 @@ func (s *session) freshAnswer(reqID string, err error) bool {
 			"could not confirm your memberships with The Happie Co; nothing changed, try again in a minute")
 	}
 	return false
+}
+
+// stillIn checks this connection's access again once a hook let its act go
+// on. At enforce the hook applies the document its GET brings before the
+// verdict (DS61), and that may have ended the very session that asks (a
+// recovery, a sign out everywhere) or lowered its role: the access read
+// before the frame was dispatched is then the old one. False closes the
+// connection, as any access that ended does, and answers nothing.
+func (s *session) stillIn(ctx context.Context) bool {
+	return !s.srv.cfg.Membership.Binding(ctx) || s.validAccess(ctx)
 }
 
 // person is the hook's party for this session's person.
@@ -129,12 +144,40 @@ func atAct(kind string, action store.DeviceAction) bool {
 	return action == store.ActionSend
 }
 
+// freshToAct is the hook of a person's send or group administration on
+// device, false when it is refused, which is answered. Below enforce it is
+// freshAtAct's background check and the frame goes on. At enforce the frame
+// waits for its verdict: a fresh person costs a few reads and no call, a
+// stale one a GET. Rejecting a call and hanging up are never refused, for
+// they end something; nor is a call's media ticket, whose call was let in
+// already. Typing is worth no call: the stored freshness decides it.
+func (s *session) freshToAct(ctx context.Context, reqID, kind string, tenant, device uuid.UUID) bool {
+	m := s.srv.cfg.Membership
+	who := s.actor()
+	if m == nil || !who.person {
+		return true
+	}
+	if !m.Binding(ctx) {
+		s.freshAtAct(ctx, kind, tenant, device)
+		return true
+	}
+	how := membership.IfStale
+	switch kind {
+	case TypeCallReject, TypeCallHangup, TypeCallMedia:
+		return true
+	case TypeChatTyping:
+		how = membership.Stored
+	}
+	_, err := m.RequireFresh(ctx, kind, tenant, person(who, how))
+	return s.freshAnswer(ctx, reqID, err)
+}
+
 // freshAtAct checks a person's send or group administration on device in
 // the background, on the stored freshness only (membership.Stored): the
 // frame goes on at once, whatever the verdict, and the hook logs "stale at
 // act". One session checks the same act on the same number at most every
-// atActEvery, and a check past atActsInFlight is skipped. The enforce
-// release gives these acts a synchronous GET instead (the plan's 4.9).
+// atActEvery, and a check past atActsInFlight is skipped. At enforce
+// freshToAct waits for the verdict instead.
 func (s *session) freshAtAct(ctx context.Context, kind string, tenant, device uuid.UUID) {
 	m := s.srv.cfg.Membership
 	who := s.actor()

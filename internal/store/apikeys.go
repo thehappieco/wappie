@@ -268,21 +268,34 @@ func (a *APIKeys) IssueActingAs(ctx context.Context, tenantID, name string, scop
 // account or as a fresh provisional one the creator invited, else rest.
 func (a *APIKeys) IssueActingAsForDevices(ctx context.Context, tenantID, name string, scope KeyScope,
 	createdBy, actsAs *uuid.UUID, deviceIDs []uuid.UUID, expiresAt *time.Time) (string, error) {
-	return a.issue(ctx, tenantID, name, scope, createdBy, actsAs, deviceIDs, expiresAt, false)
+	return a.issue(ctx, tenantID, name, scope, createdBy, uuid.Nil, actsAs, deviceIDs, expiresAt, false)
 }
 
-// IssueAsked is IssueActingAsForDevices for a key a person asks for
-// (apikeys.create) or the operator does (whatserverd key and bootstrap,
-// with no creator). While keys are narrowed (KeysNarrowed: tokens on, or a
-// retirement made), it issues only an MCP setup's key, and refuses any
+// IssueAsked is IssueActingAsForDevices for a key the operator asks for
+// (whatserverd key and bootstrap, with no creator), or a person with no
+// session to end with. While keys are narrowed (KeysNarrowed: tokens on, or
+// a retirement made), it issues only an MCP setup's key, and refuses any
 // other with ErrTokensAreThePlatforms, before anything is written.
 func (a *APIKeys) IssueAsked(ctx context.Context, tenantID, name string, scope KeyScope,
 	createdBy, actsAs *uuid.UUID, deviceIDs []uuid.UUID, expiresAt *time.Time) (string, error) {
-	return a.issue(ctx, tenantID, name, scope, createdBy, actsAs, deviceIDs, expiresAt, true)
+	return a.issue(ctx, tenantID, name, scope, createdBy, uuid.Nil, actsAs, deviceIDs, expiresAt, true)
 }
 
+// IssueInSession is IssueAsked for a person's own request (apikeys.create):
+// the key is issued only while session, the one that asked, is live
+// (ErrNoSession), and while keys are narrowed only as an MCP setup's.
+func (a *APIKeys) IssueInSession(ctx context.Context, tenantID, name string, scope KeyScope,
+	createdBy, session uuid.UUID, actsAs *uuid.UUID, deviceIDs []uuid.UUID, expiresAt *time.Time) (string, error) {
+	if session == uuid.Nil {
+		return "", ErrNoSession
+	}
+	return a.issue(ctx, tenantID, name, scope, &createdBy, session, actsAs, deviceIDs, expiresAt, true)
+}
+
+// issue is the three above: session, when set, is createdBy's and must be
+// live, and asked is a request the narrowing applies to.
 func (a *APIKeys) issue(ctx context.Context, tenantID, name string, scope KeyScope,
-	createdBy, actsAs *uuid.UUID, deviceIDs []uuid.UUID, expiresAt *time.Time, asked bool) (string, error) {
+	createdBy *uuid.UUID, session uuid.UUID, actsAs *uuid.UUID, deviceIDs []uuid.UUID, expiresAt *time.Time, asked bool) (string, error) {
 	if _, err := ParseKeyScope(string(scope)); err != nil {
 		return "", err
 	}
@@ -331,6 +344,15 @@ func (a *APIKeys) issue(ctx context.Context, tenantID, name string, scope KeySco
 		}
 		if status != "active" {
 			return ErrMembershipForbidden
+		}
+		if session != uuid.Nil {
+			tenant, err := uuid.Parse(tenantID)
+			if err != nil {
+				return err
+			}
+			if err := liveSessionTx(ctx, tx, tenant, *createdBy, session); err != nil {
+				return err
+			}
 		}
 		if createdBy != nil {
 			var role string
@@ -400,7 +422,7 @@ func (a *APIKeys) issue(ctx context.Context, tenantID, name string, scope KeySco
 		var keyID uuid.UUID
 		if err := tx.QueryRow(ctx, `INSERT INTO api_keys (tenant_id, prefix, key_hash, name, created_by, scope, acts_as, devices_restricted, expires_at, origin)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, tenantID, prefix, hash, name, createdBy, string(scope), actsAs, deviceIDs != nil, expiresAt, origin).Scan(&keyID); err != nil {
-			return err
+			return serviceKept(err)
 		}
 		if deviceIDs != nil {
 			_, err := tx.Exec(ctx, `INSERT INTO api_key_devices(api_key_id,device_id) SELECT $1,unnest($2::uuid[])`, keyID, deviceIDs)
@@ -561,11 +583,15 @@ type APIKeyInfo struct {
 	DeviceIDs         []string
 	DevicesRestricted bool
 	// CreatedBy is the address of the account that issued it, empty when it
-	// came from the command line.
-	CreatedBy  string
-	CreatedAt  time.Time
-	LastUsedAt time.Time
-	RevokedAt  time.Time
+	// came from the command line, or when that person left the workspace
+	// over FormerMemberRetention ago.
+	CreatedBy string
+	// CreatedByFormer says that person is no longer a member, whether or not
+	// their address is still kept.
+	CreatedByFormer bool
+	CreatedAt       time.Time
+	LastUsedAt      time.Time
+	RevokedAt       time.Time
 	// ExpiresAt is the deadline the key was issued or extended to, nil for a
 	// key that lives until revoked.
 	ExpiresAt *time.Time
@@ -590,16 +616,22 @@ func (a *APIKeys) List(ctx context.Context, tenantID string) ([]APIKeyInfo, erro
 	// transaction anyway: users IS policy-protected, and outside one every
 	// email would come back NULL. A LEFT JOIN turns that into blank authorship
 	// on every row rather than into an error, which is the quiet kind of wrong.
+	//
+	// A creator is named by their account only while they are a member, and
+	// by the history after that (memberSQL). A service account's address is
+	// a name an administrator gave it, not a person's, so it keeps its own.
 	var out []APIKeyInfo
 	err := pg.InTenantTx(ctx, a.pool, tenantID, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT k.prefix, k.name, k.scope, coalesce(creator.email, u.email, ''), coalesce(service.email, s.email, ''),
+			SELECT k.prefix, k.name, k.scope, coalesce(u.email, creator.email, ''),
+			       k.created_by IS NOT NULL AND NOT `+memberSQL("k.tenant_id", "k.created_by")+`,
+			       coalesce(s.email, service.email, ''),
 			       k.created_at, k.last_used_at, k.revoked_at, k.expires_at, k.acts_as, k.devices_restricted, coalesce(k.origin, ''),
 			       ARRAY(SELECT x.device_id::text FROM api_key_devices x JOIN devices d ON d.id=x.device_id
 			             WHERE x.api_key_id=k.id AND d.tenant_id=k.tenant_id ORDER BY x.device_id)
 			  FROM api_keys k
-			  LEFT JOIN users u ON u.id = k.created_by
-			  LEFT JOIN users s ON s.id = k.acts_as
+			  LEFT JOIN users u ON u.id = k.created_by AND `+memberSQL("k.tenant_id", "k.created_by")+`
+			  LEFT JOIN users s ON s.id = k.acts_as AND (s.role = 'service' OR `+memberSQL("k.tenant_id", "k.acts_as")+`)
 			  LEFT JOIN workspace_member_history creator ON creator.tenant_id=k.tenant_id AND creator.user_id=k.created_by
 			  LEFT JOIN workspace_member_history service ON service.tenant_id=k.tenant_id AND service.user_id=k.acts_as
 			 WHERE k.tenant_id = $1
@@ -612,7 +644,7 @@ func (a *APIKeys) List(ctx context.Context, tenantID string) ([]APIKeyInfo, erro
 			var k APIKeyInfo
 			var used, revoked *time.Time
 			var actsAs string
-			if err := rows.Scan(&k.Prefix, &k.Name, &k.Scope, &k.CreatedBy, &actsAs,
+			if err := rows.Scan(&k.Prefix, &k.Name, &k.Scope, &k.CreatedBy, &k.CreatedByFormer, &actsAs,
 				&k.CreatedAt, &used, &revoked, &k.ExpiresAt, &k.ActsAsID, &k.DevicesRestricted, &k.Origin, &k.DeviceIDs); err != nil {
 				return err
 			}

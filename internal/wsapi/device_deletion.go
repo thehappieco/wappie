@@ -414,7 +414,8 @@ func (s *session) handleDevicesDeleted(ctx context.Context, f Frame) {
 	if !ok {
 		return
 	}
-	numbers, err := s.srv.cfg.Devices.ListDeleted(ctx, uuid.MustParse(who.tenant), who.userID)
+	tenant := uuid.MustParse(who.tenant)
+	numbers, err := s.srv.cfg.Devices.ListDeleted(ctx, tenant, who.userID)
 	if err != nil {
 		s.ownerError(f.ReqID, err, "list the deleted numbers")
 		return
@@ -424,8 +425,9 @@ func (s *session) handleDevicesDeleted(ctx context.Context, f Frame) {
 		out.Numbers = append(out.Numbers, DeletedNumber{
 			DeviceID: n.DeviceID.String(), Label: n.Label, PushName: n.PushName, PN: n.PN,
 			DeletedAt: n.DeletedAt, DeletedByName: n.DeletedByName, RecoverableUntil: n.RecoverableUntil,
-			Recoverable: n.Recoverable, Purging: n.Purging, Bytes: n.Bytes, Unlinked: n.Unlinked, NoteCode: n.NoteCode,
-			RecoveryStatus: recoveryStatus(n.RecoveryState),
+			Recoverable: n.Recoverable, Purging: n.Purging, PurgeStarted: n.PurgeStarted, Bytes: n.Bytes,
+			Unlinked: n.Unlinked, NoteCode: n.NoteCode, RecoveryStatus: recoveryStatus(n.RecoveryState),
+			Relink: s.relinkBack(ctx, tenant, n.DeviceID, n.PurgeStarted, n.Relink, n.RecoveryState),
 		})
 	}
 	s.reply(TypeDeletedNumbers, f.ReqID, out)
@@ -433,7 +435,7 @@ func (s *session) handleDevicesDeleted(ctx context.Context, f Frame) {
 
 func recoveryStatus(r store.RecoveryState) RecoveryStatus {
 	return RecoveryStatus{Status: string(r.Status), StatusReason: r.StatusReason, LoggedOut: r.LoggedOut,
-		CanResume: r.CanResume, KeyHolders: r.KeyHolders}
+		CanResume: r.CanResume, KeyHolders: r.KeyHolders, Place: r.Place}
 }
 
 // handleDeviceRecoverCheck is a recovery's preflight: read-only, owners
@@ -447,18 +449,22 @@ func (s *session) handleDeviceRecoverCheck(ctx context.Context, f Frame) {
 	if !ok {
 		return
 	}
-	check, err := s.srv.cfg.Devices.RecoverCheck(ctx, uuid.MustParse(who.tenant), who.userID, device)
+	tenant := uuid.MustParse(who.tenant)
+	check, err := s.srv.cfg.Devices.RecoverCheck(ctx, tenant, who.userID, device)
 	if err != nil {
 		s.ownerError(f.ReqID, err, "check the recovery")
 		return
 	}
 	s.reply(TypeDeviceRecoverChecked, f.ReqID, DeviceRecoverChecked{
 		DeviceID: device.String(), Readers: check.Readers, ServiceAccounts: nonNil(check.ServiceAccounts), Others: nonNil(check.Others),
-		AllNumberKeys: nonNil(check.AllNumberKeys), Recoverable: check.Recoverable, RecoveryStatus: recoveryStatus(check.RecoveryState),
+		AllNumberKeys: nonNil(check.AllNumberKeys), Recoverable: check.Recoverable, PurgeStarted: check.PurgeStarted,
+		RecoveryStatus: recoveryStatus(check.RecoveryState),
+		Relink:         s.relinkBack(ctx, tenant, device, check.PurgeStarted, check.Relink, check.RecoveryState),
 	})
 }
 
-// handleDeviceRecover brings a deleted number back, paused: an owner, then
+// handleDeviceRecover brings a deleted number back, paused, with no free place
+// in the plan too (it then waits for one: place): an owner, then
 // the step-up, since a recovery switches every key copy of the number back
 // on.
 func (s *session) handleDeviceRecover(ctx context.Context, f Frame) {
@@ -494,9 +500,6 @@ func (s *session) handleDeviceRecover(ctx context.Context, f Frame) {
 		return
 	case errors.Is(err, store.ErrDeviceBusy):
 		s.replyError(f.ReqID, ErrCodeDeviceBusy, "this number is still being disconnected from WhatsApp; try again in a few seconds")
-		return
-	case errors.Is(err, store.ErrCapacity):
-		s.replyError(f.ReqID, ErrCodeCapacityReached, "the plan has no free slot for this number; delete another number or change the plan")
 		return
 	case errors.Is(err, store.ErrIdentityInUse):
 		s.replyError(f.ReqID, ErrCodeIdentityInUse, "this phone is linked again as another number")

@@ -402,7 +402,7 @@ func (h *Handler) renew(w http.ResponseWriter, r *http.Request) {
 	// A renewal hands the numbers' keys to the reader again, on the
 	// consenting person's behalf: their document is asked for, always,
 	// before the bundle goes (README 7.1, sharing a key).
-	if !h.fresh(ctx, w, actRenew, user.TenantID, membership.Party{User: user.ID, How: membership.Always}) {
+	if !h.fresh(ctx, w, actRenew, user.TenantID, membership.Party{User: user.ID, How: membership.Always}) || !h.stillIn(w, r, user) {
 		return
 	}
 	// The expiry is the connection's, unchanged, in UTC as the consent's

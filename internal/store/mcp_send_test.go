@@ -660,6 +660,34 @@ func TestSendReferenceAnswersTheRecord(t *testing.T) {
 	}
 }
 
+// RecordedSend is what StartSend would answer for a reference already
+// recorded, and nil for any other, another connection's included.
+func TestRecordedSend(t *testing.T) {
+	f := newSendFixture(t)
+	ctx := context.Background()
+	conn, key, _ := f.sendingConsent(ctx, t, f.owner, withSelf)
+	other, _, _ := f.sendingConsent(ctx, t, f.owner, withSelf)
+	ref := newRef()
+	if prior, err := f.conns.RecordedSend(ctx, conn, ref); err != nil || prior != nil {
+		t.Fatalf("before = %+v %v", prior, err)
+	}
+	started, _, err := f.selfSend(ctx, conn, key, ref, roomy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prior, err := f.conns.RecordedSend(ctx, conn, ref); err != nil || prior == nil || prior.ID != started.ID || prior.Status != store.OutboundSending {
+		t.Fatalf("recorded = %+v %v", prior, err)
+	}
+	if prior, err := f.conns.RecordedSend(ctx, other, ref); err != nil || prior != nil {
+		t.Fatalf("another connection's = %+v %v", prior, err)
+	}
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	if prior, err := f.conns.RecordedSend(gone, conn, ref); err == nil {
+		t.Fatalf("unread = %+v", prior)
+	}
+}
+
 // A person confirms a draft once. Who may, and when.
 func TestClaimDraft(t *testing.T) {
 	f := newSendFixture(t)
@@ -771,6 +799,14 @@ func TestClaimDraft(t *testing.T) {
 	}
 	if _, err := f.conns.PendingDrafts(ctx, f.tenant, someone, conn.ID); !errors.Is(err, store.ErrMembershipForbidden) {
 		t.Fatalf("another person listed drafts: %v", err)
+	}
+	// A member who did not consent finds the connection as an unknown id.
+	member, _ := transferOwner(t, f.archive, "member")
+	if _, err := f.conns.PendingDrafts(ctx, f.tenant, member, conn.ID); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+		t.Fatalf("a member listed another's drafts: %v", err)
+	}
+	if _, err := f.conns.PendingDrafts(ctx, f.tenant, member, uuid.NewString()); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+		t.Fatalf("a member listed an unknown id's drafts: %v", err)
 	}
 	pending, err := f.conns.PendingDrafts(ctx, f.tenant, f.owner, conn.ID)
 	if err != nil || len(pending) != 1 || pending[0].ID != lostSend || string(pending[0].Sealed) != "sealed draft" {
@@ -1316,15 +1352,18 @@ func TestLedgerLeavesADeletedNumberOut(t *testing.T) {
 }
 
 // The console's pause: the consenter, an owner or an admin pause; only the
-// consenter takes it off; and a connection that cannot send has no pause.
+// consenter takes it off; and a connection that cannot send has no pause. A
+// member who did not consent finds another's connection as an unknown id.
 func TestSendPause(t *testing.T) {
 	f := newSendFixture(t)
 	ctx := context.Background()
 	admin, _ := transferOwner(t, f.archive, "admin")
 	member, _ := transferOwner(t, f.archive, "member")
 	conn, _, _ := f.sendingConsent(ctx, t, f.owner, nil)
-	if err := f.conns.SetSendPaused(ctx, f.tenant, member, conn.ID, true); !errors.Is(err, store.ErrMembershipForbidden) {
-		t.Fatalf("a member paused: %v", err)
+	for _, paused := range []bool{true, false} {
+		if err := f.conns.SetSendPaused(ctx, f.tenant, member, conn.ID, paused); !errors.Is(err, store.ErrMCPConnectionNotFound) {
+			t.Fatalf("a member switched another's pause to %v: %v", paused, err)
+		}
 	}
 	if err := f.conns.SetSendPaused(ctx, f.tenant, admin, conn.ID, true); err != nil {
 		t.Fatalf("an admin could not pause: %v", err)
@@ -1351,8 +1390,9 @@ func TestSendPause(t *testing.T) {
 	if err := f.conns.SetSendPaused(ctx, f.tenant, f.owner, uuid.NewString(), true); !errors.Is(err, store.ErrMCPConnectionNotFound) {
 		t.Fatalf("no such connection: %v", err)
 	}
-	// Who may read a ledger: the consenter, an owner, an admin.
-	if _, _, err := f.conns.ConsoleOutbound(ctx, f.tenant, member, conn.ID, store.OutboundQuery{Limit: 20}); !errors.Is(err, store.ErrMembershipForbidden) {
+	// Who may read a ledger: the consenter, an owner, an admin; to any
+	// other member the connection is an unknown id.
+	if _, _, err := f.conns.ConsoleOutbound(ctx, f.tenant, member, conn.ID, store.OutboundQuery{Limit: 20}); !errors.Is(err, store.ErrMCPConnectionNotFound) {
 		t.Fatalf("a member read a ledger: %v", err)
 	}
 	if _, _, err := f.conns.ConsoleOutbound(ctx, f.tenant, admin, conn.ID, store.OutboundQuery{Limit: 20}); err != nil {
@@ -1396,11 +1436,22 @@ func TestOutboundMessages(t *testing.T) {
 	if err := f.conns.FinishSend(ctx, f.tenant, started.ID, store.SendOutcome{Status: store.OutboundSent, MessageUID: &uid, At: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := f.conns.OutboundMessages(ctx, f.tenant, f.device, []uuid.UUID{uid, uuid.New()})
-	if err != nil || len(got) != 1 || got[0].MessageUID != uid || got[0].ConnectionID != conn.ID || got[0].ClientName != "Claude" || got[0].Kind != store.OutboundSelf {
-		t.Fatalf("via = %+v %v", got, err)
+	admin, _ := transferOwner(t, f.archive, "admin")
+	member, _ := transferOwner(t, f.archive, "member")
+	for name, tc := range map[string]struct {
+		viewer uuid.UUID
+		all    bool
+	}{"an admin": {admin, true}, "the consenter": {f.owner, false}} {
+		got, err := f.conns.OutboundMessages(ctx, f.tenant, f.device, []uuid.UUID{uid, uuid.New()}, tc.viewer, tc.all)
+		if err != nil || len(got) != 1 || got[0].MessageUID != uid || got[0].ConnectionID != conn.ID || got[0].ClientName != "Claude" || got[0].Kind != store.OutboundSelf {
+			t.Fatalf("%s: via = %+v %v", name, got, err)
+		}
 	}
-	if got, err := f.conns.OutboundMessages(ctx, f.tenant, uuid.New(), []uuid.UUID{uid}); err != nil || len(got) != 0 {
+	// Another person's assistant, and what it sent, are not a member's to see.
+	if got, err := f.conns.OutboundMessages(ctx, f.tenant, f.device, []uuid.UUID{uid}, member, false); err != nil || len(got) != 0 {
+		t.Fatalf("a member = %+v %v", got, err)
+	}
+	if got, err := f.conns.OutboundMessages(ctx, f.tenant, uuid.New(), []uuid.UUID{uid}, f.owner, true); err != nil || len(got) != 0 {
 		t.Fatalf("another number = %+v %v", got, err)
 	}
 }
@@ -1432,10 +1483,7 @@ func TestMigration0044DownStep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 0053 (the tokens), 0052 (the settings) and 0051 (the contract) come
-	// down first, then 0050 (deleted numbers), 0049 (the end of the
-	// sign-in's rollback window, its ledger row only), 0048 (platform
-	// sign-in) and 0047 (fewer steps).
+	// Every later migration comes down first, the newest first.
 	downAbove(t, f.pool, 43)
 	var version int
 	if err := f.pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 43 {

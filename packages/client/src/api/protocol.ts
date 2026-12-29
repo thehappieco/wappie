@@ -159,6 +159,13 @@ export interface DeviceInfo {
   /** When it last reached "online" — not when it went offline. */
   last_connected_at?: string
   paused?: boolean
+  /**
+   * Only on a recovered number that waits for a place in the plan: 'waiting'
+   * while there is none for it (device.start and a relink answer
+   * capacity_reached), 'free' once there is one, until a person resumes it or
+   * links it again.
+   */
+  place?: NumberPlace
   can_manage?: boolean
   /**
    * Whether this caller may pause and resume the number's capture
@@ -203,9 +210,10 @@ export interface DeviceNotice {
   last_raised_at?: string
   pauses: number
   several_actors: boolean
-  /** The person who acted, or a key's creator. */
+  /** The person who acted, or a key's creator; absent when the app acted. */
   raised_by_name?: string
-  raised_by_kind: 'person' | 'key'
+  /** app: Wappie itself, with nobody to name. */
+  raised_by_kind: 'person' | 'key' | 'app'
   /**
    * For number_deleted: until when an owner can recover it; for
    * number_stranded: its purge, absent once the number is recovered.
@@ -303,6 +311,25 @@ export interface DeviceDetail {
   stats: DeviceStat
   readers: KeyHolder[]
   epoch: number
+  /**
+   * Whether a logged-out number may be linked again now, and why not, to an
+   * owner or an admin (device.info and device.rename). Absent for anyone
+   * else, for a number that is not logged out, and when the server does not
+   * say, as an older one.
+   */
+  relink?: RelinkLook
+}
+
+/**
+ * RelinkLook is what a relink of the number would answer now. The relink
+ * judges again, and only it answers storage_paused, memberships_unconfirmed
+ * and a hold of the number that is not a pairing.
+ */
+export interface RelinkLook {
+  /** Why it may not be linked again; '' when it may. */
+  code: '' | 'item_busy' | 'workspace_busy' | 'read_only' | 'no_reader' | 'number_held' | 'capacity_reached'
+  /** The seconds to wait, only with item_busy and workspace_busy. */
+  retry_after?: number
 }
 
 /**
@@ -414,13 +441,23 @@ export interface DeviceDeleted {
   media?: number
 }
 
+/** Whether there is a place in the plan now for a recovered number that waits for one. */
+export type NumberPlace = 'waiting' | 'free'
+
 /** How a number comes back from a recovery. */
 export interface RecoveryStatus {
   status: string
   status_reason: string
   /** WhatsApp confirmed the logout: it comes back read-only. */
   logged_out: boolean
+  /** Also false while place is 'waiting'. */
   can_resume: boolean
+  /**
+   * 'waiting' when the plan has no place for the number: it comes back, or
+   * came back, waiting for one. 'free' only from a retry of a recovery whose
+   * number has a place by now.
+   */
+  place?: NumberPlace
   key_holders: number
 }
 
@@ -434,10 +471,22 @@ export interface DeletedNumber extends RecoveryStatus {
   recoverable_until: string
   recoverable: boolean
   purging: boolean
+  /**
+   * Its purge began, going on or left half done: part of it may be gone, and
+   * it is never recovered. An older server sends none.
+   */
+  purge_started?: boolean
   bytes: number
   /** The deletion's word on WhatsApp, as an already:true device.deleted carries it, from what the server stored. */
   unlinked: boolean
   note_code: DeletionNoteCode
+  /**
+   * What a relink would answer once the number is recovered, if WhatsApp has
+   * unlinked it: read_only, no_reader, number_held, capacity_reached (place
+   * is 'waiting') or '' only. Absent for a banned number, for one whose purge
+   * began, and when the server cannot say, as an older one.
+   */
+  relink?: RelinkLook
 }
 
 export interface DeletedNumbers {
@@ -457,6 +506,9 @@ export interface DeviceRecoverChecked extends RecoveryStatus {
   others: OtherAccessRef[]
   all_number_keys: AllNumberKey[]
   recoverable: boolean
+  /** DeletedNumber's. */
+  purge_started?: boolean
+  relink?: RelinkLook
 }
 
 export interface DeviceRecovered extends RecoveryStatus {
@@ -489,7 +541,11 @@ export interface TransferAccess {
   created_by_name?: string
 }
 
-export type TransferReasonCode = 'others_have_access'
+/**
+ * number_held_removal: a removal from the team that waits for the operator
+ * keeps keys of the number; reason says so, and there are no others.
+ */
+export type TransferReasonCode = 'others_have_access' | 'number_held_removal'
 
 /** device.transfer.preview's reply, and device.transferred's. */
 export interface DeviceTransferPreview {
@@ -531,7 +587,10 @@ export interface APIKeyInfo {
   /** Empty plus restricted means no devices. Absent on older installations. */
   devices_restricted?: boolean
   device_ids?: string[]
+  /** Whoever made it: absent for a key from the command line, and 13 months after that person left the workspace. */
   created_by?: string
+  /** That person is no longer a member. Absent when they are, and on older installations. */
+  created_by_former?: boolean
   created_at: string
   last_used_at?: string
   revoked_at?: string

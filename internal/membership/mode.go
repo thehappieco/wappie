@@ -36,17 +36,38 @@ func (m *Members) cachedState(ctx context.Context) (store.ContractState, error) 
 	return s, nil
 }
 
-// on reports whether the contract is on, by the cached state: the modes in
-// which returning sign-ins subscribe and freshness is checked (the plan's
-// DB2). That is every mode but off, so the mode the enforce release adds
-// gates as observe does until this code knows it, never as off.
-func (m *Members) on(ctx context.Context) bool {
+// mode is the contract's mode as this process knows it: read at most
+// ModeCache ago, or, when the read fails, the last one it read, however
+// old. It errs only when the read fails and it never read one.
+func (m *Members) mode(ctx context.Context) (string, error) {
 	s, err := m.cachedState(ctx)
-	if err != nil {
-		m.log().Warn("contract: could not read the contract's state", "error", err)
-		return false
+	if err == nil {
+		return s.Mode, nil
 	}
-	return s.On()
+	m.log().Warn("contract: could not read the contract's state", "error", err)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.read.IsZero() {
+		return "", err
+	}
+	return m.state.Mode, nil
+}
+
+// enforcing reports whether refusals bind now. A state never read counts as
+// enforce: the gated act fails closed.
+func (m *Members) enforcing(ctx context.Context) bool {
+	mode, err := m.mode(ctx)
+	return err != nil || mode == store.ContractEnforce
+}
+
+// on reports whether the contract is on, by the mode this process knows:
+// the modes in which returning sign-ins subscribe and freshness is checked
+// (the plan's DB2). That is every mode but off. A state never read counts
+// as on, so no gate opens for it; a process that read off once stays off
+// through a database fault.
+func (m *Members) on(ctx context.Context) bool {
+	mode, err := m.mode(ctx)
+	return err != nil || mode != store.ContractOff
 }
 
 // Observed reports whether the contract was ever switched to observe, read

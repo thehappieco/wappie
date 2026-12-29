@@ -133,6 +133,32 @@ detail. The local log carries `hmac_missing`, `hmac_stale`, `hmac_bad` or
 `api.` and for `mcp.`, and CAA restricts `mcp.` certificates to the enclave's
 ACME account).
 
+**The reader's clock, seen from Go** (`internal/mcpauth/skew.go`). The 60 s
+window is the same either way, so a reader clock past it fails every signed
+request in both directions with a bare 401; the enclave has no time service
+and drifts (2026-11, about +17 ppm, +65 s after some six weeks). Go only
+logs; nothing about the window or the signature changes:
+
+- After step 5 admits a request, Go reads skew = the reader's timestamp −
+  Go's clock, in whole seconds (the timestamps' resolution; the time in
+  transit reads as the reader being behind, so a request held on the way
+  shows as negative skew). At |skew| ≥ 10 s it logs WARN, at ≥ 30 s ERROR:
+  `an attested reader's clock is off` with `reader`, `skew_s`,
+  `authenticated=true` and `limit_s=60`.
+- On an `hmac_stale` refusal (step 2, before any signature is checked) it
+  logs the gap the timestamp claims, next to the refusal line:
+  `an attested reader's clock is off (unauthenticated)` with the same keys
+  and `authenticated=false`. Only a configured reader's peer gets this far,
+  but the claim is unsigned. A stale gap is over 60 s, so it is an ERROR.
+- Each of those is logged at most once per 10 minutes per reader, per level
+  and per kind (signed or claimed), so a reader past the window is one line
+  every ten minutes, not one per request.
+- Go → reader: see the health check (§5.1).
+
+Until the reader's clock is corrected inside the enclave, the operator's
+thresholds are these lines: restart the enclave in a quiet hour at the
+WARN, the same day at the ERROR.
+
 **Secrets and rotation.** Go signs with `SECRET` and accepts `SECRET` or
 `SECRET_NEXT`. The enclave boots with one secret S from `boot.json`. It signs
 with its *current* secret and accepts *current* and *previous*. To rotate to
@@ -165,17 +191,146 @@ up, times out after 10 s, and reads at most 64 KiB of a response.
 
 | Method and path | Request | Success | Other statuses |
 |---|---|---|---|
-| `GET /internal/healthz` | none | 200 health object (below) | 401 |
+| `GET /internal/healthz` | none | 200 health object (below) | 401; from 0.6.1, 503 `clock_unknown` with the health object (below) |
 | `GET /internal/requests/{id}` | none | 200 descriptor (the fields `link.mjs` `descriptor()` returns today; `reader_public_key` is the request's own X25519 key, and `kid` is the first 16 hex of its SHA-256) | 404, 503 `starting` |
 | `POST /internal/requests/{id}/prepare` | `{"nonce": b64url}`: 16 to 64 bytes decoded, strict keys | 200 prepared descriptor (§6.3) | 400 `bad_request`, 404, 429 `too_many_prepares` (more than 10 per request), 503 `policy_unknown`, `tls_not_ready`, `attest_failed` or `starting` |
 | `POST /internal/requests/{id}/bundle` | today's `BundleRelay` (`connection_id`, `tenant_id`, `kid`, `sealed`, `expires_at`) | 204 | today's codes; `unknown_kid` if `kid` is not the request's |
 | `POST /internal/connections/{id}/revoke` | none | 204 (idempotent) | 401 |
 | `POST /internal/relay-secret` | `{"ciphertext": base64}`: standard base64 with padding, 1 to 6144 bytes decoded | 204 | 400 `bad_request`, 502 `kms_failed` |
 
-Health object: `{"ok":true,"reader_id":"enclave","reader_version":"0.2.0","boot_id":<16 hex>,"state":"ready"|"loading","pcr0":<96 hex>,"tls_spki_sha256":<64 hex>|null,"cert_not_after":<RFC 3339>|null,"policy_sha256":<64 hex>|null,"acme_account_uri":<string>|null,"relay_secrets":1|2}`.
+Health object: `{"ok":true,"reader_id":"enclave","reader_version":"0.2.0","boot_id":<16 hex>,"state":"ready"|"loading","pcr0":<96 hex>,"tls_spki_sha256":<64 hex>|null,"cert_not_after":<RFC 3339>|null,"policy_sha256":<64 hex>|null,"acme_account_uri":<string>|null,"relay_secrets":1|2}`;
+from reader 0.6.1 `state` may also be `"clock_unknown"`, and the object adds
+`"clock_ok":true|false|null,"clock_unc_ms":<integer>|null,"nsm_skew_ms":<integer>|null,"go_skew_ms":<integer>|null`
+(the reader's clock, §10: whether it vouches for it, its uncertainty, its
+clock minus the NSM's, and its clock minus the timestamps on Go's verified
+requests, the median over a window at the timestamps' 1 s resolution), then
+`"clock_code":<reason>,"clock_disagree_kms":<integer>,"kms_skew_lo_ms":<integer>|null,"kms_skew_hi_ms":<integer>|null,"clock_corr_hour_ms":<integer>|null,"clock_corr_day_ms":<integer>|null`:
+the reason the clock is or is not trusted (one of the 11 fixed `clock_state`
+codes: `ok`, `starting`, `helper_stale`, `nsm_stale`, `boot_refused`,
+`cap_exceeded`, `chronyd_gone`, `nsm_error`, `unc_high`, `kms_proof`,
+`nsm_node_proof`; `starting` is the helper's own state until its first good
+NSM sample, so it also follows a restart of nsm-timefeed while the enclave
+runs, and has nothing to do with the `/internal` 503 `starting`);
+how many times the reader has logged `clock_sources_disagree` for a KMS
+proof in this enclave boot (kept in `/run/wappie/clock_disagree_kms`, so it
+goes on across a Node restart and starts at 0 only with a new `boot_id`; a
+value higher than the last one seen for a `boot_id` is a new disagreement);
+the KMS check's range for the
+reader's clock minus true time, in ms; and the helper's ledger of
+corrections over the last hour and day. Those last four, like the first
+four, are the health line's values (null where the line omits them).
+Reading the object resets nothing, so the line's `clock_refused` count is
+not in it. Go keeps `clock_code` only when it is one of the 11 codes, and
+`clock_disagree_kms` only as a whole number from 0; the others read as the
+first four. A 503 whose body is not this reader's ok health object (below)
+reads as a bare code, as before.
+Go reads the clock fields apart (`internal/mcpauth/signed_relay.go`
+`ReaderHealth`): a field that is missing (an older reader), null, not a
+number (not a boolean for `clock_ok`) or more than a day either way is left
+out, and never fails the answer; a fraction is rounded to whole
+milliseconds.
 Go calls it every 60 s for each non-hosted reader, logs the `pcr0`, SPKI and
 policy fingerprints and the certificate's days left, and warns after 3
-consecutive failures.
+consecutive failures. The `attested reader health` line also carries the
+reader's clock as its last request to Go showed it (§4): `clock_skew_s`,
+`clock_skew_authenticated` (false when the last reading was a stale
+request's claim) and `clock_skew_age_s`, all omitted until the reader has
+sent one. From 0.6.1 it adds `clock_ok`, `clock_unc_ms`, `nsm_skew_ms` and
+`go_skew_ms`, each only when the reader sent it. The line goes out under one
+of three messages, unchanged, which `scripts/reader_policy_gate.py` in the
+cloud repo matches exactly: the WARN `an attested reader's certificate is
+close to expiry` under 20 days left, else the WARN `an attested reader is
+not ready` for any state but `ready` (`clock_unknown` included), else
+`attested reader health`, a WARN when |go_skew_ms| ≥ 10000 (the reader
+vouches for its clock, so Go's host clock is the suspect) and INFO
+otherwise. A 0.6.1 reader that cannot vouch for its clock and finds Go's
+signature outside its window by that clock answers **503 `clock_unknown`**
+instead of a 401, with `Retry-After: 60`. Its body is the health object with
+`"code":"clock_unknown"` added, so Go still sees `boot_id`, `pcr0` and the
+clock's reason when the reader's clock is more than 60 s off; any other route
+in that case answers the bare `{"code":"clock_unknown"}`. Only Go can get
+either: the signature is checked before the timestamp. Go reads the code of any answer other than 200 or 401
+(`HealthStatusError`, a code only when it matches
+`^[a-z][a-z0-9_]{0,39}$`) and the miss lines carry it as `code`. A **401** from `/internal/healthz` is the reader refusing Go's
+signature, and its body says nothing about why; Go logs, at most once per
+10 minutes per reader, the WARN `an attested reader refused this server's
+signed health check; a clock skew beyond the limit is the likely cause`
+with `reader`, `limit_s=60` and, when known, `last_authenticated_skew_s`,
+`last_authenticated_skew_age_s`, `last_unauthenticated_skew_s` and
+`last_unauthenticated_skew_age_s`. The other cause is a relay secret out of
+step (rotation, §4). The miss lines are unchanged, but for the reader's
+clock fields when a 503 `clock_unknown` carried the health object.
+
+**Clock alerts.** Go mails the operator when an attested reader cannot
+vouch for its clock (`internal/mcpauth/clock_alerts.go`). They are on when
+`WS_SECURITY_ALERT_EMAIL` and a mail server (`WS_SMTP_ADDR`,
+`WS_MAIL_FROM`) are set, whether or not platform sign-in is wired, and the
+start line says `reader clock alerts on` or `reader clock alerts off` with
+the reason. Each health check is **OK** (200 with `clock_ok` true), **BAD**
+(200 with `clock_ok` false or `state` `clock_unknown`, or a 503
+`clock_unknown` with or without the health object) or **DOWN** (anything
+else). A reader that never sent `clock_ok` (0.6.0) is never tracked. An
+episode opens at the first BAD and closes only at an OK; DOWN, and a new
+boot that has not yet answered OK, keep it open. The mail goes to
+`WS_SECURITY_ALERT_EMAIL` alone, with the subject `Wappie reader alert:
+<word>`, a fixed paragraph per word, whole numbers under the word's own
+keys and the UTC time; it carries no reader id, no boot id and no text from
+the reader or the parent. The words:
+
+| Word | When | Numbers |
+|---|---|---|
+| `cap_exceeded` | the first BAD answer of a boot whose `clock_code` is `cap_exceeded` | `clock_corr_hour_ms`, `clock_corr_day_ms`, `clock_unc_ms`, `nsm_skew_ms` |
+| `nsm_kms_disagree` | `clock_disagree_kms` above 0 and other than the last value seen for this boot | `kms_skew_lo_ms`, `kms_skew_hi_ms`, `nsm_skew_ms`, `clock_unc_ms` |
+| `clock_unknown` | an episode still open 25 minutes after it began, and again every 23 h while it stays open | `minutes_unknown`, `minutes_unanswered`, `clock_unc_ms`, `nsm_skew_ms`, `answering` (0 or 1) |
+| `watchdog_restart` | the first answer from a new `boot_id` with the same `pcr0`, when the boot before last answered BAD within 30 minutes (a new `pcr0` is a deploy or a rollback, not mailed); a manual same-image restart during a fault is mailed the same | `minutes_bad_before`, `minutes_unanswered`, `clock_ok_now` (0 or 1), `clock_unc_ms` |
+
+`clock_code` itself is never mailed. A fault the parent's watchdog fixes is
+back in about 12 minutes, so it mails only `watchdog_restart` (and
+`cap_exceeded` or `nsm_kms_disagree` when they apply); `clock_unknown`
+is a fault the watchdog did not fix, a refault within its 24 h hold, or a
+dead watchdog. The 25 minutes is a named constant the owner may change
+(`clockUnknownAfter`). The two-line page and the warn thresholds of the
+operations runbook stay log-only.
+
+Each word is mailed at most once per 23 h, across restarts and processes.
+Its claim is written to `reader-alerts.json` in the directory of the
+deletion ledger (`/var/lib/wappie` by default), mode 0600 and written
+atomically, under a `flock` on `reader-alerts.lock` beside it, **before**
+the mail is sent: two processes never both send, and a crash between the
+claim and the send loses that window's mail rather than sending it twice.
+A send that fails gives the claim back, only if it is still this one's, and
+is tried again at most every 10 minutes. The same file keeps each reader's
+last `boot_id`, `pcr0`, class and episode, so a restart of wappie-api keeps
+the restart inference. A file that is not this state stops the mail, with a
+WARN at most every 10 minutes, and is never overwritten. Every decision is
+logged as `event=reader_alert cause=<word> outcome=sent|suppressed|failed`.
+
+`whatserverd reader-alert-test` sends the test alert: the subject word
+`test`, never used for a fault, over the real `clock_unknown` alert's body
+(its paragraph and each of its keys, at 0) with `test: 1` as its first
+line, so it shows how a real alert's body arrives. It refuses unless
+`WS_SECURITY_ALERT_EMAIL` and a mail server are set, and keeps its own 23 h window in `reader-alerts-test.json`: a
+second run refuses and prints when the next is allowed. Run it as the
+service user with the service's environment and state directory, for
+example `sudo systemd-run --wait --pipe --collect -p User=wappie -p
+EnvironmentFile=/opt/wappie/runtime.env -p StateDirectory=wappie
+/opt/wappie/release/bin/whatserverd reader-alert-test`.
+
+Known gaps, accepted while there are no real customers:
+- **The blind case.** The restart is inferred from what Go sees. If Go saw
+  nothing through the whole fault, or the new boot never answers, no
+  `watchdog_restart` goes; the second is mailed as `clock_unknown` with
+  `answering` 0 and `minutes_unanswered`.
+- **One path.** Nothing is mailed while wappie-api, the mail server or the
+  8443 path is down, or while the parent cuts that path. Before real
+  customers, name what watches wappie-api itself.
+- **One address.** `WS_SECURITY_ALERT_EMAIL` also turns on the number
+  offline alerts (`docs/deployment.md`, "Number offline alerts") and the
+  operator's copy of the account-key-changed and step-up mails
+  (`docs/platform-sign-in.md`), and it needs `WS_PLATFORM_ISSUER`, so
+  turning platform sign-in off silences these alerts. Before the first
+  account that is not the owner's, either decouple the operator copy of
+  those mails from it or confirm that Wappie's privacy text covers it.
 
 On listener 5443, `/internal` and `/internal/*` always answer 404. On 5444 every
 other path answers 404. The Host header is checked against
@@ -220,6 +375,7 @@ document comes back.
 | `POST /v1/mcp/requests/{id}/prepare` | **New, public**, rate-limited like the descriptor (`DescriptorLimits`, subject `prepare:<id>`). Body `{"nonce": b64url}` with strict keys, 16 to 64 bytes decoded. For an enclave request: 200 with the enclave's prepared descriptor verbatim, after Go checks that it is a JSON object with the same `request_id`, the reader's `resource`, and an `attestation.document` of at most 16 KiB. For a `hosted` request: 409 `attestation_unsupported`, without calling the reader. 404 and 429 as for the descriptor; 502 `reader_unavailable` |
 | `POST /v1/mcp/connections` | Same body (`DisallowUnknownFields` stays). Go resolves the reader. For a non-hosted reader it answers 403 `tenant_not_allowed` if the tenant is outside `TENANTS`, and 409 `attestation_required` unless this Go process served a prepare for this id whose `kid` equals `body.kid`. `resource` is checked per reader, and `complete_url = <reader PUBLIC_ORIGIN>/mcp/authorize/complete`. The row records `reader` and `reader_measurement` |
 | `DELETE /v1/mcp/connections/{id}` | Revokes in the ledger, then tells the row's own reader |
+| `GET /v1/mcp/connections` | Every row to an owner or an admin, and to anyone else only the rows they consented to (amended 2026-12-19; §19.22, §17.7) |
 | `GET /v1/mcp/drafts/{id}`, `POST /v1/mcp/drafts/{id}/discard`, `GET /v1/mcp/connections/{id}/drafts`, `GET /v1/mcp/connections/{id}/outbound`, `PATCH /v1/mcp/connections/{id}/send`, `GET /v1/mcp/outbound/messages` | **New since S0**, a signed-in person's session: §17.7 |
 
 **Which reader owns a request id.** Go keeps an in-memory map from request id to
@@ -464,6 +620,7 @@ and the registry. The image goes to `ghcr.io/thehappieco/wappie-reader@sha256:�
   "pcrs": { "0": "<96 hex>", "1": "<96 hex>", "2": "<96 hex>" },
   "nitro_cli": { "version": "1.5.0", "blobs": { "<file name>": "<64 hex>" } },
   "kms": { "region": "eu-west-1", "reader_key_arn": "arn:aws:kms:eu-west-1:<account>:key/<id>", "boot_key_arn": "…" },
+  "dependencies": { "locks": […], "tarballs": […], "sources": [ { "name": "chrony", … } ] },
   "policies": [ { "phase": "transition", "file": "reader-key-policy.transition.json", "sha256": "<64 hex>",
                   "pins_pcr0": ["<96 hex: previous PCR0>", "<96 hex: this PCR0>"] },
                 { "phase": "steady", "file": "reader-key-policy.steady.json", "sha256": "<64 hex>",
@@ -520,9 +677,21 @@ environment. The Dockerfile sets only `NODE_ENV=production`.
 most 16 KiB, exactly one key. An extra key, a missing key, a non-object value
 or bad base64 refuses the boot (`boot_json_invalid`).
 
+Before Node starts, `entrypoint.sh` runs `wappie-clock-start` (from 0.6.1,
+§10.5). It starts chronyd and nsm-timefeed in restart loops and returns at
+once.
+
 **Boot order:**
 1. Read `boot.json`.
-2. Read the credentials (7000) and generate the RSA key.
+2. Read the credentials (7000) and generate the RSA key. One attestation
+   document with no fields gives the reader its PCR0.
+
+   2b. From 0.6.1, wait for a trusted clock (§10.5): log `clock_wait`, then
+   wait up to 180 s for the clock's boot rule. Nothing before this step keeps
+   or compares a time; everything after it does (the relay secret's
+   signatures, the sealed state, the key policy's freshness, ACME, every
+   token). A clock that is not trusted by then refuses the boot
+   (`clock_unknown`).
 3. `Decrypt` the relay secret (boot key) into `{current: S}`.
 4. `GetKeyPolicy`. A failure here is not fatal.
 5. Load the four state collections (§8).
@@ -576,8 +745,195 @@ TLS setup or handshake timeout). A field is omitted when unknown.
 list every event the enclave writes. `clock_skew_ms` = local time
 minus (the `Date` header + RTT/2) of an unauthenticated `GET https://kms.eu-west-1.amazonaws.com/`
 over vsock 8000, verified TLS, once a minute. It has 1 s resolution, and the
-alarm threshold is 2 s. `uncaughtException` and `unhandledRejection` write
+alarm threshold is 2 s. It is not in `/internal/healthz`; Go's view of the
+same clock is the skew it reads off the reader's signed requests (§4), and
+from 0.6.1 the clock fields of the health object (§5.1). `uncaughtException` and `unhandledRejection` write
 `{"event":"fatal","code":"uncaught"}` and exit with code 70.
+
+**The clock on the line** (from 0.6.1, §10.5). `uptime_s` is on the
+monotonic clock, so a step of the system clock does not move it. The line
+adds these fields, each left out when unknown:
+
+| Field | Value |
+|---|---|
+| `clock_ok` | whether the reader trusts its clock now (§10.5 runtime rule) |
+| `clock_unc_ms` | the clock's uncertainty, rounded up |
+| `nsm_skew_ms` | the system clock minus NSM time at the helper's last good sample |
+| `go_skew_ms` | the median of our clock minus the timestamps of Go's verified requests over 10 minutes (1 s resolution; reported, never a source) |
+| `kms_skew_lo_ms`, `kms_skew_hi_ms` | the KMS check's range for our clock minus true time |
+| `clock_corr_hour_ms`, `clock_corr_day_ms` | the helper's ledger: the range of corrections over the last hour and the last day |
+| `clock_freq_ppm` | the kernel's frequency correction, to two decimals |
+| `clock_steps` | steps of the system clock over 100 ms this boot, the boot step included |
+| `clock_refused` | calls to Go the clock refused since the last line (reset by each line) |
+
+The reason is not on the line. The event `clock_state` carries it as `code`
+(one of the 11 codes of §10.5), with `clock_unc_ms` when known, once per
+change; `/internal/healthz` carries it as `clock_code` (§5.1). The other
+clock events: `clock_wait` (step 2b begins), `clock_sources_disagree` with
+`code` `kms_proof` or `nsm_node_proof` (a proof contradicts the helper; once
+per proof), and `clock_kms_inconsistent` (the KMS ranges in the window have
+no point in common; once until they agree again). A boot without a trusted
+clock writes `boot_failed` with `code` `clock_unknown`.
+
+### 10.5 Clock (from reader 0.6.1)
+
+The enclave's system clock is the only one Node reads, and the reader keeps
+and compares times everywhere: tokens, codes, consents, the relay's
+signatures (a 60 s window), the sealed state, ACME and local expiry. Before
+0.6.1 nothing set that clock. From 0.6.1 chronyd steers it to the Nitro
+Secure Module's time, and the reader checks it against KMS before it
+trusts it. The root of time is NSM, cross-checked against KMS Date ranges.
+The hypervisor and NSM are trusted for time, as they already are for
+isolation. The parent's own clock never reaches the enclave (the probe's
+S8).
+
+**Sources.**
+
+- **NSM, through nsm-timefeed** (`deploy/enclave/nsm-attest`,
+  `/usr/local/bin/nsm-timefeed`). Every 4 s it asks the NSM for 3
+  attestation documents and keeps the one with the smallest round trip. A
+  round trip over 500 ms, or over twice the smallest of the last 15
+  cycles, is not used. A document must decode (COSE, tagged or not), carry a
+  SHA384 digest, a `module_id` and our nonce, keep the boot's PCR0, and
+  have a timestamp after 2026-11-01 and before 2100. Between two samples
+  NSM time must advance with MONOTONIC_RAW to within 1 s + 200 ppm of the
+  time between them; a new level counts only once 3 samples in a row agree
+  on it. The offset is taken at the request's midpoint and fed to chronyd's
+  SOCK reference clock (`/run/chrony/nsm.sock`). Every cycle writes
+  `/run/wappie-clock/state.json` atomically.
+- **chronyd** (chrony 4.9, built static from the vendored tarball in
+  `deploy/enclave/chrony`, recorded in `measurements.json` under
+  `dependencies.sources`).
+  One reference clock, `NSM`, and nothing else: no server, pool, peer or
+  allow line, `cmdport 0`, `port 0`, and no `chronyc` in the image. The first
+  run uses `boot.conf` (`makestep 0.5 1`: one step, at the first update
+  only; `maxchange 5 1 0`); every restart uses `run.conf` (`maxchange 5 0 0`,
+  no makestep), so a restart never steps. Both cap the slew at 60 ppm
+  (`maxslewrate`) and the frequency at 50 ppm (`maxdrift`).
+- **`wappie-clock-start`** (`/usr/local/sbin`, measured with the image).
+  `entrypoint.sh` runs it once per enclave boot, before the bridges. It makes
+  `/run/chrony` and `/run/wappie-clock` (mode 0700) and loops chronyd (30 s
+  between runs, its pidfile removed before each) and nsm-timefeed (5 s
+  between runs) in the background.
+- **KMS Date ranges** (Node, `clock.mjs`). Every KMS answer, through a
+  middleware of the SDK client, and the health line's `GET` of the KMS
+  endpoint (§10.4) give a range for θ = our clock minus true time:
+  `[sent − (D + 1000), received − D]`, `D` being the Date header. Our own TLS
+  means the parent can delay an answer, which widens the range, but cannot
+  forge it. A range whose wall and monotonic durations differ by over 5 ms
+  (the clock stepped meanwhile) is dropped.
+- **NSM seen by Node**. Every document `nsm-attest` makes gives the same
+  kind of range at 1 ms. It reads the same NSM as the helper, so it checks
+  our own pipeline (sign, units, staleness), not NSM.
+- **Go's signed timestamps** give `go_skew_ms` (§10.4). Go's host clock is
+  never a source.
+
+**Caps.**
+
+- **Boot**: the first good sample of an enclave boot more than 600 s from
+  the system clock refuses the boot (`boot_refused`, sticky for the boot,
+  nothing fed). The decision is kept in `/run/wappie-clock/boot`, so a
+  restarted helper does not decide again.
+- **Running**: after the boot step chrony only slews, at most about
+  110 ppm (about 0.4 s an hour, 9.5 s a day). A correction over 5 s makes
+  chronyd exit (`maxchange`), and its restart never steps.
+- **Ledger**: nsm-timefeed watches REALTIME − MONOTONIC_RAW from its first
+  sample within 1 s of NSM time, so the boot step is left out. It keeps 25
+  hourly buckets in `/run/wappie-clock/ledger` and checks whole buckets,
+  which errs towards tripping: the range of corrections over the current
+  and previous bucket (1 to 2 h) over 5 s, or over all 25 buckets (24 to
+  25 h) over 10 s, gives `cap_exceeded`, sticky for the boot, and feeding
+  stops. `clock_steps` counts changes over 100 ms between cycles.
+
+**Helper states** (`state.json` `state`): `ok`; `starting` (no good sample
+yet, also after a restart of nsm-timefeed); `boot_refused`;
+`cap_exceeded`; `chronyd_gone` (nothing reached chronyd for 30 s);
+`nsm_stale` (no good sample for 120 s); `nsm_error` (3 cycles in a row in
+which every attempt failed at the NSM or a document check; a cycle with a
+timing-only failure resets the count). `synced` is true once every good sample has been
+within 500 ms of NSM time for 64 s.
+
+**Runtime rule.** `clock.ok()` is true only when the helper's state is `ok`,
+`state.json` is at most 60 s old on CLOCK_MONOTONIC, the last good sample
+is at most 120 s old, neither the KMS check nor the NSM check holds a
+proof, and `clock_unc_ms` is at most 5000:
+
+`clock_unc_ms = |nsm_skew_ms| + ceil(rtt/2) + 1 + age_of_last_good_sample × 200 ppm`
+
+The gate starts closed: it opens only below 1000 ms, and once open it
+closes above 5000 ms. A proof is two ranges in the last 10 minutes wholly
+beyond ±5 s (KMS) or ±2 s (NSM). A range proves when it lies wholly beyond
+the threshold, however wide; a missing sample never sets or clears a
+proof. The proof is sticky: it clears only after two ranges, each at most
+2.5 s wide and inside the threshold, with no range between them that
+proves or that is at most 2.5 s wide and not inside it (wider ranges are
+skipped). Each range is moved with any step of the clock since it was
+taken and widened by 200 ppm of its age.
+
+**The 11 reason codes** (`clock_state` `code`, healthz `clock_code`), the
+first that applies: `helper_stale` (no `state.json`, or malformed, or its
+`mono_ns` over 60 s old or over 1 s in the future),
+the helper's own state when it is not `ok` (`starting`, `boot_refused`,
+`cap_exceeded`, `chronyd_gone`, `nsm_stale`, `nsm_error`), `nsm_stale` (no
+good sample for 120 s), `kms_proof`, `nsm_node_proof`, `unc_high`, else
+`ok`. `starting` is the helper's state, unrelated to the `/internal` 503
+`starting`.
+
+**Boot rule** (step 2b, §10.2). Node waits up to 180 s, reading
+`state.json` and probing the KMS endpoint's Date every 5 s, until the helper
+says `ok` and `synced`, `|nsm_skew_ms|` ≤ 500, two KMS ranges taken since
+then are each at most 2.5 s wide and inside ±2.5 s, and `clock.ok()` holds
+(the gate's first opening, so `clock_unc_ms` under 1000).
+Otherwise `boot_failed` `clock_unknown` and exit 78; `entrypoint.sh`
+restarts Node with its backoff, and the helper keeps running.
+
+**The gate.** While `clock.ok()` is false:
+
+- `/mcp` and every `/mcp/*` path answer **503** `{"code":"clock_unknown"}`
+  with `Cache-Control: no-store` and `Retry-After: 60`.
+- The internal routes (5444) check the signature first: a missing or bad one
+  stays 401. A valid one gets 503 `clock_unknown`, except
+  `/internal/healthz`, which answers 200 with `state` `clock_unknown`. A
+  valid signature whose timestamp is stale by our clock gets 503
+  `clock_unknown`, with the health object on healthz (§5.1).
+- The relay to Go refuses every call before signing it (`clock_unknown`,
+  counted in `clock_refused`). A send refused this way never left, is not
+  counted and may be tried again (`send_failed`).
+- The local expiry sweeps skip their turn.
+
+The discovery documents, the icons, `/`, `robots.txt` and `/attestation`
+(its timestamp is the NSM's, and it is how an operator looks at a reader in
+trouble) stay open; any other path keeps its 404. ACME keeps running.
+`/attestation` has a limit for all addresses together (60 a minute) besides
+the one per address, since the NSM and the vCPU are shared with
+nsm-timefeed.
+
+**What the operator sees.** At boot, step 2b runs before any listener
+(§10.2, step 8), so a reader stuck there answers nothing: the log shows
+`clock_wait`, then `boot_failed` `clock_unknown` about every 4 minutes
+(180 s of waiting, the earlier boot steps, and `entrypoint.sh`'s backoff of
+5 s doubling to 60 s, reset only by a run of 300 s or more). Go's health
+checks fail (the clock alerts' DOWN, §5.1), and `/attestation` does not
+answer either. At runtime, when a running reader's clock goes bad: on the
+health line, `clock_ok` false, and `clock_unc_ms`, `nsm_skew_ms` and the
+ledger fields; the events `clock_state` (with the code),
+`clock_sources_disagree` and `clock_kms_inconsistent`. Go sees `state`
+`clock_unknown` and `clock_code` on healthz, logs the WARN `an attested
+reader is not ready`, and mails the operator (§5.1). Clients get 503
+`clock_unknown` on `/mcp`. `/attestation` still answers. The alarms and the
+clock runbook are in the operations runbook.
+
+**Evidence.** The fault-injection probe (`deploy/enclave/clockprobe`, never
+released, not in the image) ran P0 and S1 to S9 on a separate parent from
+2026-11-20 23:56Z to 2026-11-21 03:39Z, on this branch at 2ae2037 to
+4e46a17, and every one passed: no fallback, and the constants P0 settles
+unchanged (`deploy/enclave/clockprobe/RESULTS-2026-11-21.md`). The release
+commit differs from 4e46a17 in measured inputs only in `constants.mjs`
+(`READER_VERSION` and a comment; `git diff 4e46a17 a9b06bc`); the clock's
+code is the same.
+`deploy/enclave/chrony/test-chrony.sh` checks the sign of the feed and
+chronyd's step, `maxchange` exits and boot gate on every built image (CI's
+`enclave-image` job).
 
 ## 11. Signatures that cross module boundaries
 
@@ -2322,7 +2678,9 @@ manifest into `measurements.json`: every npm lock the image is installed
 from (client, mcp, mcp-http, the reader's and the workers'), and the sha256
 of every tarball a lock pins from outside the npm registry (the kit's release
 asset, SheetJS), each kept as `tarballs/<name>` (its `file`) for the reader
-release (§9).
+release (§9). Under `sources` it records the C source the image builds,
+chrony's release tarball, by name, version and sha256. That tarball is
+vendored in `deploy/enclave/chrony`, so the source commit already carries it.
 
 **Kernel requirements.** Required, and present on the blob:
 `CONFIG_MEMCG`, `CONFIG_CGROUP_PIDS`, `CONFIG_SECCOMP_FILTER`,
@@ -3169,6 +3527,59 @@ the connector's icon on claude.ai and ChatGPT (§13 says what to expect).
 Rollback is the 0.4.1 EIF, allowlisted for 7 days: its refusals are tool
 errors again and it serves no icon.
 
+**Reader 0.6.1** (the clock, §10.5) is released the same way, with no
+consent change: `READER_CAPABILITIES` stay 0.6.0's, so the console seals the
+same consents. Go goes first: wappie-api reads the clock fields of healthz
+and its 503 `clock_unknown`, and mails the clock alerts (§5.1); a 0.6.0
+reader sends none of them and is never tracked. The public PR
+(`READER_VERSION` 0.6.1, nsm-timefeed, chrony and `wappie-clock-start` in
+the image, `clock.mjs` and the gate) ran the clock probe
+(`deploy/enclave/clockprobe/RESULTS-2026-11-21.md`) on the commits 2ae2037
+(P0, S1–S3, S5–S7, S9-boot), 575f359 (S8) and 4e46a17 (S4, S9), not on the
+release head. The platform accepted that evidence for plan R2 (2026-11-21):
+`deploy/enclave/clockprobe/RESULTS-2026-11-21-inputs.txt` gives the SHA-256
+of every file the reader image is built from (the set
+`scripts/check-reader-inputs.sh` measures, and `packages/client/`) at each
+probed commit and at the head, and the one file that differs is
+`packages/mcp-http/enclave/constants.mjs`. Its whole difference is
+`READER_VERSION` `'0.6.0'` → `'0.6.1'` and a comment that 0.6.1 adds no
+capability. A version string does not change the clock's behaviour. The EIF
+the owner approves at R8 is the head's reproducible build, never a probed
+one. Besides the clock,
+0.6.1 measures what main changed since 0.6.0's 2b540ba: `main.mjs`
+(711465a) and `build.sh` (91fab1d), and release A's client (c9ec561) in
+place of 2b540ba's (`README.md` and `dist/api/auth.js`, `client.js` and
+`protocol.js`: `platform_sub`, the keepalive `signOut` and the protocol's
+additions). Then: the build from the merge commit, checked by the
+`v061-clock` check-build kit; the release `reader-v0.6.1`, whose
+`measurements.json` names chrony's tarball under `dependencies.sources`; the
+private PR with the console allowlist {0.6.0, 0.6.1}; the owner's KMS
+transition policies on both keys, where only `ImageSha384` changes; the
+deploy, after which Go shows `version=0.6.1` and `clock_ok=true`, and every
+connection answers `reconsent_required` until its owner renews it. The
+deploy waits for a health line with `clock_ok=true` after `enclave_ready`,
+since a boot can take up to 180 s at step 2b. A 24 h soak follows:
+`clock_ok` true throughout, `|nsm_skew_ms|` p99 under 50 ms,
+`clock_freq_ppm` settling near −17, `clock_corr_day_ms` under 3000 after
+the first day, the KMS range containing 0 on every line after boot
+convergence (not during the boot's slew, where `nsm_skew_ms` is still
+hundreds of ms), no `clock_state` change after the boot's own, and
+`clock_steps` at most 1. After 7 days, with the residual under 500 ms
+and the frequency settled, and after one planned restart whose boot
+passes the gate the same way, the owner applies the steady policies, and
+the console lists 0.6.1 alone. The residual is the largest
+`|nsm_skew_ms|` over the 7 days after boot convergence, with the KMS
+range containing 0 throughout. It is not `clock_corr_day_ms`: the ledger
+measures REALTIME − MONOTONIC_RAW, so it carries the crystal's own
+frequency term (about 18 ppm on the pilot, some 1.6 s a day) however well
+the clock is held. Nor is it the KMS range's centre: Date has whole
+seconds, so a range sits where the probe's own phase falls inside the
+second, and that phase slips with the timers (about 30 ms an hour on the
+pilot, wrapping every ~33 h). The range only brackets the error; it is
+narrow just around a wrap. Rollback is `deploy-enclave.sh rollback` to the 0.6.0 EIF while the
+transition policy is on: 0.6.0 has no clock gate and runs on whatever time
+the enclave boots with, as before.
+
 **The ChatGPT tab** of "Add Wappie to your assistant" (CONSOLE, five
 locales, the owner's steps as they worked): on ChatGPT, desktop app or web,
 Settings → Apps (Apps & Connectors) → Advanced settings → turn on Developer
@@ -3961,7 +4372,7 @@ authorizes a send: §17.5 is.
 | Method and path | Body (strict) | Success | Other statuses |
 |---|---|---|---|
 | `POST /v1/mcp/enclave/connections/{id}/drafts` | `{"id","device_id","chat_key","reply_to_uid"?,"epoch","sealed"}` (`sealed` unpadded base64url of at most 16,384 bytes) | 201 `{"id","expires_at"}` | 403 `send_not_allowed`; 404; 409 `connection_state`, `draft_exists`; 422 `chat_not_eligible`, `group_not_allowed`, `reply_not_found`; 429 `rate_limited` `{"retry_at"}` |
-| `POST /v1/mcp/enclave/connections/{id}/send` | `{"client_ref","kind":"self"}` plus `"device_id","text"`; S3 adds `{"kind":"send","chat_key","reply_to_uid"?,"reply_body"?}` | 200 `{"id","message_uid"\|null,"wa_id","timestamp","duplicate"}` | 403 `send_not_allowed`; 404; 409 `connection_state`, `device_offline`, `send_in_progress`; 422 `chat_not_eligible`, `chat_not_allowed`, `group_not_allowed`, `text_not_allowed`, `reply_not_found`; 429 `rate_limited` `{"retry_at"}`; 502 `send_uncertain` |
+| `POST /v1/mcp/enclave/connections/{id}/send` | `{"client_ref","kind":"self"}` plus `"device_id","text"`; S3 adds `{"kind":"send","chat_key","reply_to_uid"?,"reply_body"?}` | 200 `{"id","message_uid"\|null,"wa_id","timestamp","duplicate"}` | 403 `send_not_allowed`; 404; 409 `connection_state`, `device_offline`, `send_in_progress`, `memberships_unconfirmed` (§17.19); 422 `chat_not_eligible`, `chat_not_allowed`, `group_not_allowed`, `text_not_allowed`, `reply_not_found`; 429 `rate_limited` `{"retry_at"}`; 502 `send_uncertain` |
 | `POST /v1/mcp/enclave/connections/{id}/refusals` | `{"kind":"draft"\|"self"\|"send","device_id","chat_key","code"}` (`chat_key` absent for `self`, required otherwise), `code` one of `text_not_allowed`, `cross_chat_blocked`, `chat_not_allowed`, `recipient_mismatch`, `rate_limited`, `chat_not_eligible`, `group_not_allowed` | 204 | 400; 404 |
 | `GET /v1/mcp/enclave/connections/{id}/outbound?limit=&before=&status=&device_id=` | none; `limit` 1 to 50 (default 20), `before` a previous `next` | 200 `{"items":[{"id","kind","status","code","device_id","chat_key","reply_to_uid","created_at","decided_at","edited","message_uid"}],"next"}` (never `sealed`) | 400; 404 |
 
@@ -3975,13 +4386,28 @@ enclave opened, is at most `REPLY_BODY_MAX_CHARS` (1,024 code units).
 | Method and path | Who | Success | Other |
 |---|---|---|---|
 | `GET /v1/mcp/drafts/{id}` | the draft's connection's `created_by` | 200 `{"id","connection_id","client_name","device_id","chat_key","reply_to_uid","epoch","sealed","status","created_at","expires_at"}` (`sealed` null once decided) | 404 for anyone else |
-| `GET /v1/mcp/connections/{id}/drafts?status=pending` | `created_by` | 200 `{"drafts":[…as above, oldest first…]}`, at most 20 | 403, 404 |
+| `GET /v1/mcp/connections/{id}/drafts?status=pending` | `created_by` | 200 `{"drafts":[…as above, oldest first…]}`, at most 20 | 403 for an owner or an admin; 404 |
 | `POST /v1/mcp/drafts/{id}/discard` | `created_by` | 204 | 404; 409 `draft_state` |
-| `GET /v1/mcp/connections/{id}/outbound?limit=&before=` | `created_by`, an owner or an admin | 200 as the enclave's listing, plus `decided_by` | 403, 404 |
-| `PATCH /v1/mcp/connections/{id}/send` | `{"paused": true}`: `created_by`, an owner or an admin; `{"paused": false}`: `created_by` only; S3 `{"remove_chats": [{device_id, chat_key}]}`: `created_by`, an owner or an admin | 200 the listing row | 400; 403; 404; 409 `connection_state` (not live, or no sending) |
-| `GET /v1/mcp/outbound/messages?device_id=&uids=` | a person who reads the device; `uids` 1 to 100 | 200 `{"items":[{"message_uid","connection_id","client_name","kind"}]}` | 400, 403 |
+| `GET /v1/mcp/connections/{id}/outbound?limit=&before=` | `created_by`, an owner or an admin | 200 as the enclave's listing, plus `decided_by` | 404 |
+| `PATCH /v1/mcp/connections/{id}/send` | `{"paused": true}`: `created_by`, an owner or an admin; `{"paused": false}`: `created_by` only; S3 `{"remove_chats": [{device_id, chat_key}]}`: `created_by`, an owner or an admin | 200 the listing row | 400; 403 for an owner or an admin; 404; 409 `connection_state` (not live, or no sending); 503 `memberships_unconfirmed` (`{"paused": false}` only, [freshness](contract.md#freshness)) |
+| `GET /v1/mcp/outbound/messages?device_id=&uids=` | a person who reads the device; `uids` 1 to 100 | 200 `{"items":[{"message_uid","connection_id","client_name","kind"}]}`: every connection's to an owner or an admin, the person's own connections' to anyone else | 400, 403 |
 
 The last route feeds the conversation's "via {client_name}" label (§17.13).
+
+A member who is not an owner or an admin sees a connection, its renewals
+and its activity only as its `created_by` (the spec's 14.2; amended
+2026-12-19): on every route above that names a connection, another
+person's connection answers a member exactly as an id that does not exist
+does (404 `not_found` "no such connection in this workspace"), so the
+answer tells them nothing about it; 403 is an owner's or an admin's
+answer only. Owners' and admins' answers are unchanged. This rule covers
+Wappie's own REST and websocket routes only, not the contract's acts
+(docs/contract.md): `mcp.connection_seen`, `mcp.send_pause`,
+`mcp.send_resume` and `mcp.connection_revoke` look the row up before the
+actor's role, in the order the kit's acts table fixes, so their answer
+still tells a member whether a connection id exists (and `connection_seen`
+marks another person's connection seen for them). The contract's mcp
+section is left as it is; the platform decides.
 
 **WebSocket** (`message.send`, §17.7a below).
 
@@ -4838,6 +5264,13 @@ open; each binds S1 as the rest of §17 does.
   `text_not_allowed`. A replayed `sent` answers its `decided_at` as
   `timestamp`, which Go records as WhatsApp's send time. Times carry
   microseconds.
+- **Memberships not confirmed.** With the contract at `enforce`
+  ([freshness](contract.md#freshness)), a send whose consenting person's
+  memberships cannot be confirmed answers 409 `memberships_unconfirmed`
+  before the ledger: no row, no limit spent. It is not a 503, which the
+  reader would read as a send that may have left; a coded 4xx it reads as
+  not sent, and answers the model `send_failed`. A `client_ref` already
+  recorded answers its record first, with no such check.
 - **Text rules** (§17.10). The shared vectors are
   `packages/mcp-http/enclave/test/send-text-vectors.json`, printable ASCII
   with every other character escaped. A text is refused, in this order, for
@@ -5975,6 +6408,17 @@ the enclave's public listener.
 `/v1/ai/*` answers 404 while `WS_AI_ENABLED` is off, except the keychain,
 the listing, the revocation and the deletions: a person can still see and
 delete what they hold.
+
+AI authorizations are out of the member narrowing of the assistants'
+connections (§17.7, §19.22; amended 2026-12-19) on purpose: the spec's
+14.2 counts AI rows as integrations, not as the `mcp` row, and the
+platform narrows the contract's integrations section by Wappie's own
+screen's rule. The listing above already gives a member their own rows
+only. `PATCH` and `DELETE /v1/ai/authorizations/{id}` keep 404 for an id
+the workspace does not have and 403 for another person's, before any
+state check: the id is no secret, since `GET /v1/ai/derived` names the
+`authorization_id` of every result on a number the person reads, and the
+403 tells nothing of the row's state, its creator or its devices.
 
 **Go → enclave** (§4 HMAC `to-reader`, listener 5444):
 
@@ -7261,8 +7705,9 @@ The steps:
 **What this section settles beyond the plan** (the annex's text is otherwise
 carried over, with its line references replaced by function and file names):
 
-- The token ships in 0.6.0 with `console_token_v1`. The annex's 0.6.1 is not
-  a release, and its P3 folds into P2.
+- The token ships in 0.6.0 with `console_token_v1`. The annex's token
+  release 0.6.1 was never made, and its P3 folds into P2. Reader 0.6.1 is
+  the clock (§10.5).
 - `TESTED_CLIENTS` is written with D3's candidate entries and marked pending
   baseline B in the code (§19.3); the lead fills the exact pinned redirect
   URIs and client ids from the baseline's record.
@@ -8191,8 +8636,9 @@ token and live-list verifications):
     domain; check that you know {R}." This fires on VS Code's `vscode.dev`,
     which is the point: the person should recognise the domain, not the
     name.
-- **First time**: the card reads the workspace's connection list (any member
-  who may list it, `GET /v1/mcp/connections`). If no row ever named this
+- **First time**: the card reads the workspace's connection list (`GET
+  /v1/mcp/connections`; the consenting owner or admin is listed every row,
+  §19.22). If no row ever named this
   `client_host`, it shows "First time {client_host} asks for access to this
   workspace." An empty list counts: a version-2 descriptor implies a Go
   with migration 0046, so it is the workspace's very first assistant. Only
@@ -8848,10 +9294,13 @@ sessions, it has no row-level security: it is looked up by the hash of a
     Go's own copy of the ceilings.
 - **`connectionInfo`** (`listedConnection`) adds `client_kind`,
   `client_id`, `client_host`, `client_local`, `trust`, `claimed_name`,
-  `history_days`, `first_used_at`, `created_by_email` and `seen` (whether
-  the viewer has seen the row).
-- **`POST /v1/mcp/connections/{id}/seen`**: any member who may list; it
-  inserts into `mcp_connection_seen` and is idempotent (204).
+  `history_days`, `first_used_at`, `created_by_email` (null 13 months after
+  that person left the workspace: a former member) and `seen` (whether the
+  viewer has seen the row).
+- **`POST /v1/mcp/connections/{id}/seen`**: any row the viewer is listed
+  (an owner or an admin any, anyone else their own; another person's is
+  404, as an unknown id, and writes nothing); it inserts into
+  `mcp_connection_seen` and is idempotent (204).
 - **`first_used_at`** is set on the first status call that answers `active`.
 - **Token routes** (§19.18): `POST /v1/mcp/token-requests` and `POST
   /v1/mcp/token-requests/{id}/bundle`, with the relays `POST
@@ -8862,7 +9311,8 @@ sessions, it has no row-level security: it is looked up by the hash of a
   records the event and raises the notice.
 - **Live list relay**: `POST /v1/mcp/workspaces/{id}/live-list {"nonce"}` →
   `POST /internal/workspaces/{id}/live-list {"nonce"}` (§19.22), 10 a minute
-  per workspace.
+  per workspace, for owners and admins only (403 `not_authorized` for anyone
+  else, before the limit).
 - **Revoke-only link**: `GET /v1/mcp/revoke-link/{token}` shows a page with
   one button and no other link; `POST` to the same path revokes that one
   connection. No session and no password are needed. The token is 32 random
@@ -8961,6 +9411,15 @@ list on the standalone assistant page `MCPConnectPage.vue`):
   it; created, first used, last used and expires; and the status.
 - A "New" badge shows until the viewer marks the row seen ("Yes, I know
   it").
+- Who is listed which rows (the spec's 14.2; amended 2026-12-19): an owner
+  or an admin every connection; anyone else only the connections they
+  consented to (`mine: true`), with their renewals and their activity, in
+  the same order. Go filters `GET /v1/mcp/connections` itself, in the
+  query, so an owner's and an admin's answer is the same bytes as before;
+  a member's never holds another person's row, client, hosts, limits
+  reached, seen mark or consenter's address. Members may see each other's
+  address elsewhere (decision 0037), but not who has which assistant. The
+  console filters on `mine` too, as a second line.
 - Revoke: owners and admins, unchanged.
 - "Revoke all untested assistants and tokens" sits above the list whenever
   an unknown or token row is live.
@@ -9073,7 +9532,12 @@ knows every live connection without trusting Go.
 
 - The console asks `POST /v1/mcp/workspaces/{id}/live-list {"nonce"}` (16 to
   64 random bytes) when the MCP tab opens and when the banner loads; Go
-  relays it to `POST /internal/workspaces/{id}/live-list`.
+  relays it to `POST /internal/workspaces/{id}/live-list`. Only an owner or
+  an admin may ask (amended 2026-12-19): the list names every live
+  connection of the workspace and its bytes are attested, so it cannot be
+  cut down to a member's own rows. Go answers anyone else 403
+  `not_authorized` before the ten-a-minute limit, so they spend none of it;
+  a member's console does not ask, and shows no live-list banner.
 - The enclave answers `{descriptor_version: 2, kind: 'live_list',
   workspace_id, nonce, connection_ids: [the workspace's live ids, sorted],
   at, attestation}`, attested with user_data v2 (§19.13; the document's
@@ -9292,6 +9756,12 @@ knows every live connection without trusting Go.
 - `create()` with descriptors v1 and v2: accepted, drift refusals, the
   expiry caps by tier, `WS_MCP_CIMD_MODE`, `WS_MCP_BLOCKED_CLIENTS`, the SMTP
   and verified-e-mail precondition, the caps of 10 and 3.
+- Who is listed what (amended 2026-12-19): as a member, another person's
+  rows, client and consenter's address or id are absent from every answer
+  (the list, `seen`, the ledger, the drafts, the pause, the "via" label),
+  each of their ids answered as an unknown one, byte for byte, and the
+  live list refused before its limit; an owner's and an admin's answers
+  unchanged (`TestMemberSeesOnlyTheirConnections`).
 - The token routes, `budget-hit`, the live-list relay, `seen`,
   `first_used_at`, and the revoke-only link behind the API's browser-origin
   guard (a GET changes nothing; a POST with the page's own origin revokes
@@ -10556,3 +11026,4 @@ alike and keeps the approved meaning: "Was die Verbindung lesen kann:" and
 | §15.5, §15.6, §15.8 | a content connection without its key reads metadata with its own read-only key, text locked and the renewal link on every result; only what needs the key answers `reconsent_required`, whose guidance no longer says the reader restarted (§19.29) | 0.6.0 |
 | §15.6, §16.7, §17.8 | `serverInfo`, the instructions, the tool descriptions, the parameters' descriptions, `type`'s enum, the hints of `send_to_self` and of an AI connection's `open_attachment`, and `list_numbers`' `connection` block (§19.29) | 0.6.0 |
 | §9, §11 | 0.6.0 is the first image with the shared kit (0.5.0's client predates it): `packages/client` installs the kit's release asset `thehappieco-kit-0.3.0.tgz` (sha256 `acbcce7a87e3d4726cf93fc02398e576829c92a82e49bd4e33b69addbac5fa78`), which `tarballs/` publishes. Its Wappie profile and every byte that profile pins are v0.1.0's. v0.3.0 also ships the platform profile and `oidc-rp`, which the reader never imports but the image measures, and its `hpke` imports every X25519 private key through a PKCS#8 copy with bit 0 of the first byte set and asks `generateKey` again after an `OperationError` (WebKit for Linux refuses a key whose first byte is zero and fails 1 generation in 256). A later kit bump before the image is built changes this row | 0.6.0 |
+| §9, §11 | the client moves from kit 0.3.0 to 0.12.0: `packages/client` installs the release asset `thehappieco-kit-0.12.0.tgz` (sha256 `93bcf46f0ec695b46bfa418c90c5dce429c289ebec115759e2e7b3457d7e408e`, lock integrity `sha512-zLscsWnL4mSEz96x5J0o7GCB2EipGFsAcWLz5nT3jmB07yunlwX5N5fnPhXNySCp31DKzveKZN6lPe0ZCdX0/A==`, both as the release's SHA256SUMS and notes give them), which `tarballs/` publishes in place of 0.3.0's. The Wappie profile's labels and constants, and every byte they pin, are 0.3.0's, and the kit's vectors pass through the client's wrappers. `hpke`, `seal`, `jcs` and `browserAccount` are byte for byte 0.3.0's; `account`, `passkey` and `bytes` keep their exports and signatures. `account` runs from `internal/accountcore` and zeroes its HKDF bits and the recovery proof's, and `bytes`' `encodeUTF8` zeroes the encoder's own buffer, with no output changed. The KDF worker's protocol v2 (a ready handshake; once the password is sent a failure is `kdf_failed`, with no second derivation on the calling thread) is the browser's: under Node, as in the reader, there is no `Worker` and derivation runs directly, as before. The image also measures what 0.12.0 adds and the reader never imports: `contract`, `platformwrap`, the Mailie profile, the platform profile's `core`, and the platform wrap in the Wappie profile | the reader after 0.6.1 |

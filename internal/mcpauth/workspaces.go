@@ -10,6 +10,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"whatserver2/internal/mcpview"
+	"whatserver2/internal/membership"
 	"whatserver2/internal/store"
 )
 
@@ -52,6 +54,13 @@ type WorkspaceSwitches struct {
 
 	mu       sync.RWMutex
 	switches map[uuid.UUID]store.AssistantSwitches
+	// reads holds every database read that goes into switches, Load's and
+	// Put's, with its store, one at a time: each read starts after the one
+	// before it stored, so it sees every commit that one saw, and the cache
+	// never goes back to older values, whatever order the writers (this
+	// process's route, the contract leader's switch acts, the refresh)
+	// reach it in.
+	reads sync.Mutex
 }
 
 // refreshEvery is how often the switches are read again: a change made
@@ -68,6 +77,8 @@ func NewWorkspaceSwitches(ledger *store.MCPConnections, def bool, operator Opera
 // Load reads every workspace's switches. Start calls it before serving: a
 // server that cannot read them does not know what it may allow.
 func (w *WorkspaceSwitches) Load(ctx context.Context) error {
+	w.reads.Lock()
+	defer w.reads.Unlock()
 	all, err := w.store.WorkspaceSwitches(ctx)
 	if err != nil {
 		return err
@@ -102,22 +113,47 @@ func (w *WorkspaceSwitches) log() *slog.Logger {
 	return slog.Default()
 }
 
-// of is one workspace's switches with the default filled in.
-func (w *WorkspaceSwitches) of(tenant uuid.UUID) (text, media, send, ai bool) {
+// effective is what holds in one workspace: its switches with the
+// default filled in, under the operator's gates and the platform's, by
+// mcpview's one rule, which the contract's sections read too.
+func (w *WorkspaceSwitches) effective(tenant uuid.UUID) mcpview.Values {
 	w.mu.RLock()
 	a := w.switches[tenant]
 	w.mu.RUnlock()
-	pick := func(v *bool) bool {
-		if v == nil {
-			return w.Default
-		}
-		return *v
+	allowed := mcpview.Values{
+		Text:        ask(w.Operator.Content, tenant) && w.platform(tenant),
+		Attachments: ask(w.Operator.Media, tenant),
+		Drafts:      ask(w.Operator.Send, tenant),
+		AI:          ask(w.Operator.AI, tenant),
 	}
-	return pick(a.Text), pick(a.Media), pick(a.Send), pick(a.AI)
+	return mcpview.Effective(mcpview.Set{Text: a.Text, Attachments: a.Media, Drafts: a.Send, AI: a.AI}, w.Default, allowed)
 }
 
-// put records one workspace's switches, after the owner's change.
-func (w *WorkspaceSwitches) put(tenant uuid.UUID, a store.AssistantSwitches) {
+// Put records one workspace's switches, after the owner's change
+// committed: this process's own route, or a console switch act the
+// contract's leader ran here (numberacts.Switches). It reads the row again
+// rather than trust a, the values that write returned: two writes of the
+// row can reach Put in another order than they committed, and a refresh
+// read before the commit could store after it. Under reads, this read sees
+// this commit and every one before it, and any Put or refresh that stores
+// later reads later still. Only when the read fails is a stored, as
+// before; the next refresh puts the row right. Another process sees the
+// change within refreshEvery.
+func (w *WorkspaceSwitches) Put(ctx context.Context, tenant uuid.UUID, a store.AssistantSwitches) {
+	w.reads.Lock()
+	defer w.reads.Unlock()
+	if w.store != nil {
+		fresh, err := w.store.WorkspaceSwitchesOf(ctx, tenant)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			fresh = store.AssistantSwitches{}
+		case err != nil:
+			w.log().Warn("could not read a workspace's assistant switches again after a change; keeping the change's own", "tenant", tenant,
+				"error", err)
+			fresh = a
+		}
+		a = fresh
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if a.Set() {
@@ -137,23 +173,20 @@ func ask(gate func(uuid.UUID) bool, tenant uuid.UUID) bool { return gate != nil 
 // operator allows it, the platform does, and the workspace's text switch is
 // on.
 func (w *WorkspaceSwitches) Content(tenant uuid.UUID) bool {
-	text, _, _, _ := w.of(tenant)
-	return text && ask(w.Operator.Content, tenant) && w.platform(tenant)
+	return w.effective(tenant).Text
 }
 
 // Media is Content with attachments allowed by the operator and the
 // workspace's attachments switch on.
 func (w *WorkspaceSwitches) Media(tenant uuid.UUID) bool {
-	_, media, _, _ := w.of(tenant)
-	return media && w.Content(tenant) && ask(w.Operator.Media, tenant)
+	return w.effective(tenant).Attachments
 }
 
 // Send is Content with sending allowed by the operator and the workspace's
 // drafts switch on; SendSelf and SendDirect add the operator's own-chat and
 // direct switches.
 func (w *WorkspaceSwitches) Send(tenant uuid.UUID) bool {
-	_, _, send, _ := w.of(tenant)
-	return send && w.Content(tenant) && ask(w.Operator.Send, tenant)
+	return w.effective(tenant).Drafts
 }
 
 func (w *WorkspaceSwitches) SendSelf(tenant uuid.UUID) bool {
@@ -167,8 +200,7 @@ func (w *WorkspaceSwitches) SendDirect(tenant uuid.UUID) bool {
 // AI is Media with AI allowed by the operator and the workspace's AI switch
 // on.
 func (w *WorkspaceSwitches) AI(tenant uuid.UUID) bool {
-	_, _, _, ai := w.of(tenant)
-	return ai && w.Media(tenant) && ask(w.Operator.AI, tenant)
+	return w.effective(tenant).AI
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +248,27 @@ func (h *Handler) mountWorkspaceSwitches(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /v1/mcp/workspace", h.workspaceSwitches)
 }
 
+// freshSwitches asks the freshness hook before an owner's change that turns
+// a switch on, which widens what assistants read; one that turns none on
+// asks nothing, and nor does a caller who is no owner, whom the store
+// refuses. A switch never set is not on, whatever the server's default, and
+// when the switches cannot be read each one asked for counts as turned on.
+// False when it is refused, which is answered.
+func (h *Handler) freshSwitches(ctx context.Context, w http.ResponseWriter, user store.User, req switchesBody) bool {
+	if h.Membership == nil || user.Role != "owner" {
+		return true
+	}
+	was, err := h.Connections.WorkspaceSwitchesOf(ctx, user.TenantID)
+	if err != nil {
+		was = store.AssistantSwitches{}
+	}
+	turnsOn := func(was, now *bool) bool { return *now && (was == nil || !*was) }
+	if !turnsOn(was.Text, req.Text) && !turnsOn(was.Media, req.Media) && !turnsOn(was.Send, req.Send) && !turnsOn(was.AI, req.AI) {
+		return true
+	}
+	return h.fresh(ctx, w, actSwitchOn, user.TenantID, membership.Party{User: user.ID, How: membership.IfStale})
+}
+
 // workspaceSwitches shows the session's workspace's switches to any member,
 // and lets its owner change them. Turning text off stops every assistant's
 // text in the workspace within the readers' minute; the consents survive,
@@ -246,9 +299,12 @@ func (h *Handler) workspaceSwitches(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadRequest, "bad_request", "text, media, send and ai must each be true or false")
 			return
 		}
+		if !h.freshSwitches(ctx, w, user, req) || !h.stillIn(w, r, user) {
+			return
+		}
 		a, err = h.Connections.SetWorkspaceSwitches(ctx, tenant, user.ID, *req.Text, *req.Media, *req.Send, *req.AI)
 		if err == nil {
-			h.Workspaces.put(tenant, a)
+			h.Workspaces.Put(ctx, tenant, a)
 			h.log().Info("mcp workspace switches changed", "tenant", tenant, "by", user.ID, "text", *req.Text, "media", *req.Media,
 				"send", *req.Send, "ai", *req.AI)
 		}

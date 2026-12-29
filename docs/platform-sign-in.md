@@ -111,11 +111,11 @@ the browser vault as it does after a password sign-in, through
 
 | Table | What it holds |
 |---|---|
-| `platform_key_pins` | The first `product_key` seen for each `(sub, product_key_id)`. Insert only: a row trigger refuses every update and delete, and a statement trigger refuses `TRUNCATE`. No foreign key, so the pin outlives the account. |
+| `platform_key_pins` | The first `product_key` seen for each `(sub, product_key_id)`. Insert only: a row trigger refuses every update and delete, and a statement trigger refuses `TRUNCATE`, but for the delete of a pin [past its 13 months](#how-long-they-stay). No foreign key, so the pin outlives the account. |
 | `platform_identities` | The link `sub` ↔ `users.id`, one each way, with `linked_from` (`new` or `legacy`) and id.'s address. Only the address and when it changed may be updated; `TRUNCATE` is refused. |
 | `platform_wraps` | The 61-byte wrap per account and epoch. Insert only, `TRUNCATE` included. |
 | `platform_login_tickets` | What a sign-in with no session may do next. Stored as SHA-256, single use, five minutes, bound to the sub and the pinned key, at most five failed link attempts. |
-| `security_events` | `platform_account_key_changed` and `platform_linked`. Never a token, a key or an address. Insert only, `TRUNCATE` included. |
+| `security_events` | `platform_account_key_changed` and `platform_linked`. Never a token, a key or an address. Insert only, `TRUNCATE` included, but for the delete of one [past its 13 months](#how-long-they-stay). |
 
 Other changes:
 
@@ -149,8 +149,13 @@ Other changes:
   tables; a session with its credentials can still
   `ALTER TABLE … DISABLE TRIGGER` and then delete a pin, and the next sign-in
   would then pin whatever key id. presents. Moving the pins to a role that
-  may only `SELECT` and `INSERT`, as kit `oidcrp` describes, needs a second
-  database role in the deployment and is not done yet.
+  does not own them, and so cannot disable their triggers, needs a second
+  database role in the deployment and is not done yet. `SELECT` and `INSERT`,
+  as kit `oidcrp` describes, are not enough since 0059: the server also needs
+  `DELETE`, for the [trim](#how-long-they-stay), and `UPDATE` on one column,
+  without which PostgreSQL refuses the row locks of the trim and of a sign-in
+  that spends its ticket. The triggers still refuse every update, and every
+  delete before its time.
 
 The migration header holds the down-step, checksum-gated against
 `migration48_sha256` in the release's `RELEASE.json`.
@@ -171,6 +176,35 @@ The migration header holds the down-step, checksum-gated against
 - It runs after 0049's and before the down-steps of 0047 (the fewer steps)
   and earlier. 0047's refuses while version 48 is still in the ledger.
 
+### How long they stay
+
+Migration 0059. The hourly housekeeping deletes, up to a thousand rows in a
+statement and for up to a minute in each table, what the database's own
+triggers let go, whatever asks for it:
+
+- a **pin** of a `sub` with no account here, over 13 months after it was
+  recorded. A sign-in left half way therefore keeps its pin 13 months from
+  the first time, and coming back meanwhile does not begin them again;
+- the pin of a [closed account](contract.md#closing-an-account) only over 13
+  months after the closing was seen (`contract_closings.seen_at`), and never
+  before the account is gone: a closing under way or cancelled keeps it, and so
+  does an open [hold](contract.md#held-removals), which keeps the account;
+- a **security event**, over 13 months after it was recorded.
+
+The pin of an account that exists never goes, whatever its age, nor does that
+of a sign-in under way or over for less than an hour. Whoever comes back after
+their pin went is pinned again, with the key id. presents then: the pin says
+nothing any more of the key they had. A sign-up that meets the delete itself is
+refused as one with a spent ticket, and signing in again works.
+
+`platform_identities` and `platform_wraps` go with their account, and with
+nothing else.
+
+The way back is 0059's down-step
+([Rolling back below 0059](deployment.md#rolling-back-below-0059)). A restored
+backup brings back what was deleted since, and the next hourly pass deletes it
+again.
+
 ## Configuration
 
 | Variable | Meaning | Default |
@@ -181,7 +215,7 @@ The migration header holds the down-step, checksum-gated against
 | `WS_PLATFORM_ID_ADDR` | Development only: the `host:port` the userinfo request dials, because Go does not resolve `*.localhost`. The request's Host still names the issuer. | empty |
 | `WS_PLATFORM_CONSOLE_ORIGIN` | The Happie Co's console (`https://console.thehappie.co`, or `http://console.thehappie.localhost:8290` in development), whose shared shell the settings screens draw ([below](#the-shared-shell)) | empty: the screens draw their own menu only |
 | `WS_LOCAL_LOGIN` | `on`, `link_only` or `off` | `on` |
-| `WS_SECURITY_ALERT_EMAIL` | The operator's address for the account-key alert (needs mail) | empty |
+| `WS_SECURITY_ALERT_EMAIL` | The operator's address for the account-key alert, the reader clock alerts (`docs/mcp-enclave.md` §5.1) and the number offline alerts (`docs/deployment.md`) (needs mail) | empty |
 
 Validation:
 
@@ -449,10 +483,20 @@ intent row ([the round and the sweep](contract.md#sign-in-the-round-and-the-swee
   Wappie's own refusals, so a rewrapping or a locally disabled sign-in
   subscribes too. A changed account key never does, and neither does an
   unlinked sign-in, which only gets a ticket (an abandoned ticket would
-  leave a subscription). It never refuses (fail-static, the spec's 7.2): a
-  document that is not `active`, or no document while the last trusted
-  `published_through` is over an hour old, logs WARN "contract: sign-in
-  would refuse" and the sign-in goes on.
+  leave a subscription). At `observe` it never refuses (fail-static, the
+  spec's 7.2): a document that is not `active`, or no document while the last
+  trusted `published_through` is over an hour old, logs WARN "contract:
+  sign-in would refuse" and the sign-in goes on. At `enforce` the document is
+  applied first, and the sign-in may get no session:
+  - `403 account_disabled`: the document is not `active`;
+  - `503 memberships_unconfirmed`, `Retry-After: 60` ("could not confirm your
+    memberships with The Happie Co; try again in a minute"): no document and
+    nothing vouches for the last one, a document not applied yet, or a "sign
+    out everywhere" since this sign-in began.
+  After a link that is refused so, the link stands and the next sign-in works
+  ([who applies, and when](contract.md#who-applies-and-when)). In any mode, a
+  workspace lost between its choice and the session is chosen again, once;
+  lost twice, the answer is the same `503`.
 - **A new account** (`/platform/account`), once the contract has been
   observed, in every mode since (`off` included): its sub is subscribed
   before the account is made, and its personal workspace takes the id of
@@ -472,6 +516,9 @@ intent row ([the round and the sweep](contract.md#sign-in-the-round-and-the-swee
     "refused a new account: its personal workspace's id is a workspace here
     already", a `platform_home_taken` security event (the sub only), and
     the sub unsubscribed.
+
+  At `enforce` the teams its document lists are applied before its first
+  session.
 - **Unsubscribing** a refused sign-up: `email_taken`, `workspace_conflict`
   and a document not `active` send `DELETE /contract/v1/accounts/{sub}` once
   a fresh read finds the sub still not linked; `already_linked` and
@@ -481,7 +528,8 @@ intent row ([the round and the sweep](contract.md#sign-in-the-round-and-the-swee
   unsubscribed.
 - **The step-up's GET.** After `/platform/step-up/finish`, while the
   contract is on, a stale person's document is asked for, so the act the
-  step-up opens (a deletion, a recovery) finds them fresh. Its failure
+  step-up opens (a deletion, a recovery) finds them fresh; at `enforce` it is
+  applied too. Its failure
   changes nothing.
 
 ### Discovery and headers

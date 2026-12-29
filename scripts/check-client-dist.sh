@@ -9,17 +9,19 @@
 #
 #   scripts/check-client-dist.sh [baseline]
 #
-# The baseline defaults to c9ec561, release A's merge (decision 0038); release
-# B changes no byte of its client (the plan's DB18). It is the CI gate's fixed
-# point, not the image the pilot runs: reader 0.6.0's published measurements
-# name 2b540ba, whose client differs from c9ec561's (README.md and
-# dist/api/auth.js, client.js and protocol.js). So passing means equal to
-# c9ec561's, and the next reader release measures release A's client.
+# The baseline defaults to 09bd4a3, which moves the client from kit v0.3.0
+# to v0.12.0 (its package.json and lock; the build is byte for byte
+# c9ec561's) for the reader release after 0.6.1. It was c9ec561, release
+# A's merge (decision 0038); release B changes no byte of its client (the
+# plan's DB18), and reader 0.6.1 (release commit a9b06bc) measures
+# c9ec561's client. Reader 0.6.0's published measurements name 2b540ba,
+# whose client differs from c9ec561's (README.md and dist/api/auth.js,
+# client.js and protocol.js); 0.6.1 replaced it.
 # scripts/check-reader-inputs.sh checks the rest of the image's inputs. The
 # commit must be in the repository (CI fetches it).
 set -euo pipefail
 
-base=${1:-c9ec561ca2cc669cdec12d5d90523269c3c2396a}
+base=${1:-09bd4a345b6bc8092c86b03c7df274349c1e7418}
 root=$(git rev-parse --show-toplevel)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

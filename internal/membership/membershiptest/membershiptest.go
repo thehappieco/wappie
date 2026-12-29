@@ -49,6 +49,10 @@ type KMS struct {
 	// fail, as awskms.New does when DescribeKey does.
 	fail, describe error
 	calls          int
+	// decrypts counts Decrypt alone; purposes are the contexts' purposes
+	// of every call, in order.
+	decrypts int
+	purposes []string
 }
 
 // NewKMS is a key of its own: envelopes of another KMS never open.
@@ -94,6 +98,20 @@ func (k *KMS) Calls() int {
 	return k.calls
 }
 
+// Decrypts counts Decrypt alone: an open of an envelope.
+func (k *KMS) Decrypts() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.decrypts
+}
+
+// Purposes are the encryption contexts' purposes of every call, in order.
+func (k *KMS) Purposes() []string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return append([]string(nil), k.purposes...)
+}
+
 // Open is a membership.OpenWrapper over k: as awskms.New, it fails when
 // DescribeKey would (SetDescribeFail).
 func (k *KMS) Open(context.Context, string, string) (kms.Wrapper, error) {
@@ -114,6 +132,7 @@ func (k *KMS) GenerateDataKey(_ context.Context, ec kms.Context) ([]byte, []byte
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.calls++
+	k.purposes = append(k.purposes, ec.Purpose)
 	if k.fail != nil {
 		return nil, nil, k.fail
 	}
@@ -136,6 +155,8 @@ func (k *KMS) Decrypt(_ context.Context, wrapped []byte, ec kms.Context) ([]byte
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.calls++
+	k.decrypts++
+	k.purposes = append(k.purposes, ec.Purpose)
 	if k.fail != nil {
 		return nil, k.fail
 	}
@@ -325,6 +346,22 @@ func callOf(r *http.Request) (string, string) {
 		return contracttest.CallCommands, r.URL.Query().Get("after")
 	case rest == "commands/results":
 		return contracttest.CallResults, ""
+	case rest == "entitlements":
+		// Its argument is the cursor it asks after, as the command feed's.
+		return contracttest.CallEntitlements, r.URL.Query().Get("after")
+	case rest == "entitlements/applied":
+		return contracttest.CallEntitlementsApplied, ""
+	case rest == "trim/results":
+		return contracttest.CallTrimResults, ""
+	case strings.HasPrefix(rest, "workspaces/") && strings.HasSuffix(rest, "/entitlements"):
+		return contracttest.CallEntitlementsDoc, strings.TrimSuffix(strings.TrimPrefix(rest, "workspaces/"), "/entitlements")
+	case strings.HasPrefix(rest, "workspaces/") && strings.HasSuffix(rest, "/usage"):
+		return contracttest.CallUsage, strings.TrimSuffix(strings.TrimPrefix(rest, "workspaces/"), "/usage")
+	case strings.HasPrefix(rest, "workspaces/") && strings.HasSuffix(rest, "/link-check"):
+		return contracttest.CallLinkCheck, strings.TrimSuffix(strings.TrimPrefix(rest, "workspaces/"), "/link-check")
+	case strings.HasPrefix(rest, "commands/") && strings.HasSuffix(rest, "/pairing"):
+		// Its argument is the command's id.
+		return contracttest.CallPairing, strings.TrimSuffix(strings.TrimPrefix(rest, "commands/"), "/pairing")
 	case strings.HasPrefix(rest, "accounts/") && strings.HasSuffix(rest, "/settings"):
 		return contracttest.CallPersonSettings, strings.TrimSuffix(strings.TrimPrefix(rest, "accounts/"), "/settings")
 	case strings.HasPrefix(rest, "workspaces/") && strings.Contains(rest, "/settings/"):

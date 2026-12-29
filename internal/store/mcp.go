@@ -128,9 +128,9 @@ type MCPConnection struct {
 	HistoryDays                      int
 	// FirstUsedAt is the first status check that answered active.
 	FirstUsedAt *time.Time
-	// CreatedByEmail is the address of the person who consented, when the
-	// lister may still see it; empty otherwise. Seen says the lister marked
-	// the connection seen. Both are List's only.
+	// CreatedByEmail is the address of the person who consented; empty when
+	// they left the workspace over FormerMemberRetention ago. Seen says the
+	// lister marked the connection seen. Both are List's only.
 	CreatedByEmail string
 	Seen           bool
 	// BudgetHits are the reading limits the reader said the connection
@@ -277,7 +277,23 @@ type CreateMCPConnection struct {
 // the consent, and is refused. Only an owner or admin may consent, and the
 // check reads policy-protected tables, so the whole thing runs in a tenant
 // transaction like every other permission change.
+//
+// Create asks for no session. A person's own request goes through
+// CreateInSession.
 func (m *MCPConnections) Create(ctx context.Context, tenant, actor uuid.UUID, in CreateMCPConnection) (MCPConnection, error) {
+	return m.create(ctx, tenant, actor, uuid.Nil, in)
+}
+
+// CreateInSession is Create for the person's own request: the consent is
+// recorded only while session, the one that asked, is live (ErrNoSession).
+func (m *MCPConnections) CreateInSession(ctx context.Context, tenant, actor, session uuid.UUID, in CreateMCPConnection) (MCPConnection, error) {
+	if session == uuid.Nil {
+		return MCPConnection{}, ErrNoSession
+	}
+	return m.create(ctx, tenant, actor, session, in)
+}
+
+func (m *MCPConnections) create(ctx context.Context, tenant, actor, session uuid.UUID, in CreateMCPConnection) (MCPConnection, error) {
 	in.RequestID = strings.TrimSpace(in.RequestID)
 	in.KeyPrefix = strings.TrimSpace(in.KeyPrefix)
 	in.ClientName = strings.TrimSpace(in.ClientName)
@@ -356,6 +372,9 @@ func (m *MCPConnections) Create(ctx context.Context, tenant, actor uuid.UUID, in
 	}
 	err := pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
 		if _, err := lockWorkspaceManager(ctx, tx, tenant, actor); err != nil {
+			return err
+		}
+		if err := liveSessionTx(ctx, tx, tenant, actor, session); err != nil {
 			return err
 		}
 		// Lock the key so a concurrent revocation or a second consent on the
@@ -486,12 +505,15 @@ func (m *MCPConnections) Create(ctx context.Context, tenant, actor uuid.UUID, in
 // archive", exactly like a revoked key. AI authorizations are not
 // assistants' connections: AIAuthorizations lists them.
 func (m *MCPConnections) List(ctx context.Context, tenant uuid.UUID) ([]MCPConnection, error) {
-	return m.ListFor(ctx, tenant, uuid.Nil)
+	return m.ListFor(ctx, tenant, uuid.Nil, true)
 }
 
 // ListFor is List as viewer sees it: each row says whether viewer marked it
-// seen (docs/mcp-enclave.md §19.22).
-func (m *MCPConnections) ListFor(ctx context.Context, tenant, viewer uuid.UUID) ([]MCPConnection, error) {
+// seen (docs/mcp-enclave.md §19.22). With all (an owner or an admin asking)
+// it is every row; otherwise only those viewer consented to, in the same
+// order: a member sees a connection, its renewals and its activity only as
+// its consenter (spec 14.2).
+func (m *MCPConnections) ListFor(ctx context.Context, tenant, viewer uuid.UUID, all bool) ([]MCPConnection, error) {
 	out := []MCPConnection{}
 	// Neither mcp_connections nor api_keys carries a row-level policy, so the
 	// WHERE is the whole of their isolation, as it is for api_keys. The
@@ -509,14 +531,15 @@ func (m *MCPConnections) ListFor(ctx context.Context, tenant, viewer uuid.UUID) 
 			       (SELECT count(*) FROM mcp_send_chats s WHERE s.connection_id = c.id AND s.removed_at IS NULL),
 			       c.client_kind, coalesce(c.client_id, ''), coalesce(c.client_host, ''), c.client_local,
 			       coalesce(c.trust, ''), coalesce(c.claimed_name, ''), coalesce(c.history_days, 0), c.first_used_at,
-			       coalesce(u.email, ''),
+			       coalesce(u.email, h.email, ''),
 			       EXISTS(SELECT 1 FROM mcp_connection_seen v WHERE v.connection_id = c.id AND v.user_id = $2),
 			       (SELECT coalesce(json_agg(json_build_object('code', n.event, 'at', n.last_at) ORDER BY n.event), '[]')
 			          FROM mcp_connection_notices n WHERE n.connection_id = c.id AND n.event <> 'activated')
 			  FROM mcp_connections c JOIN api_keys k ON k.id = c.api_key_id
-			  LEFT JOIN users u ON u.id = c.created_by
-			 WHERE c.tenant_id = $1 AND c.kind <> 'ai'
-			 ORDER BY c.created_at DESC, c.id DESC`, tenant, viewer)
+			  LEFT JOIN users u ON u.id = c.created_by AND `+memberSQL("c.tenant_id", "c.created_by")+`
+			  LEFT JOIN workspace_member_history h ON h.tenant_id = c.tenant_id AND h.user_id = c.created_by
+			 WHERE c.tenant_id = $1 AND c.kind <> 'ai' AND ($3 OR c.created_by = $2)
+			 ORDER BY c.created_at DESC, c.id DESC`, tenant, viewer, all)
 		if err != nil {
 			return err
 		}

@@ -9,6 +9,7 @@ import (
 
 	"whatserver2/internal/relink"
 	"whatserver2/internal/store"
+	"whatserver2/internal/wa"
 )
 
 // handleRelink is the pair frame's relink branch: a logged-out number
@@ -74,7 +75,7 @@ func (s *session) handleRelink(ctx context.Context, f Frame, req PairRequest) {
 	if s.relinkRefused(f.ReqID, err) {
 		return
 	}
-	sess, err := svc.Start(ctx, target, relink.Actor{Kind: "person", ID: who.userID})
+	sess, err := svc.Start(ctx, target, relink.Actor{Kind: "person", ID: who.userID}, nil)
 	if s.relinkRefused(f.ReqID, err) {
 		return
 	}
@@ -100,6 +101,57 @@ func (s *session) handleRelink(ctx context.Context, f Frame, req PairRequest) {
 	s.reply(TypePairSuccess, f.ReqID, PairResult{DeviceID: id})
 }
 
+// relinkLook is the detail's relink of a logged-out number, for a person who
+// may link it again: an owner or an admin. Nil for anyone else, for a number
+// that is not logged out, and when this server cannot say. It only reads
+// (relink.Service.Look).
+func (s *session) relinkLook(ctx context.Context, tenant, device uuid.UUID, status wa.Status) *RelinkLook {
+	svc := s.srv.cfg.Relink
+	if svc == nil || status != wa.StatusLoggedOut || !s.actor().admin() {
+		return nil
+	}
+	r, err := svc.Look(ctx, tenant, device)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return nil
+	case err != nil:
+		s.log.Warn("could not tell whether a number may be linked again", "device", device, "error", err)
+		return nil
+	case r == nil:
+		return &RelinkLook{}
+	case r.Code == relink.CodeStateChanged:
+		// Linked again since the detail read its row.
+		return nil
+	}
+	return &RelinkLook{Code: r.Code, RetryAfter: retrySeconds(r)}
+}
+
+// relinkBack is relinkLook of a deleted number: what a relink would answer
+// once the number is back, had WhatsApp logged it out. Nil for a number that
+// is never linked again (banned) or never comes back (its purge began), and
+// when this server cannot say. Only for the owner who may see the number.
+func (s *session) relinkBack(ctx context.Context, tenant, device uuid.UUID, purgeStarted bool, n store.RelinkFacts, back store.RecoveryState) *RelinkLook {
+	svc := s.srv.cfg.Relink
+	if svc == nil || purgeStarted || back.Status == wa.StatusBanned {
+		return nil
+	}
+	r, err := svc.LookBack(ctx, tenant, device, n, back.Place == store.PlaceWaiting)
+	switch {
+	case err != nil:
+		s.log.Warn("could not tell whether a deleted number may be linked again", "device", device, "error", err)
+		return nil
+	case r == nil:
+		return &RelinkLook{}
+	}
+	return &RelinkLook{Code: r.Code}
+}
+
+// retrySeconds is a refusal's wait on the wire, in whole seconds rounded up;
+// 0 for none.
+func retrySeconds(r *relink.Refusal) int {
+	return int(math.Ceil(r.RetryAfter.Seconds()))
+}
+
 // relinkRefused answers a relink's error, if there is one, and reports
 // whether it did. A refusal goes with its code and fixed message; nothing
 // of the account, the JIDs or the QR ever reaches the frame.
@@ -111,9 +163,7 @@ func (s *session) relinkRefused(reqID string, err error) bool {
 	switch {
 	case errors.As(err, &r):
 		e := Error{Code: r.Code, Message: r.Message}
-		if r.RetryAfter > 0 {
-			e.RetryAfter = int(math.Ceil(r.RetryAfter.Seconds()))
-		}
+		e.RetryAfter = retrySeconds(r)
 		s.reply(TypeError, reqID, e)
 	case errors.Is(err, store.ErrNotFound):
 		s.replyError(reqID, ErrCodeNotFound, "no such device")

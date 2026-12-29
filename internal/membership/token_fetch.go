@@ -39,7 +39,7 @@ func (m *Members) FetchToken(ctx context.Context, tenant, token uuid.UUID) error
 		return ErrTokenNotFound
 	}
 	deadline := time.Now().Add(m.bound())
-	if err := m.budget().take(ctx, deadline, tenant); err != nil {
+	if _, err := m.budget().take(ctx, deadline, tenant); err != nil {
 		return err
 	}
 	call, cancel := context.WithDeadline(ctx, deadline)

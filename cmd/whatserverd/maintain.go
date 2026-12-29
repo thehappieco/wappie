@@ -120,6 +120,14 @@ func (a *app) maintainOnce(ctx context.Context, grace time.Duration, objects obj
 	} else if rows > 0 {
 		a.log.Info("command ledger trimmed", "rows", rows)
 	}
+	// A usage report kept goes past its 8 hours (store.UsageKeep) here too,
+	// whatever the modes: with the reports switched off, or none sent any
+	// more, nothing else deletes the last ones (decision 0068's ceiling).
+	if rows, err := store.NewContract(a.pools.API).TrimUsageReports(ctx); err != nil {
+		a.log.Warn("usage report trim failed", "error", err)
+	} else if rows > 0 {
+		a.log.Info("usage reports trimmed", "rows", rows)
+	}
 	// A pause notice whose resume lost its mark is marked once its number
 	// has been unpaused a minute (DS17), so the person's document and
 	// Wappie's own page say it resumed.
@@ -139,6 +147,9 @@ func (a *app) maintainOnce(ctx context.Context, grace time.Duration, objects obj
 	} else if keys > 0 {
 		a.log.Info("api keys expired", "keys", keys)
 	}
+	// Before the ended keys go: a kept account is found through its old
+	// token's revoked key.
+	a.removeKeptLegacyAccounts(ctx)
 	a.retainAPIKeys(ctx, time.Now())
 	if a.cfg.MCP.Enabled {
 		a.maintainMCP(ctx)
@@ -244,6 +255,26 @@ func (a *app) retainTokens(ctx context.Context, now time.Time) {
 	// restore needs it. Never their text.
 	if did.unreadable > 0 {
 		a.log.Error("token stop record has unreadable lines", "path", path, "lines", did.unreadable)
+	}
+}
+
+// removeKeptLegacyAccounts removes the standing accounts of revoked old
+// local MCP tokens once nothing needs them (the platform's P8): one that
+// mcp.legacy_token_revoke kept, because a person did not yet hold its key
+// on every number or another live key acted as it, goes in the first pass
+// after that changes. With or without the connector: the old tokens are the
+// local setup's. The sockets on this process check their access again
+// after one goes.
+func (a *app) removeKeptLegacyAccounts(ctx context.Context) {
+	accounts, err := store.RemoveKeptLegacyAccounts(ctx, a.pools.API)
+	if err != nil {
+		a.log.Warn("kept legacy mcp accounts were not all removed", "error", err, "removed", accounts)
+	}
+	if accounts > 0 {
+		a.log.Info("kept legacy mcp accounts removed", "accounts", accounts)
+		if a.ws != nil {
+			a.ws.RevalidateAccess()
+		}
 	}
 }
 
@@ -400,7 +431,7 @@ func (a *app) purgeDeletedNumbers(ctx context.Context, tenants []uuid.UUID, dele
 	if a.cfg.Deletion.PurgeHold {
 		due := 0
 		for _, tenant := range tenants {
-			if _, n, err := devices.DueDeletions(ctx, tenant, 1); err == nil {
+			if _, n, _, err := devices.DueDeletions(ctx, tenant, 1); err == nil {
 				due += n
 			}
 		}
@@ -417,7 +448,7 @@ func (a *app) purgeDeletedNumbers(ctx context.Context, tenants []uuid.UUID, dele
 			unreached = append(unreached, tenant)
 			continue
 		}
-		due, _, err := devices.DueDeletions(purgeCtx, tenant, purgePerPass)
+		due, _, waiting, err := devices.DueDeletions(purgeCtx, tenant, purgePerPass)
 		if err != nil {
 			if purgeCtx.Err() != nil {
 				unreached = append(unreached, tenant)
@@ -425,6 +456,9 @@ func (a *app) purgeDeletedNumbers(ctx context.Context, tenants []uuid.UUID, dele
 				a.log.Warn("could not list the deleted numbers due for their purge", "tenant", tenant, "error", err)
 			}
 			continue
+		}
+		if waiting > 0 {
+			a.log.Info("deleted numbers past their date wait for the closing of their account", "tenant", tenant, "numbers", waiting)
 		}
 		for _, d := range due {
 			if d.DueFor > overdueAfter {
@@ -438,6 +472,8 @@ func (a *app) purgeDeletedNumbers(ctx context.Context, tenants []uuid.UUID, dele
 			switch {
 			case errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrNotDue):
 				// Purged by another process, or recovered, meanwhile.
+			case errors.Is(err, store.ErrClosingWaits) || errors.Is(err, store.ErrLogoutWaits):
+				a.log.Info("a deleted number's purge waits", "tenant", tenant, "device", d.DeviceID, "batches", res.Batches, "error", err)
 			case err != nil && purgeCtx.Err() != nil:
 				a.log.Info("a purge goes on at the next pass", "tenant", tenant, "device", d.DeviceID, "batches", res.Batches)
 			case err != nil:
@@ -455,7 +491,7 @@ func (a *app) purgeDeletedNumbers(ctx context.Context, tenants []uuid.UUID, dele
 	}
 	var left []string
 	for _, tenant := range unreached {
-		_, n, err := devices.DueDeletions(ctx, tenant, 1)
+		_, n, _, err := devices.DueDeletions(ctx, tenant, 1)
 		switch {
 		case err != nil:
 			left = append(left, tenant.String()+":unknown")
@@ -490,7 +526,8 @@ func (a *app) purged(ctx context.Context, tenant, device uuid.UUID, res store.Pu
 }
 
 // deletionHousekeeping exports each workspace's new events to the ledger,
-// then forgets the event rows and notices whose time is over.
+// then forgets the event rows, the notices and the former members' addresses
+// whose time is over.
 func (a *app) deletionHousekeeping(ctx context.Context, tenants []uuid.UUID) {
 	for _, tenant := range tenants {
 		a.exportLedger(ctx, tenant)
@@ -501,6 +538,9 @@ func (a *app) deletionHousekeeping(ctx context.Context, tenants []uuid.UUID) {
 		}
 		if counts.Events+counts.Notices > 0 {
 			a.log.Info("deleted-number housekeeping", "tenant", tenant, "events", counts.Events, "notices", counts.Notices)
+		}
+		if counts.FormerMembers > 0 {
+			a.log.Info("former members' addresses deleted", "tenant", tenant, "addresses", counts.FormerMembers)
 		}
 		if counts.Unledgered > 0 {
 			a.log.Error("event rows 30 days old are still not in the deletion ledger; they stay until it takes them",

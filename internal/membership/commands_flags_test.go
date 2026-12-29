@@ -159,7 +159,7 @@ func TestFlagsRaiseTargetNotActive(t *testing.T) {
 	ctx := context.Background()
 	logs := &membershiptest.Logs{}
 	on := w.executorOf(t, store.SettingsOn, logs)
-	w.members.Enforce = true
+	w.enforceApplied(t)
 	asked := w.asked()
 	w.staleBy(ctx, t, w.memberSub, "2 hours")
 	w.fake.SetDown(true)
@@ -204,8 +204,9 @@ func TestFlagsRaiseTargetNotActive(t *testing.T) {
 	if p := w.stored(t, w.team, w.device, w.member); p.Send {
 		t.Fatalf("a refused raise wrote: %+v", p)
 	}
-	// The platform back: it runs.
+	// The platform back: it runs, once the refusal is no longer repeated.
 	w.fake.SetDown(false)
+	w.later(staleRetry)
 	w.judge(t, "an active target, confirmed", on, r, "")
 	if p := w.stored(t, w.team, w.device, w.member); !p.Read || !p.Send || p.Manage {
 		t.Fatalf("after the raise: %+v", p)
@@ -223,7 +224,7 @@ func TestFlagsFreshness(t *testing.T) {
 	w := newFlagsWorld(t)
 	ctx := context.Background()
 	on := w.executorOf(t, store.SettingsOn, &membershiptest.Logs{})
-	w.members.Enforce = true
+	w.enforceApplied(t)
 	home := w.number(t, w.home, "Casa", 77, w.owner)
 	// A member who neither reads nor holds the key.
 	other, otherSub, _ := w.heldAtHome(t)
@@ -442,8 +443,8 @@ func TestFlagsVectorsRun(t *testing.T) {
 }
 
 // TestAcceptsFlags: in on, numbers lists the three flags kinds beside
-// 12a's five, each a kit v0.10.1 Wappie kind of the numbers section; in
-// read, none.
+// 12a's five and item.relink, each a Wappie kind of the kit's numbers
+// section; in read, none.
 func TestAcceptsFlags(t *testing.T) {
 	got := accepts(store.SettingsOn, kc.SectionNumbers)
 	for _, kind := range []string{kc.OpItemFlagsRaise, kc.OpItemFlagsDrop, kc.OpItemAccessRemove} {
@@ -456,7 +457,7 @@ func TestAcceptsFlags(t *testing.T) {
 			t.Errorf("%s is not a numbers kind of the kit: %+v", kind, k)
 		}
 	}
-	if len(got) != 8 {
+	if len(got) != 9 {
 		t.Errorf("on lists %d kinds: %v", len(got), got)
 	}
 	if r := accepts(store.SettingsRead, kc.SectionNumbers); r == nil || len(r) != 0 {

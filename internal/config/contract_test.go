@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -100,6 +101,32 @@ func TestContractRefusals(t *testing.T) {
 				t.Fatal("LoadContract accepted what Load refuses")
 			}
 		})
+	}
+}
+
+// The mode the installation was last left at: optional, one of the three,
+// checked with or without a contract, and only a mode below it is lower.
+func TestContractExpectedMode(t *testing.T) {
+	below := map[string][]string{"": nil, "off": nil, "observe": {"off"}, "enforce": {"off", "observe"}}
+	for expected, lower := range below {
+		minimalEnv(t)
+		t.Setenv("WS_CONTRACT_EXPECTED_MODE", " "+expected+" ")
+		cfg, err := Load()
+		if err != nil || cfg.Contract.ExpectedMode != expected {
+			t.Fatalf("%q: %q %v", expected, cfg.Contract.ExpectedMode, err)
+		}
+		for _, mode := range []string{"off", "observe", "enforce", "unknown", ""} {
+			if got := cfg.Contract.ModeBelow(mode); got != slices.Contains(lower, mode) {
+				t.Errorf("expected %q, at %q: lower is %v", expected, mode, got)
+			}
+		}
+	}
+	for _, set := range []func(*testing.T){minimalEnv, prodContract} {
+		set(t)
+		t.Setenv("WS_CONTRACT_EXPECTED_MODE", "Enforce")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WS_CONTRACT_EXPECTED_MODE must be off, observe or enforce") {
+			t.Fatalf("an unknown mode: %v", err)
+		}
 	}
 }
 
@@ -237,5 +264,24 @@ func TestTokenSwitchesAreCheckedWithTheConnectorOff(t *testing.T) {
 	cfg, err := Load()
 	if err != nil || len(cfg.MCP.DenyTenants) != 1 || !cfg.MCP.WorkspaceDefault {
 		t.Fatalf("a good deny list and default: %v %+v", err, cfg.MCP.DenyTenants)
+	}
+}
+
+// WS_TRIAL_KEY_RETIRED lists sha256 sums, by commas or spaces; anything
+// else is refused, naming the setting, never its value.
+func TestTrialKeyRetired(t *testing.T) {
+	minimalEnv(t)
+	a, b := strings.Repeat("ab", 32), strings.Repeat("0F", 32)
+	t.Setenv("WS_TRIAL_KEY_RETIRED", a+", "+b)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Contract.TrialKeyRetiredSums(); len(got) != 2 || got[0] != a || got[1] != strings.ToLower(b) {
+		t.Fatalf("the sums: %v", got)
+	}
+	t.Setenv("WS_TRIAL_KEY_RETIRED", "not-a-sum")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WS_TRIAL_KEY_RETIRED") || strings.Contains(err.Error(), "not-a-sum") {
+		t.Fatalf("a bad sum: %v", err)
 	}
 }

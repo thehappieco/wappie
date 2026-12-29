@@ -67,10 +67,7 @@ func TestMigration0045DownStep(t *testing.T) {
 		t.Fatalf("the result was not counted: %d, before %d %v", with.ArchiveBytes, before.ArchiveBytes, err)
 	}
 
-	// 0053 (the tokens), 0052 (the settings) and 0051 (the contract) come
-	// down first, then 0050 (deleted numbers), 0049 (the end of the
-	// sign-in's rollback window, its ledger row only), 0048 (platform
-	// sign-in) and 0047 (fewer steps).
+	// Every later migration comes down first, the newest first.
 	downAbove(t, f.pool, 44)
 	var version int
 	if err := f.pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 44 {

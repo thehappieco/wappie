@@ -295,7 +295,7 @@ func TestContractSetMode(t *testing.T) {
 	if _, err := listen.Exec(ctx, "LISTEN "+store.ContractModeChannel); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.SetMode(ctx, "enforce"); !errors.Is(err, store.ErrContractMode) {
+	if _, err := c.SetMode(ctx, "sideways"); !errors.Is(err, store.ErrContractMode) {
 		t.Fatalf("an unknown mode: %v", err)
 	}
 	if ch, err := c.SetMode(ctx, store.ContractOff); err != nil || ch.Changed {

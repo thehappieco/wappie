@@ -16,11 +16,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"net/http"
 	"testing"
 	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -82,6 +84,12 @@ var (
 	_ func(*whatsmeow.Client, context.Context, types.JID, types.JID) = (*whatsmeow.Client).StoreLIDPNMapping
 
 	_ func(context.Context, string, string, waLog.Logger) (*sqlstore.Container, error) = sqlstore.New
+
+	// The answer to a 405 (Versions): the web client's version, and the
+	// global that every handshake advertises.
+	_ func(context.Context, *http.Client) (*store.WAVersionContainer, error) = whatsmeow.GetLatestVersion
+	_ func() store.WAVersionContainer                                        = store.GetWAVersion
+	_ func(store.WAVersionContainer)                                         = store.SetWAVersion
 )
 
 // TestEditWindow pins the 20-minute limit. The API rejects an edit past this

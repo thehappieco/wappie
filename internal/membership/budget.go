@@ -83,9 +83,9 @@ func (b *bucket) reserve(now time.Time, perSecond, burst float64) time.Duration 
 }
 
 // take spends one of the process's tokens and one of tenant's, waiting for
-// them until deadline; errThrottled, with nothing spent, when they would
-// not come by then.
-func (c *callBudget) take(ctx context.Context, deadline time.Time, tenant uuid.UUID) error {
+// them until deadline, and says whether it waited; errThrottled, with
+// nothing spent, when they would not come by then.
+func (c *callBudget) take(ctx context.Context, deadline time.Time, tenant uuid.UUID) (waited bool, err error) {
 	c.mu.Lock()
 	now := c.now()
 	c.sweep(now)
@@ -99,19 +99,19 @@ func (c *callBudget) take(ctx context.Context, deadline time.Time, tenant uuid.U
 		t.tokens++
 		c.all.tokens++
 		c.mu.Unlock()
-		return errThrottled
+		return false, errThrottled
 	}
 	c.mu.Unlock()
 	if wait <= 0 {
-		return nil
+		return false, nil
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		return nil
+		return true, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return true, ctx.Err()
 	}
 }
 

@@ -260,18 +260,26 @@ func TestNumbersCanLink(t *testing.T) {
 	}
 }
 
-// TestWorkspaceClockWriters: the workspace's one clock is written in three
+// TestWorkspaceClockWriters: the workspace's one clock is written in four
 // places, each its transaction's first statement under the record's lock
 // (the plan's 3.5, DS3): snapshot_seq by the sender's snapshot read
 // (Contract.SnapshotNumbered), sections_seq by the numbers read
-// (Contract.NumbersOf) and by every act (actSeqTx). A document numbered
+// (Contract.NumbersOf), by Wappie Cloud's installations measurement
+// (Contract.MeasureCloudSection, R7) and by every act (actSeqTx). A document numbered
 // anywhere else, after it was measured, could miss an act that committed
 // in between (the platform's check of fcffb55, finding 3), so no code
 // does: tests number one so with SnapshotSeqForTest, and test files are
 // not scanned.
 func TestWorkspaceClockWriters(t *testing.T) {
 	set := regexp.MustCompile(`(?i)(\bSET\s+|,\s*)(\w+\.)?(snapshot_seq|sections_seq)\s*=`)
-	want := map[string]string{"Contract.SnapshotNumbered": "snapshot_seq", "Contract.NumbersOf": "sections_seq", "actSeqTx": "sections_seq"}
+	want := map[string]string{"Contract.SnapshotNumbered": "snapshot_seq", "Contract.NumbersOf": "sections_seq", "actSeqTx": "sections_seq",
+		// Wappie Cloud's measurement of the installations section (R7),
+		// NumbersOf's pattern.
+		"Contract.MeasureCloudSection": "sections_seq",
+		// The integrations section's measure (R4), NumbersOf's pattern.
+		"Contract.IntegrationsOf": "sections_seq",
+		// The mcp section's measure (R5), NumbersOf's pattern.
+		"Contract.MCPOf": "sections_seq"}
 	got := map[string]string{}
 	for _, root := range []string{"../../cmd", "../../internal"} {
 		files, err := goFiles(root)
@@ -543,7 +551,7 @@ func TestSectionsDirty(t *testing.T) {
 	}
 	for i, soon := range []bool{true, true, false, false} {
 		var n int
-		if err := w.pool.QueryRow(ctx, `SELECT count(*) FROM contract_sections WHERE workspace_id = $1
+		if err := w.pool.QueryRow(ctx, `SELECT count(*) FROM contract_sections WHERE workspace_id = $1 AND section = 'numbers'
 			AND due_at <= clock_timestamp() + interval '2 seconds'`, ws[i]).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
@@ -574,8 +582,10 @@ func TestSectionsRecovered(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Two workspaces' three sections each (0056: integrations, mcp,
+	// numbers).
 	n, err := c.SectionsRecovered(ctx)
-	if err != nil || n != 2 {
+	if err != nil || n != 6 {
 		t.Fatalf("recovered %d %v", n, err)
 	}
 	for i, want := range []struct {
@@ -588,7 +598,7 @@ func TestSectionsRecovered(t *testing.T) {
 		var class string
 		var notFound, parked *time.Time
 		if err := w.pool.QueryRow(ctx, `SELECT due_at <= clock_timestamp(), tries, coalesce(error, ''), not_found_since, parked_at
-			FROM contract_sections WHERE workspace_id = $1`, ws[i]).Scan(&due, &tries, &class, &notFound, &parked); err != nil {
+			FROM contract_sections WHERE workspace_id = $1 AND section = 'numbers'`, ws[i]).Scan(&due, &tries, &class, &notFound, &parked); err != nil {
 			t.Fatal(err)
 		}
 		if due != want.due || tries != want.tries || class != want.error {
@@ -613,7 +623,8 @@ func TestNextSectionSkipsUnknown(t *testing.T) {
 	c := store.NewContract(w.pool)
 	w.recordLocal(t, c)
 	if _, err := w.pool.Exec(ctx, `INSERT INTO contract_sections (workspace_id, section, due_at)
-		VALUES ($1, 'mcp', clock_timestamp() - interval '1 hour')`, w.tenant); err != nil {
+		VALUES ($1, 'mcp', clock_timestamp() - interval '1 hour')
+		ON CONFLICT (workspace_id, section) DO UPDATE SET due_at = excluded.due_at`, w.tenant); err != nil {
 		t.Fatal(err)
 	}
 	numbers := []string{store.SectionNumbers}

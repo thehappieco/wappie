@@ -135,6 +135,8 @@ func (s *session) handleDeviceInfo(ctx context.Context, f Frame) {
 		}
 	}
 
+	detail.Relink = s.relinkLook(ctx, tenantUUID, deviceUUID, dev.Status)
+
 	// Counters for this one device, from the same query the list uses. Cheaper
 	// paths exist; none of them are worth a second definition of "how many
 	// messages does this device have" that could drift from the first.
@@ -173,7 +175,7 @@ func (s *session) handleAPIKeysList(ctx context.Context, f Frame) {
 func apiKeyInfo(k store.APIKeyInfo) APIKeyInfo {
 	info := APIKeyInfo{
 		Prefix: k.Prefix, Name: k.Name, Scope: string(k.Scope), ActsAs: k.ActsAs, Origin: k.Origin,
-		CreatedBy: k.CreatedBy, CreatedAt: k.CreatedAt,
+		CreatedBy: k.CreatedBy, CreatedByFormer: k.CreatedByFormer, CreatedAt: k.CreatedAt,
 		DevicesRestricted: k.DevicesRestricted, DeviceIDs: append([]string{}, k.DeviceIDs...),
 	}
 	if k.ActsAsID != nil {
@@ -311,13 +313,22 @@ func (s *session) handleAPIKeyCreate(ctx context.Context, f Frame) {
 	if !s.widening(ctx, f.ReqID, TypeKeyCreate, person(who, membership.IfStale)) {
 		return
 	}
-	author := who.userID
-	key, err := s.srv.cfg.Keys.IssueAsked(ctx, tenant, name, scope, &author, actsAs, deviceIDs, expiresAt)
+	key, err := s.srv.cfg.Keys.IssueInSession(ctx, tenant, name, scope, who.userID, who.sessionID, actsAs, deviceIDs, expiresAt)
 	if errors.Is(err, store.ErrTokensAreThePlatforms) {
 		// Tokens on, or the keys retired (the plan's 7.3): only an MCP
 		// setup's key. The general credential is the platform's token.
 		s.replyError(f.ReqID, ErrCodeTokensAreThePlatforms, "API tokens are made in The Happie Co's console here; "+
 			"Wappie issues only an MCP setup's key")
+		return
+	}
+	if errors.Is(err, store.ErrNoSession) {
+		// Ended since the frame was let in, perhaps by the hook just above.
+		// The writer closes an ended session's socket instead of replying.
+		s.replyError(f.ReqID, ErrCodeUnauthorized, "that session has expired")
+		return
+	}
+	if errors.Is(err, store.ErrServiceKept) {
+		s.replyError(f.ReqID, ErrCodeConflict, serviceKept)
 		return
 	}
 	if errors.Is(err, store.ErrInvalidKeyDevices) {
@@ -338,8 +349,6 @@ func (s *session) handleAPIKeyCreate(ctx context.Context, f Frame) {
 		return
 	}
 	prefix, _, _ := strings.Cut(key, ".")
-	s.log.Info("api key issued", "prefix", prefix, "name", name, "scope", scope,
-		"acts_as", actsAsName, "by", who.email)
 
 	// Looked up rather than assembled, so the timestamps a client shows are the
 	// ones the database recorded.
@@ -348,6 +357,8 @@ func (s *session) handleAPIKeyCreate(ctx context.Context, f Frame) {
 	if actsAs != nil {
 		info.ActsAsID = actsAs.String()
 	}
+	// Neither name: a customer typed both, and the prefix and the id say which.
+	s.log.Info("api key issued", "prefix", prefix, "scope", scope, "acts_as", info.ActsAsID, "by", who.email)
 	for _, id := range deviceIDs {
 		info.DeviceIDs = append(info.DeviceIDs, id.String())
 	}
@@ -500,6 +511,10 @@ func (s *session) handleGrantAdd(ctx context.Context, f Frame) {
 			s.replyError(f.ReqID, ErrCodeNotFound, "this number is no longer in this workspace")
 			return
 		}
+		if errors.Is(err, store.ErrServiceKept) {
+			s.replyError(f.ReqID, ErrCodeConflict, serviceKept)
+			return
+		}
 		if errors.Is(err, store.ErrConnectionAccountGrant) {
 			// An assistant connection's own account: only what it was
 			// consented to (DS48).
@@ -515,6 +530,10 @@ func (s *session) handleGrantAdd(ctx context.Context, f Frame) {
 		"device", dev.ID, "to", req.UserID, "by", who.email, "epoch", epoch)
 	s.replyReaders(ctx, f.ReqID, tenantUUID, deviceUUID, dev.ID)
 }
+
+// serviceKept answers a new key, a grant or a revoke for a service account
+// kept only for its keys, which the server's operator alone ends.
+const serviceKept = "this service account is kept only for the keys of its numbers; ask the server's operator to end it"
 
 // archiveKeyChanged is grant.add's conflict for a grant sealed with a key
 // the number no longer has.
@@ -557,6 +576,10 @@ func (s *session) handleGrantRevoke(ctx context.Context, f Frame) {
 	if err != nil {
 		if errors.Is(err, store.ErrLastDeviceReader) {
 			s.replyError(f.ReqID, ErrCodeLastDeviceReader, "give another active member read access to this number before removing its last reader")
+			return
+		}
+		if errors.Is(err, store.ErrServiceKept) {
+			s.replyError(f.ReqID, ErrCodeConflict, serviceKept)
 			return
 		}
 		// The role read again under the workspace's lock (DS48): an admin
@@ -800,8 +823,12 @@ func (s *session) running(deviceID string) bool {
 	return ok
 }
 
-// Cancel a pending pairing even when another browser initiated it.
+// Cancel a pending pairing even when another browser initiated it, and a
+// console relink of the number (item.relink), which ends state_changed.
 func (s *Server) cancelDevicePairing(tenant, device string) {
+	if id, err := uuid.Parse(device); err == nil {
+		s.cfg.Relinks.Cancel(id)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for sess := range s.sessions {

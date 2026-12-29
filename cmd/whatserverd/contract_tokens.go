@@ -35,10 +35,10 @@ const (
 	checkTokenPublished = time.Hour
 	// checkTokenHeld: token auth held (caught_up_at unset) since the switch.
 	checkTokenHeld = 5 * time.Minute
-	// checkAcks and checkUsage: the acknowledgement's and the usage
+	// checkTokenAcks and checkTokenUsage: the acknowledgement's and the usage
 	// report's failing runs.
-	checkAcks  = 5 * time.Minute
-	checkUsage = 15 * time.Minute
+	checkTokenAcks  = 5 * time.Minute
+	checkTokenUsage = 15 * time.Minute
 	// checkTokenCommit: how far back a page that took over a second to
 	// commit is told.
 	checkTokenCommit = time.Hour
@@ -223,10 +223,10 @@ func tokenFindings(now time.Time, contractOn bool, ts store.TokenStatus) []strin
 		out = append(out, fmt.Sprintf("token auth holds: no token page with more false has committed since the token mode's switch at %s",
 			stamp(ts.ModeChangedAt)))
 	}
-	if ts.AckErrorAt != nil && older(since(ts.AckErrorAt), checkAcks) {
+	if ts.AckErrorAt != nil && older(since(ts.AckErrorAt), checkTokenAcks) {
 		out = append(out, fmt.Sprintf("the token acknowledgement has failed since %s (%s)", stamp(*ts.AckErrorAt), ts.AckError))
 	}
-	if ts.UsageErrorAt != nil && older(since(ts.UsageErrorAt), checkUsage) {
+	if ts.UsageErrorAt != nil && older(since(ts.UsageErrorAt), checkTokenUsage) {
 		out = append(out, fmt.Sprintf("the token usage report has failed since %s (%s)", stamp(*ts.UsageErrorAt), ts.UsageError))
 	}
 	if ts.Unlisted > 0 {

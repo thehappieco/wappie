@@ -574,12 +574,15 @@ type ContractCommand struct {
 	Again    bool
 	RunTries int
 	RunError string
+	// ClaimedBy is the side that answered a wappie-cloud row (0055): ""
+	// while it is open, as every claim is written with its answer.
+	ClaimedBy string
 }
 
 const commandColumns = `c.id, c.take_seq, c.generation, c.cseq, c.producer, c.workspace_id, c.wseq, coalesce(c.kind, ''),
 	coalesce(c.section, ''), c.actor, coalesce(c.actor_role, ''), c.target, c.params, c.based_on_seq, c.based_on_docs,
 	c.issued_at, c.first_issued_at, c.expires_at, c.retry_of, c.confirm, c.body, c.signed_at, c.taken_at, c.again,
-	c.run_tries, coalesce(c.run_error, '')`
+	c.run_tries, coalesce(c.run_error, ''), coalesce(c.claimed_by, '')`
 
 func scanCommand(row pgx.Row) (ContractCommand, error) {
 	var cmd ContractCommand
@@ -589,7 +592,7 @@ func scanCommand(row pgx.Row) (ContractCommand, error) {
 	err := row.Scan(&cmd.ID, &cmd.TakeSeq, &cmd.Generation, &cmd.Cseq, &cmd.Producer, &cmd.Workspace, &cmd.WSeq, &cmd.Kind,
 		&cmd.Section, &actor, &cmd.ActorRole, &target, &cmd.Params, &cmd.BasedOnSeq, &docs,
 		&issued, &firstIssued, &cmd.ExpiresAt, &cmd.RetryOf, &cmd.Confirm, &cmd.Body, &cmd.SignedAt, &cmd.TakenAt, &cmd.Again,
-		&cmd.RunTries, &cmd.RunError)
+		&cmd.RunTries, &cmd.RunError, &cmd.ClaimedBy)
 	if actor != nil {
 		cmd.Actor = *actor
 	}
@@ -603,6 +606,24 @@ func scanCommand(row pgx.Row) (ContractCommand, error) {
 	return cmd, err
 }
 
+// BasedOnDocs reads a row's based_on.docs: the document versions, by sub,
+// the console drew the command from.
+func BasedOnDocs(raw json.RawMessage) (map[uuid.UUID]int64, error) {
+	var docs map[string]int64
+	if err := json.Unmarshal(raw, &docs); err != nil {
+		return nil, err
+	}
+	out := make(map[uuid.UUID]int64, len(docs))
+	for s, v := range docs {
+		sub, err := uuid.Parse(s)
+		if err != nil {
+			return nil, err
+		}
+		out[sub] = v
+	}
+	return out, nil
+}
+
 // openCommandSQL is a row the executor may run now: no result, within its
 // 30 days, not waiting out a retry, and with no earlier open row of its
 // workspace and producer (for a person's kind, of its actor), in take
@@ -613,11 +634,19 @@ const openCommandSQL = `c.outcome IS NULL AND c.` + commandLive + `
 	  AND e.` + commandLive + ` AND e.producer = c.producer
 	  AND (e.workspace_id = c.workspace_id OR (c.workspace_id IS NULL AND e.workspace_id IS NULL AND e.actor = c.actor)))`
 
+// leaderCommandSQL is a row the leader's executor answers (R7): every
+// Wappie row; a wappie-cloud row only while Wappie Cloud is stale or off,
+// never claimed, and never one delivered again, which waits for Cloud
+// (README 14.2: a retry to a tightening would lose it). So the leader
+// never spins on a row it must not answer, and a Cloud row it skips holds
+// no Wappie row back (openCommandSQL's order is per producer).
+const leaderCommandSQL = `(c.producer = 'wappie' OR (c.claimed_by IS NULL AND NOT c.again AND NOT ` + cloudFreshSQL + `))`
+
 // NextCommand reads the first row the executor may run now, in take order;
 // false when none is.
 func (c *Contract) NextCommand(ctx context.Context) (ContractCommand, bool, error) {
 	cmd, err := scanCommand(c.pool.QueryRow(ctx, `SELECT `+commandColumns+` FROM contract_commands c
-		WHERE `+openCommandSQL+` AND (c.run_after IS NULL OR c.run_after <= clock_timestamp())
+		WHERE `+openCommandSQL+` AND `+leaderCommandSQL+` AND (c.run_after IS NULL OR c.run_after <= clock_timestamp())
 		ORDER BY c.take_seq LIMIT 1`))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ContractCommand{}, false, nil
@@ -630,7 +659,7 @@ func (c *Contract) NextCommand(ctx context.Context) (ContractCommand, bool, erro
 func (c *Contract) NextCommandAt(ctx context.Context) (at, now time.Time, ok bool, err error) {
 	var next *time.Time
 	err = c.pool.QueryRow(ctx, `SELECT min(c.run_after), clock_timestamp() FROM contract_commands c
-		WHERE `+openCommandSQL+` AND c.run_after > clock_timestamp()`).Scan(&next, &now)
+		WHERE `+openCommandSQL+` AND `+leaderCommandSQL+` AND c.run_after > clock_timestamp()`).Scan(&next, &now)
 	if err != nil || next == nil {
 		return time.Time{}, now, false, err
 	}
@@ -749,12 +778,32 @@ func (c *Contract) UndeliveredResults(ctx context.Context, limit int) ([]Contrac
 
 // ContractResultOutcome is what became of one result posted: the
 // platform's answer (Answer: accepted, duplicate or rejected with Code),
-// or, with Failed, the class of a post that got no answer for it.
+// or, with Failed, the class of a post that got no answer for it. ResultAt
+// is the result's time as UndeliveredResults read it (ContractResult.At):
+// the answer settles that result only, never a later one that replaced it
+// meanwhile (an item.relink's final result after its in_progress). Zero
+// settles the row's result whatever its time.
 type ContractResultOutcome struct {
-	ID     uuid.UUID
-	Answer string
-	Code   string
-	Failed string
+	ID       uuid.UUID
+	Answer   string
+	Code     string
+	Failed   string
+	ResultAt time.Time
+}
+
+// ContractResultRef names one result: its command and its time as read.
+type ContractResultRef struct {
+	ID uuid.UUID
+	At time.Time
+}
+
+// resultAtOrAny is a result's time for the settle's compare-and-set: nil
+// for a zero one, which compares nothing.
+func resultAtOrAny(at time.Time) *time.Time {
+	if at.IsZero() {
+		return nil
+	}
+	return &at
 }
 
 // The rejection codes the contract answers a result with (S 14.9).
@@ -764,7 +813,9 @@ var rejectCodes = []string{"invalid_request", "not_found", "conflict"}
 var rejectCodeShape = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 // ResultsPosted records the answers to results posted, each by
-// compare-and-set on its being undelivered: accepted and duplicate settle
+// compare-and-set on its being undelivered, and on its result_at being the
+// one posted (an in_progress whose final result replaced it while its post
+// was in flight leaves the final undelivered): accepted and duplicate settle
 // it, a rejection parks it with its code (only invalid_request is
 // Wappie's to look at; conflict and not_found are the platform's), and a
 // failed post counts a try and keeps its class. A rejection with a code
@@ -822,7 +873,8 @@ func (c *Contract) ResultsPosted(ctx context.Context, outcomes []ContractResultO
 		for _, o := range sorted {
 			if o.Failed != "" {
 				if _, err := tx.Exec(ctx, `UPDATE contract_commands SET post_tries = post_tries + 1, post_error = $2
-					WHERE id = $1 AND outcome IS NOT NULL AND delivery IS NULL`, o.ID, o.Failed); err != nil {
+					WHERE id = $1 AND outcome IS NOT NULL AND delivery IS NULL
+					  AND ($3::timestamptz IS NULL OR result_at = $3)`, o.ID, o.Failed, resultAtOrAny(o.ResultAt)); err != nil {
 					return err
 				}
 				continue
@@ -832,7 +884,8 @@ func (c *Contract) ResultsPosted(ctx context.Context, outcomes []ContractResultO
 				code = &o.Code
 			}
 			if _, err := tx.Exec(ctx, `UPDATE contract_commands SET delivery = $2, reject_code = $3, delivered_at = clock_timestamp(),
-				post_error = $4 WHERE id = $1 AND outcome IS NOT NULL AND delivery IS NULL`, o.ID, o.Answer, code, o.note); err != nil {
+				post_error = $4 WHERE id = $1 AND outcome IS NOT NULL AND delivery IS NULL
+				  AND ($5::timestamptz IS NULL OR result_at = $5)`, o.ID, o.Answer, code, o.note, resultAtOrAny(o.ResultAt)); err != nil {
 				return err
 			}
 		}
@@ -842,12 +895,20 @@ func (c *Contract) ResultsPosted(ctx context.Context, outcomes []ContractResultO
 
 // ResultsParked parks results Wappie would not post (they fail the kit's
 // check: Wappie's bug): rejected with RejectLocalInvalid, why kept as
-// post_error, never sent.
-func (c *Contract) ResultsParked(ctx context.Context, ids []uuid.UUID, why string) error {
+// post_error, never sent. Each is the result read at its time (a zero time
+// any): a final result that replaced it meanwhile stays to be posted.
+func (c *Contract) ResultsParked(ctx context.Context, refs []ContractResultRef, why string) error {
+	ids := make([]uuid.UUID, len(refs))
+	ats := make([]*time.Time, len(refs))
+	for i, r := range refs {
+		ids[i], ats[i] = r.ID, resultAtOrAny(r.At)
+	}
 	_, err := c.pool.Exec(ctx, `UPDATE contract_commands c SET delivery = 'rejected', reject_code = 'local_invalid',
-		delivered_at = clock_timestamp(), post_error = $2
-		FROM (SELECT id FROM contract_commands WHERE id = ANY ($1) AND outcome IS NOT NULL AND delivery IS NULL ORDER BY id FOR UPDATE) l
-		WHERE c.id = l.id`, ids, why)
+		delivered_at = clock_timestamp(), post_error = $3
+		FROM (SELECT d.id FROM contract_commands d JOIN unnest($1::uuid[], $2::timestamptz[]) AS q(id, at) ON q.id = d.id
+		      WHERE d.outcome IS NOT NULL AND d.delivery IS NULL AND (q.at IS NULL OR d.result_at = q.at)
+		      ORDER BY d.id FOR UPDATE OF d) l
+		WHERE c.id = l.id`, ids, ats, why)
 	return err
 }
 
@@ -891,6 +952,10 @@ type ContractSectionStatus struct {
 	Error         string
 	NotFoundSince *time.Time
 	ParkedAt      *time.Time
+	// CloudDocument: an installations section's workspace has a document
+	// of Wappie Cloud's (R7); with none, nothing is sent and nothing is
+	// owed (CloudSectionNone).
+	CloudDocument bool
 }
 
 // ContractPersonStatus is one person's document as contract settings
@@ -930,9 +995,14 @@ type ContractSettingsStatus struct {
 	RetryError     string
 	// StuckAt is the latest rate_limited answered after CommandRunTries
 	// failed runs.
-	StuckAt  *time.Time
-	Sections []ContractSectionStatus
-	Persons  []ContractPersonStatus
+	StuckAt *time.Time
+	// AssistantsAgain counts the open ai.* and mcp.* rows delivered again
+	// (0056's down-step refuses while one is open); the oldest was taken
+	// at OldestAssistantsAgain.
+	AssistantsAgain       int64
+	OldestAssistantsAgain *time.Time
+	Sections              []ContractSectionStatus
+	Persons               []ContractPersonStatus
 }
 
 // SettingsStatus reads the settings part's state, the ledger's counts, every
@@ -963,6 +1033,11 @@ func (c *Contract) SettingsStatus(ctx context.Context) (ContractSettingsStatus, 
 				ORDER BY taken_at, id LIMIT 1), '')`).Scan(&out.UndeliveredError, &out.RetryError); err != nil {
 			return err
 		}
+		if err := tx.QueryRow(ctx, `SELECT count(*), min(taken_at) FROM contract_commands
+			WHERE producer = $1 AND again AND outcome IS NULL AND `+assistantKindsSQL+` AND `+commandLive, ProducerWappie).
+			Scan(&out.AssistantsAgain, &out.OldestAssistantsAgain); err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx, `SELECT outcome, coalesce(code, ''), count(*) FROM contract_commands
 			WHERE outcome IS NOT NULL AND `+commandLive+` GROUP BY 1, 2 ORDER BY 1, 2`)
 		if err != nil {
@@ -976,7 +1051,8 @@ func (c *Contract) SettingsStatus(ctx context.Context) (ContractSettingsStatus, 
 			return err
 		}
 		rows, err = tx.Query(ctx, `SELECT s.workspace_id, s.section, coalesce(w.status, ''), s.state_seq, s.ok_at, s.due_at, s.tries,
-				coalesce(s.error, ''), s.not_found_since, s.parked_at
+				coalesce(s.error, ''), s.not_found_since, s.parked_at,
+				EXISTS (SELECT 1 FROM contract_cloud_sections d WHERE d.workspace_id = s.workspace_id AND d.section = s.section)
 			FROM contract_sections s JOIN contract_workspaces w ON w.workspace_id = s.workspace_id
 			ORDER BY w.named_at, s.workspace_id, s.section`)
 		if err != nil {
@@ -984,7 +1060,8 @@ func (c *Contract) SettingsStatus(ctx context.Context) (ContractSettingsStatus, 
 		}
 		if out.Sections, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (ContractSectionStatus, error) {
 			var s ContractSectionStatus
-			err := row.Scan(&s.Workspace, &s.Section, &s.Status, &s.StateSeq, &s.OKAt, &s.DueAt, &s.Tries, &s.Error, &s.NotFoundSince, &s.ParkedAt)
+			err := row.Scan(&s.Workspace, &s.Section, &s.Status, &s.StateSeq, &s.OKAt, &s.DueAt, &s.Tries, &s.Error, &s.NotFoundSince, &s.ParkedAt,
+				&s.CloudDocument)
 			return s, err
 		}); err != nil {
 			return err

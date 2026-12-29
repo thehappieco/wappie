@@ -189,6 +189,10 @@ func TestMigration0050Checks(t *testing.T) {
 	if err := addNotice(n{kind: "sync_paused", label: nil, hint: nil, pauses: 3, by: "key", several: true, resumed: "now"}); err != nil {
 		t.Fatalf("a folded sync_paused notice: %v", err)
 	}
+	// 0057 adds the app as who raised it.
+	if err := addNotice(n{kind: "number_stranded", label: "Vendas", hint: "…5678", pauses: 1, by: "app"}); err != nil {
+		t.Fatalf("a notice the app raised: %v", err)
+	}
 	for name, c := range map[string]struct {
 		v    n
 		code string
@@ -200,7 +204,7 @@ func TestMigration0050Checks(t *testing.T) {
 		"a folded deletion":                {n{kind: "number_deleted", pauses: 2, by: "person", seen: "now"}, "23514"},
 		"no pause at all":                  {n{kind: "sync_paused", pauses: 0, by: "person", seen: "now"}, "23514"},
 		"several actors of one pause":      {n{kind: "sync_paused", pauses: 1, by: "person", several: true, seen: "now"}, "23514"},
-		"an actor that is neither":         {n{kind: "sync_paused", pauses: 1, by: "app", seen: "now"}, "23514"},
+		"an actor that is neither":         {n{kind: "sync_paused", pauses: 1, by: "owner", seen: "now"}, "23514"},
 		"a deletion resumed":               {n{kind: "number_deleted", pauses: 1, by: "person", resumed: "now", seen: "now"}, "23514"},
 		"a pause purged":                   {n{kind: "sync_paused", pauses: 1, by: "person", purged: "now", seen: "now"}, "23514"},
 		"a second unseen notice of a kind": {n{kind: "number_deleted", pauses: 1, by: "person"}, "23505"},
@@ -280,6 +284,13 @@ func downAbove(t *testing.T, pool *pgxpool.Pool, n int) {
 	for _, v := range versions {
 		if _, err := pool.Exec(t.Context(), downStepSQL(t, v)); err != nil {
 			t.Fatalf("%04d down-step: %v", v, err)
+		}
+		if v == 54 {
+			// 0054's down-step keeps the trial key's table; going below it
+			// for good, the table owner drops it.
+			if _, err := pool.Exec(t.Context(), `DROP TABLE contract_trial_key; DROP FUNCTION contract_trial_key_never_rotated(), contract_trial_key_mark()`); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }
@@ -381,7 +392,8 @@ func TestMigration0050DownStep(t *testing.T) {
 			t.Fatalf("a refused down-step changed something: %d ledger rows (was %d), version 50 %v, devices forced %v", rows, before, has50, forced)
 		}
 	}
-	// 0053, 0052 and 0051 come down first, before any other guard is asked.
+	// Every migration above 0050 comes down first, before any other guard is
+	// asked.
 	refused("a migration after 0050 is applied")
 	downAbove(t, pool, 50)
 	refused("excluded numbers exist")

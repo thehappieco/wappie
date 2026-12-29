@@ -19,7 +19,8 @@ type PersonalTransferPreview struct {
 	Eligible            bool   `json:"eligible"`
 	Reason              string `json:"reason"`
 	// ReasonCode is others_have_access when someone else still has access
-	// to the number (decision 0040), with Others saying who and why.
+	// to the number (decision 0040), with Others saying who and why, and
+	// number_held_removal while a held removal keeps keys or flags of it.
 	ReasonCode   string           `json:"reason_code,omitempty"`
 	Others       []TransferAccess `json:"others,omitempty"`
 	ArchiveBytes int64            `json:"archive_bytes"`
@@ -44,6 +45,14 @@ type TransferDenied struct {
 }
 
 func (e *TransferDenied) Error() string { return e.Reason }
+
+// ReasonNumberHeld is a transfer refused while a removal from the Team that
+// waits for the operator keeps keys or flags of the number (contract_holds):
+// a move would leave them behind. It names nobody.
+const ReasonNumberHeld = "number_held_removal"
+
+// numberHeld is the refusal's reason, for consoles that show only it.
+const numberHeld = "Uma remoção deste Team espera confirmação."
 
 const movingInventory = `tenant_id=$1 AND (
  (source IN ('chats','receipts','contacts','group_participants') AND identity::jsonb->>0=($2::uuid)::text)
@@ -78,6 +87,16 @@ func transferPreviewTx(ctx context.Context, tx pgx.Tx, source, actor, device uui
 	}
 	if !exists {
 		return out, ErrNotFound
+	}
+	// Under the workspace's row, which every hold's opening and end takes. A
+	// deleted number is not found, though a hold may name it until its purge.
+	held, err := heldNumberTx(ctx, tx, source, device)
+	if err != nil {
+		return out, err
+	}
+	if held {
+		out.Reason, out.ReasonCode = numberHeld, ReasonNumberHeld
+		return out, nil
 	}
 	if missingKeys {
 		out.Reason = "Você precisa ter acesso às chaves de todo o histórico deste número."
@@ -212,17 +231,19 @@ func (d *Devices) PauseForMove(ctx context.Context, tenant, device uuid.UUID) (M
 // UndoMovePause takes back a transfer's own pause after a move that did not
 // happen, unless the number was paused again since: a person's or a key's
 // stop (which finds it paused and makes the pause a person's) or another of
-// Wappie's own pauses then stands, and so does a resume. It reports whether
-// it unpaused the number, and ErrNotFound when the number is no longer in
-// the workspace (the move committed and only its answer was lost, or it was
-// deleted).
+// Wappie's own pauses then stands, and so does a resume. So does the pause a
+// recovery left, which counts nothing in pause_seq: the cause tells it. It
+// reports whether it unpaused the number, and ErrNotFound when the number is
+// no longer in the workspace (the move committed and only its answer was
+// lost, or it was deleted).
 func (d *Devices) UndoMovePause(ctx context.Context, tenant, device uuid.UUID, p MovePause) (bool, error) {
 	if !p.Changed {
 		return false, nil
 	}
 	var undone bool
 	err := pg.InTenantTx(ctx, d.pool, tenant.String(), func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE devices SET paused = false, pause_cause = NULL WHERE id = $1 AND paused AND pause_seq = $2`, device, p.Seq)
+		tag, err := tx.Exec(ctx, `UPDATE devices SET paused = false, pause_cause = NULL
+			WHERE id = $1 AND paused AND pause_cause = 'move' AND pause_seq = $2`, device, p.Seq)
 		if err != nil {
 			return err
 		}
@@ -352,8 +373,13 @@ func (d *Devices) TransferPersonal(ctx context.Context, source, actor, device, t
 		if _, err = tx.Exec(ctx, `SELECT set_config('app.tenant_id',$1,true)`, target.String()); err != nil {
 			return err
 		}
-		// A person's pause stays theirs; any other is now the move's.
-		if _, err = tx.Exec(ctx, `UPDATE devices SET tenant_id=$2,status='offline',status_reason='moved to Personal',paused=true,
+		// A person's pause stays theirs; any other is now the move's. A number
+		// WhatsApp logged out stays so: there it is linked again, not resumed.
+		// A banned one becomes offline: its session is kept, and a resume there
+		// is its only way back once the temporary ban lifts.
+		if _, err = tx.Exec(ctx, `UPDATE devices SET tenant_id=$2,paused=true,
+			status=CASE WHEN status='logged_out' THEN status ELSE 'offline' END,
+			status_reason=CASE WHEN status='logged_out' THEN status_reason ELSE 'moved to Personal' END,
 			pause_cause=CASE WHEN pause_cause='person' THEN 'person' ELSE 'move' END WHERE id=$1`, device, target); err != nil {
 			return err
 		}
@@ -465,6 +491,21 @@ func (d *Devices) TransferPersonal(ctx context.Context, source, actor, device, t
 			Type: eventMovedOut, ItemID: device, DedupeKey: dedupeKey(eventMovedOut, device, completed), OccurredAt: completed,
 			ActorKind: actorPerson, ActorSub: sub, ActorUserID: &actor, ReaderSubs: readerSubs, ReaderUserIDs: readerUsers,
 			Label: itemName, Hint: hint, ToTenantID: &target,
+		}); err != nil {
+			return err
+		}
+		// A move in is a link there (spec 15.11, 15.12; Q58): placed_at the
+		// move's completion, and item.linked in the destination's queue,
+		// the mover its actor. The row moved long before completed existed,
+		// so placed_at is written here, under the destination's scope.
+		if err := inWorkspaceTx(ctx, tx, target, func() error {
+			if _, err := tx.Exec(ctx, `UPDATE devices SET placed_at = $2 WHERE id = $1`, device, completed); err != nil {
+				return err
+			}
+			return recordEvent(ctx, tx, target, itemEvent{
+				Type: eventLinked, ItemID: device, DedupeKey: dedupeKey(eventLinked, device, completed), OccurredAt: completed,
+				ActorKind: actorPerson, ActorSub: sub, ActorUserID: &actor, Label: itemName, Hint: hint,
+			})
 		}); err != nil {
 			return err
 		}
