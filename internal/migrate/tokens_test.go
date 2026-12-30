@@ -889,10 +889,12 @@ func TestMigration0061Checks(t *testing.T) {
 	}
 }
 
-// wappie-billing keeps running while 0061 and its down-step run (as 0052's
-// test has it): a billing request that holds its workspace and membership
-// rows and has counted devices finishes, and the migration goes on after
-// it, never deadlocking with it.
+// 0061 and its down-step are run with wappie-billing stopped, and a request
+// of billing's still open is waited for, never deadlocked with: the three
+// tables billing locks first are taken in ACCESS EXCLUSIVE from the start.
+// Billing's own membership query joins users (the cloud's
+// lockInstallationMembership), so its request holds ACCESS SHARE there; it
+// counts devices before the migration starts, or only once it waits.
 func TestMigration0061WaitsForBilling(t *testing.T) {
 	ctx := context.Background()
 	lg := quietLogger(t)
@@ -905,7 +907,7 @@ func TestMigration0061WaitsForBilling(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := person(t, pool, tenant, "owner@example.test", "owner")
-	beside := func(name string, migration func() error) {
+	beside := func(name string, counted bool, migration func() error) {
 		t.Helper()
 		billing, err := pool.Begin(ctx)
 		if err != nil {
@@ -915,12 +917,15 @@ func TestMigration0061WaitsForBilling(t *testing.T) {
 		if _, err := billing.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenant.String()); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := billing.Exec(ctx, `SELECT m.role FROM tenants t JOIN workspace_memberships m ON m.tenant_id=t.id
-			WHERE t.id=$1 AND m.user_id=$2 AND t.status='active' FOR UPDATE OF t,m`, tenant, owner); err != nil {
-			t.Fatal(err)
+		tag, err := billing.Exec(ctx, `SELECT m.role,m.status FROM tenants t JOIN workspace_memberships m ON m.tenant_id=t.id JOIN users u ON u.id=m.user_id
+			WHERE t.id=$1 AND m.user_id=$2 AND t.status='active' AND u.status='active' FOR UPDATE OF t,m`, tenant, owner)
+		if err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("billing's membership query: %d rows, %v", tag.RowsAffected(), err)
 		}
-		if _, err := billing.Exec(ctx, `SELECT count(*) FROM devices WHERE tenant_id=$1`, tenant); err != nil {
-			t.Fatal(err)
+		if counted {
+			if _, err := billing.Exec(ctx, `SELECT count(*) FROM devices WHERE tenant_id=$1`, tenant); err != nil {
+				t.Fatal(err)
+			}
 		}
 		done := make(chan error, 1)
 		go func() { done <- migration() }()
@@ -943,11 +948,13 @@ func TestMigration0061WaitsForBilling(t *testing.T) {
 			t.Fatalf("%s beside a billing request: the request %v, the migration %v", name, countErr, err)
 		}
 	}
-	beside("0061", func() error { return run(ctx, pool, lg, migrationsThrough(t, 61)) })
-	beside("0061's down-step", func() error {
-		_, err := pool.Exec(ctx, downStepSQL(t, 61))
-		return err
-	})
+	for _, counted := range []bool{true, false} {
+		beside("0061", counted, func() error { return run(ctx, pool, lg, migrationsThrough(t, 61)) })
+		beside("0061's down-step", counted, func() error {
+			_, err := pool.Exec(ctx, downStepSQL(t, 61))
+			return err
+		})
+	}
 	var version int
 	if err := pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 60 {
 		t.Fatalf("after both: version %d %v", version, err)

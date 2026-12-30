@@ -316,11 +316,13 @@
 -- first: 0061 down, then 0060 down (whose guard refuses while 61 is
 -- applied), and so on.
 
--- wappie-billing keeps running through this migration, as through 0051: the
--- triggers below need SHARE ROW EXCLUSIVE on tenants, taken first in
--- billing's order, so the ALTERs on devices wait for a billing request that
--- has counted devices and never deadlock with it.
-LOCK TABLE tenants, users, workspace_memberships IN SHARE ROW EXCLUSIVE MODE;
+-- Deploy it with wappie-api and wappie-billing stopped, as 0057: ALTER TABLE
+-- users takes ACCESS EXCLUSIVE, after the ALTERs on devices. So the three
+-- tables billing locks first are taken so from the start: a request of
+-- billing's still open is waited for, never deadlocked with. One that holds
+-- devices and asks for one of the three after still could be, which is why
+-- billing is stopped.
+LOCK TABLE tenants, users, workspace_memberships IN ACCESS EXCLUSIVE MODE;
 
 CREATE TABLE contract_token_state (
     id                    boolean     PRIMARY KEY DEFAULT true CHECK (id),
@@ -828,10 +830,8 @@ CREATE FUNCTION api_key_class(k api_keys) RETURNS text LANGUAGE sql STABLE AS $$
     END
 $$;
 -- Once, over every workspace's keys, each under its workspace, so the class
--- reads its service accounts through the policies (lifting them would need
--- ACCESS EXCLUSIVE on users and workspace_memberships after devices', which
--- a billing request between the two would deadlock with). A connection's
--- key was issued in the setup's shape.
+-- reads its service accounts through the policies. A connection's key was
+-- issued in the setup's shape.
 DO $$
 DECLARE
     ws uuid;
@@ -845,9 +845,7 @@ BEGIN
     PERFORM set_config('app.tenant_id', '', true);
 END $$;
 
--- The token identity (the plan's 5.1). After the devices' ALTERs, as
--- wappie-billing's order asks: a billing request that has counted devices
--- holds them, and reads users after.
+-- The token identity (the plan's 5.1). users is held since the start.
 ALTER TABLE users ADD COLUMN token_identity boolean NOT NULL DEFAULT false,
     ADD CONSTRAINT users_token_identity_shape CHECK (NOT token_identity OR (role = 'service' AND auth_source = 'local'
         AND auth_hash IS NULL AND recovery_hash IS NULL AND kdf_salt IS NULL AND kdf_params IS NULL AND status = 'active'));
