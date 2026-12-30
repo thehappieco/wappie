@@ -2,7 +2,9 @@ package store_test
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -55,9 +57,27 @@ func (w *retireWorld) legacy(t *testing.T, name string, creator, actsAs *uuid.UU
 	return key
 }
 
-// standing is a standing service account of the workspace, registered by
-// the owner's invitation, that reads devices.
+// standing is a standing service account of a program's, registered by the
+// owner's invitation, that reads devices.
 func (w *retireWorld) standing(t *testing.T, devices ...uuid.UUID) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	secret, _, err := w.users.NewMemberInvitation(ctx, w.tenant, w.owner, store.RoleService, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := w.users.SignupService(ctx, secret, "erp-"+hex.EncodeToString(randomBytes(t, 4)), randomBytes(t, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range devices {
+		w.reads(t, svc.ID, d)
+	}
+	return svc.ID
+}
+
+// assistants is a standing account made for an assistant (mcp-…).
+func (w *retireWorld) assistants(t *testing.T, devices ...uuid.UUID) uuid.UUID {
 	t.Helper()
 	svc := w.serviceOf(t, false)
 	for _, d := range devices {
@@ -121,8 +141,10 @@ func (w *retireWorld) apply(t *testing.T) store.KeyRetirement {
 	}
 	for i := range plan.Workspaces {
 		p, d := plan.Workspaces[i], done.Workspaces[i]
-		if !slices.EqualFunc(p.Keys, d.Keys, func(a, b store.RetireKey) bool { return a.ID == b.ID && a.Retire == b.Retire && a.Class == b.Class }) ||
-			!slices.Equal(p.Services, d.Services) {
+		if !slices.EqualFunc(p.Keys, d.Keys, func(a, b store.RetireKey) bool {
+			return a.ID == b.ID && a.Retire == b.Retire && a.Keep == b.Keep && a.Class == b.Class
+		}) ||
+			!reflect.DeepEqual(p.Services, d.Services) {
 			t.Fatalf("workspace %s: the apply did not do what the dry run said:\n%+v\n%+v", p.ID, p, d)
 		}
 	}
@@ -132,13 +154,12 @@ func (w *retireWorld) apply(t *testing.T) store.KeyRetirement {
 // TestRetireRevokesOnlyTheRESTKeys: one live key per class. A connection's
 // key (metadata, content, AI, a connection token), a setup in flight and
 // the old local MCP tokens (with an mcp-… service, with none, and one
-// whose creator was deleted) are kept; a panel's key, REST keys acting as
-// a standing service and as an old token's service, and the command
-// line's key are revoked at the apply's time with platform_tokens. So are
-// keys in an MCP shape that no consent issued (origin rest): one in the
-// old token's shape issued since 0061, which MCPPanel and M2L would not
-// list, and one in a setup's shape acting as a standing service. Keys
-// already revoked or expired are untouched. The kept keys still
+// whose creator was deleted) are kept, and so is a key in either shape
+// that was issued as rest, or one that acts as an assistant's account
+// (the platform's rule of 2026-12-30: until then the first two were
+// retired). A panel's key, a REST key acting as a standing service and the
+// command line's key are revoked at the apply's time with platform_tokens.
+// Keys already revoked or expired are untouched. The kept keys still
 // authenticate on REST and the socket (VerifyClient), but the setup in
 // flight, which works only through its connection.
 func TestRetireRevokesOnlyTheRESTKeys(t *testing.T) {
@@ -172,26 +193,26 @@ func TestRetireRevokesOnlyTheRESTKeys(t *testing.T) {
 		t.Fatalf("the connections' keys: %v %v", connKeys, err)
 	}
 
-	legacyService := w.standing(t, device)
+	legacyService := w.assistants(t, device)
 	erp := w.standing(t, device)
 	kept := map[string]string{
 		"a setup in flight":                      w.key(t, "MCP · Claude", store.ScopeRead, owner, nil, devices, &in20),
 		"an old token with its mcp-… service":    w.legacy(t, "MCP · Claude", owner, &legacyService, devices),
 		"an old token with no service":           w.legacy(t, "MCP · Cursor", owner, nil, devices),
 		"an old token whose creator was deleted": w.legacy(t, "MCP · Desktop", owner, nil, devices),
+		"a REST key acting as an assistant's":    w.key(t, "helper", store.ScopeSend, owner, &legacyService, nil, nil),
+		"an old token's shape since 0061":        w.key(t, "MCP · script", store.ScopeRead, owner, nil, devices, nil),
+		"a setup's shape as an assistant's":      w.key(t, "MCP · new", store.ScopeRead, owner, &legacyService, devices, &in20),
 	}
 	w.exec(t, `UPDATE api_keys SET created_by = NULL WHERE prefix = $1`, strings.SplitN(kept["an old token whose creator was deleted"], ".", 2)[0])
 	retired := map[string]string{
-		"a panel's full key":                    w.key(t, "deploy bot", store.ScopeFull, owner, nil, nil, nil),
-		"a REST key acting as a service":        w.key(t, "erp", store.ScopeSend, owner, &erp, devices, nil),
-		"a REST key acting as an old token's":   w.key(t, "MCP helper", store.ScopeRead, owner, &legacyService, nil, nil),
-		"the command line's key":                w.key(t, "cli", store.ScopeFull, nil, nil, nil, nil),
-		"an old token's shape since 0061":       w.key(t, "MCP · script", store.ScopeRead, owner, nil, devices, nil),
-		"a setup's shape as a standing service": w.key(t, "MCP · erp", store.ScopeRead, owner, &erp, devices, &in20),
+		"a panel's full key":             w.key(t, "deploy bot", store.ScopeFull, owner, nil, nil, nil),
+		"a REST key acting as a service": w.key(t, "erp", store.ScopeSend, owner, &erp, devices, nil),
+		"the command line's key":         w.key(t, "cli", store.ScopeFull, nil, nil, nil, nil),
 	}
 	for name, want := range map[string]string{"an old token's shape since 0061": store.KeyClassLegacyMCP,
-		"a setup's shape as a standing service": store.KeyClassMCPSetup} {
-		if origin, class := w.originOf(t, retired[name]); origin != store.OriginREST || class != want {
+		"a setup's shape as an assistant's": store.KeyClassMCPSetup} {
+		if origin, class := w.originOf(t, kept[name]); origin != store.OriginREST || class != want {
 			t.Fatalf("%s: origin %q, class %q", name, origin, class)
 		}
 	}
@@ -247,9 +268,10 @@ func TestRetireRevokesOnlyTheRESTKeys(t *testing.T) {
 			t.Errorf("the %s key changed: %+v to %+v", name, s, after)
 		}
 	}
-	// The old token's service is kept for its spared key; erp, whose one
-	// key was retired, goes, as the owner reads its number.
-	if s := service(t, done, legacyService); s.Remove || s.Reason != store.KeptSparedKey || !w.member(t, legacyService) {
+	// The old token's service is not the retirement's, as every key that
+	// acts as it stays; erp, whose one key was retired, goes, as the owner
+	// reads its number.
+	if s := service(t, done, legacyService); s.Remove || s.Reason != store.KeptNoRetiredKey || !w.member(t, legacyService) {
 		t.Errorf("the old token's service: %+v", s)
 	}
 	if s := service(t, done, erp); !s.Remove || w.member(t, erp) {
@@ -264,7 +286,7 @@ func TestRetireRevokesOnlyTheRESTKeys(t *testing.T) {
 		FROM key_retirements WHERE applied_at = $1`, done.AppliedAt).Scan(&row.revoked, &row.removed, &row.kept, &row.by, &row.keys); err != nil {
 		t.Fatal(err)
 	}
-	if row.revoked != len(retired) || row.removed != 1 || row.kept != 1 || row.by != "root" || row.keys != len(retired) {
+	if row.revoked != len(retired) || row.removed != 1 || row.kept != 0 || row.by != "root" || row.keys != len(retired) {
 		t.Fatalf("the record: %+v", row)
 	}
 	var counted int
@@ -379,15 +401,107 @@ func TestRetireRemovesAStandingServiceOnlyWhenAHumanReaderRemains(t *testing.T) 
 		t.Fatalf("the first run removed %d and kept %d", first.Removed, first.Kept)
 	}
 
-	// A human backup for later; the next run takes it, from the record's
-	// revoked keys, and leaves the rest.
+	// Their keys stay with them: without one nothing reads the number.
+	if first.Revoke != 2 {
+		t.Fatalf("the first run revoked %d keys, want the two whose service went", first.Revoke)
+	}
+
+	// A human backup for later; the next run takes it and its key, and
+	// leaves the rest.
 	w.reads(t, w.owner, later.number)
 	second := w.apply(t)
-	if second.Revoke != 0 || second.Removed != 1 || service(t, second, later.service).Remove != true || w.member(t, later.service) {
+	if second.Revoke != 1 || second.Removed != 1 || service(t, second, later.service).Remove != true || w.member(t, later.service) {
 		t.Fatalf("the second run: %+v", second)
 	}
 	if got := w.noStranding(t); got != stranding {
 		t.Fatalf("the retirement stranded or noticed: %d, was %d", got, stranding)
+	}
+}
+
+// retireKeyLine is the retirement's line for key.
+func retireKeyLine(t *testing.T, r store.KeyRetirement, key string) store.RetireKey {
+	t.Helper()
+	prefix, _, _ := strings.Cut(key, ".")
+	for _, ws := range r.Workspaces {
+		for _, k := range ws.Keys {
+			if k.Prefix == prefix {
+				return k
+			}
+		}
+	}
+	t.Fatalf("no line for key %s", prefix)
+	return store.RetireKey{}
+}
+
+// TestRetireKeepsWhatAnAssistantOrANumberCouldNeed (the platform's rule of
+// 2026-12-30): each row a live assistant or a live number could need stays
+// out with its reason, in the dry run and the apply; every other goes. Each
+// row names what the owner knows: the workspace, the key, its numbers, the
+// service and the creator, and never a phone number.
+func TestRetireKeepsWhatAnAssistantOrANumberCouldNeed(t *testing.T) {
+	w := newRetireWorld(t)
+	ctx := context.Background()
+	owner := &w.owner
+	used := func(key string, ago time.Duration) string {
+		w.exec(t, `UPDATE api_keys SET last_used_at = clock_timestamp() - make_interval(secs => $2) WHERE prefix = $1`,
+			strings.SplitN(key, ".", 2)[0], ago.Seconds())
+		return key
+	}
+	w.connect(t, w.owner, store.KindMetadata, w.shared)
+	var connection string
+	if err := w.pool.QueryRow(ctx, `SELECT k.prefix FROM mcp_connections c JOIN api_keys k ON k.id = c.api_key_id`).Scan(&connection); err != nil {
+		t.Fatal(err)
+	}
+	in20 := time.Now().Add(20 * time.Minute)
+	devices := []uuid.UUID{w.shared}
+	assistants, program := w.assistants(t, w.shared), w.standing(t, w.shared)
+	alone := w.number(t, "Suporte +55 11 91234-5678")
+	last := w.standing(t, alone)
+
+	cases := []struct{ name, key, keep string }{
+		{"a connection's", connection, store.KeepConnection},
+		{"a setup in flight", w.key(t, "MCP · Claude", store.ScopeRead, owner, nil, devices, &in20), store.KeepSetup},
+		{"an old local token", w.legacy(t, "MCP · Claude", owner, &assistants, devices), store.KeepLocalAssistant},
+		{"its shape, issued as rest", w.key(t, "MCP · Cursor", store.ScopeRead, owner, nil, devices, nil), store.KeepLocalAssistant},
+		{"an assistant's name, another shape", w.key(t, "MCP · Desktop", store.ScopeFull, owner, nil, nil, nil), store.KeepAssistantName},
+		{"an assistant's account", w.key(t, "helper", store.ScopeSend, owner, &assistants, nil, nil), store.KeepAssistantName},
+		{"the last reader of a number", w.key(t, "suporte", store.ScopeSend, owner, &last, nil, nil), store.KeepLastReader},
+		{"a read key in use", used(w.key(t, "bi", store.ScopeRead, owner, nil, nil, nil), 29*24*time.Hour), store.KeepReadInUse},
+		{"a service's read key in use", used(w.key(t, "erp", store.ScopeRead, owner, &program, devices, nil), time.Hour), store.KeepReadInUse},
+		{"a read key long unused", used(w.key(t, "old bi", store.ScopeRead, owner, nil, nil, nil), 31*24*time.Hour), ""},
+		{"a read key never used", w.key(t, "spare", store.ScopeRead, owner, nil, nil, nil), ""},
+		{"a full key in use", used(w.key(t, "bot", store.ScopeFull, owner, nil, nil, nil), time.Hour), ""},
+		{"a program's sending key in use", used(w.key(t, "orders", store.ScopeSend, owner, &program, devices, nil), time.Hour), ""},
+		{"the command line's", w.key(t, "cli", store.ScopeFull, nil, nil, nil, nil), ""},
+	}
+	w.inScope(t, `UPDATE users SET name = 'Ana' WHERE id = $1`, w.owner)
+	w.tokensOn(t)
+	plan, err := w.apiKeys.RetirePlan(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := w.apply(t)
+	for _, c := range cases {
+		for run, r := range map[string]store.KeyRetirement{"the dry run": plan, "the apply": done} {
+			if k := retireKeyLine(t, r, c.key); k.Keep != c.keep || k.Retire != (c.keep == "") {
+				t.Errorf("%s: %s: keep %q, retire %t; want %q", c.name, run, k.Keep, k.Retire, c.keep)
+			}
+		}
+		if s := w.keyState(t, c.key); (s.revokedAt == nil) != (c.keep != "") {
+			t.Errorf("%s: revoked at %v", c.name, s.revokedAt)
+		}
+	}
+	// The number still has its reader, by a name with no phone number.
+	s := service(t, plan, last)
+	if s.Remove || s.Reason != store.KeptSoleReader || len(s.SoleReaderOf) != 1 || !w.member(t, last) {
+		t.Fatalf("the last reader: %+v", s)
+	}
+	erp := retireKeyLine(t, plan, cases[8].key)
+	if erp.AllNumbers || len(erp.Numbers) != 1 || erp.Numbers[0] == "" || !strings.HasPrefix(erp.CreatorName, "Ana <") || !strings.HasPrefix(erp.ActsAs, "erp-") {
+		t.Errorf("the row's names: %+v", erp)
+	}
+	if strings.Contains(s.SoleReaderOf[0], "91234") {
+		t.Errorf("a phone number in the list: %q", s.SoleReaderOf[0])
 	}
 }
 

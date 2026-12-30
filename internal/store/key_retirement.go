@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,9 +15,9 @@ import (
 
 // The retirement of Wappie's own API keys on a platform installation
 // (whatserverd tokens retire-keys; step 7's plan, 7.1 and 7.2): once the
-// platform's tokens are on, every live key that is not an MCP
-// connection's, a setup in flight or an old local MCP token is revoked
-// (retiredKey). A standing service account such a key acted as, or a
+// platform's tokens are on, every live key is revoked but for those a live
+// assistant or a live number could need, each kept with its reason
+// (keepKey; the platform's rule of 2026-12-30). A standing service account such a key acted as, or a
 // revoked old local MCP token did, is removed where every number it holds
 // a key of keeps a human holder.
 
@@ -24,7 +26,7 @@ import (
 const RevokeReasonPlatformTokens = "platform_tokens"
 
 // The classes of 0061's api_key_class (the plan's 7.1), by shape first and
-// then by creator. Which are retired, retiredKey says.
+// then by creator. Which are retired, keepKey says.
 const (
 	KeyClassMCP       = "mcp"
 	KeyClassMCPSetup  = "mcp_setup"
@@ -32,6 +34,37 @@ const (
 	KeyClassCLI       = "cli"
 	KeyClassREST      = "rest"
 )
+
+// Why a key stays out of the retirement (RetireKey.Keep). A revoked key
+// never comes back, and a kept one is seen in the list and revoked by hand,
+// so a doubt keeps.
+const (
+	// KeepConnection: an MCP connection names it.
+	KeepConnection = "connection"
+	// KeepSetup: in the shape of an MCP setup's key, which ends by itself
+	// within 31 minutes.
+	KeepSetup = "setup"
+	// KeepLocalAssistant: in the shape of an old local MCP token, whatever
+	// issued it: until tokens are on, the panel still issues one.
+	KeepLocalAssistant = "local_assistant"
+	// KeepAssistantName: named as an assistant's key (LegacyTokenPrefix), or
+	// acting as an assistant's account (mcp-…).
+	KeepAssistantName = "assistant_name"
+	// KeepLastReader: it acts as an account that holds a number's key and
+	// no person does: without it nothing reads the number.
+	KeepLastReader = "last_reader"
+	// KeepReadInUse: a read key used within RetireUnused. A local MCP
+	// server runs on a read key of any name (packages/mcp/README.md), and
+	// nothing here tells it from another program's.
+	KeepReadInUse = "read_in_use"
+)
+
+// RetireUnused is how long a read key must be unused to be retired.
+const RetireUnused = 30 * 24 * time.Hour
+
+// assistantAccountPrefix starts the name of an account made for an
+// assistant (api_key_class reads the same mark).
+const assistantAccountPrefix = "mcp-"
 
 // Why a standing service account is kept (KeptService.Reason).
 const (
@@ -42,7 +75,7 @@ const (
 	// KeptSparedKey: a key the retirement spares acts as it.
 	KeptSparedKey = "spared_key"
 	// KeptSoleReader: a number it holds a key of has no other human
-	// holder at that epoch (everyGrantKeepsAHumanHolderTx). A later run
+	// holder at that epoch (humanStrandedTx). A later run
 	// removes it once one exists.
 	KeptSoleReader = "sole_reader"
 	// KeptForItsKeys: a person's recovery stopped it, and it stays only for
@@ -73,9 +106,18 @@ type RetireKey struct {
 	Name      string
 	Scope     KeyScope
 	// Class is api_key_class's; Origin is how the key was issued ("" for
-	// none); Retire is retiredKey's answer.
+	// none); Retire is whether it is revoked, Keep the reason when not.
 	Class, Origin string
 	Retire        bool
+	Keep          string
+	// AllNumbers is a key with no list of numbers; Numbers is its list, by
+	// the names the console shows.
+	AllNumbers bool
+	Numbers    []string
+	// CreatorName is the creator as a person knows them: their name and
+	// address, else the address, "" for the command line's. It is for the
+	// list alone and is never stored.
+	CreatorName string
 	// Creator is the creator's platform sub, else the address, else ""
 	// (the command line's).
 	Creator string
@@ -94,6 +136,9 @@ type RetireService struct {
 	Name      string
 	Remove    bool
 	Reason    string
+	// SoleReaderOf names the numbers whose key no person holds, for
+	// KeptSoleReader.
+	SoleReaderOf []string
 }
 
 // RetireWorkspace is one workspace's part.
@@ -160,13 +205,13 @@ func (a *APIKeys) RetirePlan(ctx context.Context) (KeyRetirement, error) {
 // to the workspace (a message's capture, say) until then, for the run's
 // fraction of a second.
 //
-// In each workspace it revokes every live key retiredKey names
+// In each workspace it revokes every live key keepKey does not keep
 // (revoked_at the apply's time, revoke_reason platform_tokens). Then it
 // removes each standing service account that no spared live key acts as,
 // that a key revoked by this or an earlier retirement acted as (or an
 // earlier report kept, or a revoked old local MCP token acted as), and
 // where every number it holds a key of keeps a human holder
-// (everyGrantKeepsAHumanHolderTx), with a workspace_member_history row.
+// (humanStrandedTx), with a workspace_member_history row.
 // Then it writes the key_retirements row, with the apply's time. One
 // transaction checks confirm against the count once, and writes one row
 // per apply.
@@ -279,21 +324,70 @@ func retireTx(ctx context.Context, tx pgx.Tx, apply bool, confirm int, by string
 	return out, err
 }
 
-// retiredKey is whether the retirement revokes a live key of class with
-// origin (the plan's 7.1). A rest or cli key is. A key in an MCP setup's
-// or an old local token's shape is too when it was issued as rest or cli:
-// no consent made it. That is a new key in the old token's shape (only
-// 0061's backfill writes legacy_mcp), which MCPPanel and M2L do not list,
-// or one acting as a standing service. A connection's key (mcp) never is,
-// whatever its origin, and a key with no origin keeps its class's rule.
-func retiredKey(class, origin string) bool {
-	switch class {
-	case KeyClassREST, KeyClassCLI:
-		return true
-	case KeyClassLegacyMCP, KeyClassMCPSetup:
-		return origin == OriginREST || origin == OriginCLI
+// keepKey is why a live key stays out of the retirement, "" for one it
+// revokes. inUse is whether it was used within RetireUnused; lastReader,
+// whether the account it acts as holds a number's key that no person holds.
+// Its origin never counts: a key issued as rest in an assistant's shape may
+// be an assistant's all the same.
+func keepKey(k RetireKey, inUse, lastReader bool) string {
+	switch {
+	case k.Class == KeyClassMCP:
+		return KeepConnection
+	case k.Class == KeyClassMCPSetup:
+		return KeepSetup
+	case k.Class == KeyClassLegacyMCP:
+		return KeepLocalAssistant
+	case strings.HasPrefix(k.Name, LegacyTokenPrefix), strings.HasPrefix(k.ActsAs, assistantAccountPrefix):
+		return KeepAssistantName
+	case lastReader:
+		return KeepLastReader
+	case inUse && k.Scope == ScopeRead:
+		return KeepReadInUse
 	}
-	return false
+	return ""
+}
+
+// numberNamesTx names every number of the workspace as the console does, for
+// the owner's list: its label, else its place; never its number, nor the
+// name WhatsApp gives it (itemLabel).
+func numberNamesTx(ctx context.Context, tx pgx.Tx, tenant uuid.UUID) (map[uuid.UUID]string, error) {
+	rows, err := tx.Query(ctx, `SELECT id, coalesce(label, ''), coalesce(pn, ''), coalesce(ordinal, 0), deleted_at IS NOT NULL
+		FROM devices WHERE tenant_id = $1`, tenant)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[uuid.UUID]string{}
+	for rows.Next() {
+		var id uuid.UUID
+		var name, pn string
+		var ordinal int
+		var deleted bool
+		if err := rows.Scan(&id, &name, &pn, &ordinal, &deleted); err != nil {
+			return nil, err
+		}
+		shown := fmt.Sprintf("number %d, with no name", ordinal)
+		if lbl, _ := itemLabel(id, name, pn); lbl != nil {
+			shown = *lbl
+		}
+		if deleted {
+			shown += " (deleted, can be recovered)"
+		}
+		out[id] = shown
+	}
+	return out, rows.Err()
+}
+
+// namesOf are the names of ids, sorted.
+func namesOf(names map[uuid.UUID]string, ids []uuid.UUID) []string {
+	var out []string
+	for _, id := range ids {
+		if n, ok := names[id]; ok {
+			out = append(out, n)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // retireWorkspaceTx is one workspace's part, under its app.tenant_id (and,
@@ -305,10 +399,17 @@ func retireWorkspaceTx(ctx context.Context, tx pgx.Tx, w *RetireWorkspace, apply
 	if apply {
 		lock = " FOR UPDATE OF k"
 	}
+	numbers, err := numberNamesTx(ctx, tx, w.ID)
+	if err != nil {
+		return err
+	}
 	// The creator's sub (platform_identities has no policy), else the
 	// address, a removed member's from the history.
 	rows, err := tx.Query(ctx, `SELECT k.id, k.prefix, k.name, k.scope, api_key_class(k), coalesce(k.origin, ''), k.last_used_at, k.acts_as,
-			coalesce(pi.sub::text, u.email, creator.email, ''), coalesce(s.email, service.email, '')
+			coalesce(pi.sub::text, u.email, creator.email, ''), coalesce(s.email, service.email, ''),
+			coalesce(nullif(u.name, '') || ' <' || u.email || '>', u.email, creator.email, ''),
+			NOT k.devices_restricted, ARRAY(SELECT x.device_id FROM api_key_devices x WHERE x.api_key_id = k.id),
+			coalesce(k.last_used_at > now() - make_interval(secs => $2), false)
 		FROM api_keys k
 		LEFT JOIN users u ON u.id = k.created_by
 		LEFT JOIN platform_identities pi ON pi.user_id = k.created_by
@@ -316,28 +417,56 @@ func retireWorkspaceTx(ctx context.Context, tx pgx.Tx, w *RetireWorkspace, apply
 		LEFT JOIN users s ON s.id = k.acts_as
 		LEFT JOIN workspace_member_history service ON service.tenant_id = k.tenant_id AND service.user_id = k.acts_as
 		WHERE k.tenant_id = $1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())
-		ORDER BY k.created_at, k.id`+lock, w.ID)
+		ORDER BY k.created_at, k.id`+lock, w.ID, RetireUnused.Seconds())
 	if err != nil {
 		return err
 	}
+	inUse := map[uuid.UUID]bool{}
 	w.Keys, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (RetireKey, error) {
 		k := RetireKey{Workspace: w.ID}
 		var actsAs string
-		if err := r.Scan(&k.ID, &k.Prefix, &k.Name, &k.Scope, &k.Class, &k.Origin, &k.LastUsedAt, &k.ActsAsID, &k.Creator, &actsAs); err != nil {
+		var devices []uuid.UUID
+		var used bool
+		if err := r.Scan(&k.ID, &k.Prefix, &k.Name, &k.Scope, &k.Class, &k.Origin, &k.LastUsedAt, &k.ActsAsID, &k.Creator, &actsAs,
+			&k.CreatorName, &k.AllNumbers, &devices, &used); err != nil {
 			return k, err
+		}
+		inUse[k.ID] = used
+		if !k.AllNumbers {
+			k.Numbers = namesOf(numbers, devices)
 		}
 		if actsAs != "" {
 			k.ActsAs = ServiceName(User{Role: RoleService, Email: actsAs})
 		}
-		k.Retire = retiredKey(k.Class, k.Origin)
 		return k, nil
 	})
 	if err != nil {
 		return err
 	}
+	// The numbers whose key an account holds and no person does.
+	stranded := map[uuid.UUID][]uuid.UUID{}
+	strandedBy := func(account uuid.UUID) ([]uuid.UUID, error) {
+		if held, ok := stranded[account]; ok {
+			return held, nil
+		}
+		held, err := humanStrandedTx(ctx, tx, w.ID, account, nil)
+		if err != nil {
+			return nil, err
+		}
+		stranded[account] = held
+		return held, nil
+	}
 	var retired []uuid.UUID
-	for _, k := range w.Keys {
-		if k.Retire {
+	for i := range w.Keys {
+		k := &w.Keys[i]
+		var last []uuid.UUID
+		if k.ActsAsID != nil {
+			if last, err = strandedBy(*k.ActsAsID); err != nil {
+				return err
+			}
+		}
+		if k.Keep = keepKey(*k, inUse[k.ID], len(last) > 0); k.Keep == "" {
+			k.Retire = true
 			retired = append(retired, k.ID)
 		}
 	}
@@ -389,9 +518,11 @@ func retireWorkspaceTx(ctx context.Context, tx pgx.Tx, w *RetireWorkspace, apply
 		spared := false
 		for _, k := range w.Keys {
 			if k.ActsAsID != nil && *k.ActsAsID == s.UserID {
-				// A dry run's keys to retire act as it from this run.
-				s.acted = s.acted || k.Retire
-				spared = spared || !k.Retire
+				// A dry run's keys to retire act as it from this run. One kept
+				// for its number's sake waits as its account does: both go in
+				// a run after a person has the number's key.
+				s.acted = s.acted || k.Retire || k.Keep == KeepLastReader
+				spared = spared || (!k.Retire && k.Keep != KeepLastReader)
 			}
 		}
 		switch {
@@ -402,13 +533,13 @@ func retireWorkspaceTx(ctx context.Context, tx pgx.Tx, w *RetireWorkspace, apply
 		case s.kept:
 			s.Reason = KeptForItsKeys
 		default:
-			backed, err := everyGrantKeepsAHumanHolderTx(ctx, tx, w.ID, s.UserID)
+			held, err := strandedBy(s.UserID)
 			if err != nil {
 				return err
 			}
-			s.Remove = backed
-			if !backed {
-				s.Reason = KeptSoleReader
+			s.Remove = len(held) == 0
+			if !s.Remove {
+				s.Reason, s.SoleReaderOf = KeptSoleReader, namesOf(numbers, held)
 			}
 		}
 		if s.Remove && apply {

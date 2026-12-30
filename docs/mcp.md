@@ -102,13 +102,15 @@ MCP keeps working:
   connection names it. A consent records its connection first. The one
   exception is a content or AI renewal's new key, which acts as a fresh
   provisional account the same person invited: the reader lists its
-  grants before the renewal is recorded. This exception is pending the
-  owner's yes.
+  grants before the renewal is recorded. The owner accepted this exception
+  on 2026-11-18.
 - A connection's key is never retired. Old local MCP tokens are spared
   too, with the service accounts they act as, so a bundle imported
   earlier keeps reading until it is revoked in the console.
-- A new key in an old local token's shape that no consent issued is
-  retired with the general keys.
+- So is any key in an old local token's shape, one named "MCP · …", one
+  that acts as an assistant's account, and a read key used in the last 30
+  days: a local MCP server may run on it. The retirement's list says which
+  reason keeps each. Revoke by hand one that is no assistant's.
 
 ### Installing the hosted connector in one step
 

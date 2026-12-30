@@ -4158,8 +4158,8 @@ old cursor for up to its 25 seconds.
 ([a token's requests](contract.md#a-tokens-requests)):
 
 - The text switch off refuses every Read, metadata included. That is the
-  safe reading of "switches on outside access to content". A
-  metadata-only Read can come later.
+  safe reading of "switches on outside access to content". A Read
+  without the text can come later.
 - The attachments switch off withholds the sealed content of every row
   that carries an attachment (`withheld: "attachments"`), caption
   included. That content holds the media key, the CDN path and a legible
@@ -4204,9 +4204,9 @@ renewal's new key: the enclave's reader lists its grants with it (`GET
 A key that acts as an account a connection names is refused too, and
 while keys are narrowed no such key is issued.
 
-This exception is built, and pending the owner's yes: it is an auth
-change, so it needs his answer under 0049 (the platform's W46, Q1). Until
-then it stays as described here.
+The owner accepted this exception on 2026-11-18 (the platform's W46, Q1,
+answered in its W47 log). Recording a renewal's key before the relay, which
+would end it, comes later.
 
 That is the limit of the plan's L8 guard. An admin can still mint a
 30-minute read key acting as a provisional account of their own, and use
@@ -4217,17 +4217,25 @@ account's 30 minutes. Another person's fresh account, a consent in
 flight, is not theirs to act as. A self-hosted installation never turns
 tokens on, so nothing changes there.
 
-The retirement revokes the live keys of class `rest` and `cli` (0061's
-`api_key_class`). It also revokes a key in an MCP setup's or an old local
-token's shape whose origin is `rest` or `cli`: no consent issued it, and
-MCPPanel and 12b's M2L list only origin `legacy_mcp`, which the backfill
-alone writes. A connection's key is always spared.
+**DS69. A key that a live assistant or a live number could need is never
+retired** (the platform's rule of 2026-12-30). The retirement revokes the
+live keys of class `rest` and `cli` (0061's `api_key_class`), but for the six
+reasons of the store's `keepKey`, each printed beside its row
+([the table](contract.md#wappies-own-keys-under-tokens)). Until then it also
+revoked a key in an assistant's shape that no consent had issued. But the
+panel issues that very shape until tokens are on, and
+[a local MCP server](../packages/mcp/README.md) runs on a read key of any
+name. A key wrongly revoked cannot be given back, for nothing issues one any
+more. One wrongly kept is in the list with its name, and a person revokes it.
+So a read key goes only once it is 30 days unused, and the key of a number's
+last reader only once a person has the number's key: the retirement is run
+again then.
 
 It removes a standing service account only where no spared key acts as
 it, and where every number it holds a key of, at an epoch not retired,
 keeps another holder who is human: a person (user and membership not of
 role service), active, with Read, and no deadline
-(`everyGrantKeepsAHumanHolderTx`, which M2L reuses). That is stricter than
+(`humanStrandedTx`, whose rule M2L shares). That is stricter than
 `sole_key_holders`, where two standing services shield each other. The
 candidates are the accounts a retired key acted as, those an earlier
 report kept, and those a revoked old local token acted as (M2L revokes

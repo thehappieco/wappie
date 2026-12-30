@@ -288,12 +288,14 @@ func TestAKeysConnectionGoesWithIt(t *testing.T) {
 // apply, its revoked keys go and its report's per-key entries with them;
 // the row and its counts stay, so keys stay narrowed (apikeys.create, the
 // setup's gate, discovery); and a later retire-keys still removes a
-// service the earlier run kept, now that no key of the earlier run is left
-// to say a retired key acted as it.
+// service the earlier run kept, now that no key is left to say one acted
+// as it: the last reader's, which that run kept with it, was revoked by
+// hand and has gone.
 func TestTheRetirementReportLosesItsKeysAtThirteenMonths(t *testing.T) {
 	w := newRetireWorld(t)
 	ctx := context.Background()
 	c := w.retiring(t, "kept")
+	w.key(t, "deploy bot", store.ScopeFull, &w.owner, nil, nil, nil)
 	w.tokensOn(t)
 	first := w.apply(t)
 	if s := service(t, first, c.service); s.Remove || s.Reason != store.KeptSoleReader {
@@ -322,6 +324,7 @@ func TestTheRetirementReportLosesItsKeysAtThirteenMonths(t *testing.T) {
 	if _, err := w.apiKeys.IssueAsked(ctx, w.tenant.String(), "deploy bot", store.ScopeFull, &w.owner, nil, nil, nil); !errors.Is(err, store.ErrTokensAreThePlatforms) {
 		t.Fatalf("a panel's key: %v", err)
 	}
+	w.exec(t, `DELETE FROM api_keys WHERE acts_as = $1`, c.service)
 	w.reads(t, w.owner, c.number)
 	w.tokensOn(t)
 	if s := service(t, w.apply(t), c.service); !s.Remove || w.member(t, c.service) {

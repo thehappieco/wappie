@@ -1582,8 +1582,9 @@ on and tokens are on, and writes nothing then.
    them one back.
 3. **The dry run.** `whatserverd tokens retire-keys -dry-run`, as the
    server's user, in the `systemd-run` form above. It writes nothing. It
-   prints every live key with its name and its creator's sub or address,
-   and every standing service account.
+   prints every live key by its name, with its numbers, who made it and its
+   last use, and every standing service account. Each row that stays out
+   says why ([what stays out](contract.md#wappies-own-keys-under-tokens)).
    - The output goes to the owner only, through the platform in chat
      (the platform's W46, Q4). Never write it to a file, a log or a
      ticket, on either side. Do not redirect it or pipe it through
@@ -1616,6 +1617,11 @@ on and tokens are on, and writes nothing then.
      `services_kept`) or the printed summary, never by the journal.
 6. **The checks.** Revoked keys get 401, and their sockets close within a
    second. MCP keys and old local MCP tokens still work.
+7. **The rows that stayed out.** A key kept as `last_reader` waits for a
+   person to have its number's key, and a read key in use for its program to
+   move to a platform token and 30 days without a use. Run the whole step
+   again then, from the dry run. One that is no assistant's can be revoked
+   by hand before (`apikeys.revoke`), by the owner's word.
 
 **Run it again after M2L.** 12b's M2L revokes old local MCP tokens and
 may keep a token's service account while a number has no other human
@@ -1632,7 +1638,9 @@ key it revoked by workspace, prefix, name, class, its creator's
 platform sub or email address, and the service it acted as. Those
 entries go 13 months after the run, with the ended keys themselves. The
 counts, the OS user, and each service account it kept (by user id, so a
-later run finds it) stay. A restore brings the entries back until the
+later run finds it) stay. A person whose closed account is forgotten goes
+from the entries at once: the keys they made name no creator, and the rows of
+their personal workspace go. A restore brings the entries back until the
 next hourly pass. 0061's down-step drops the table. The site's privacy
 text must list this beside the ended keys before the first apply.
 

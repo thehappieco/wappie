@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"time"
 
 	"whatserver2/internal/store"
@@ -13,13 +15,14 @@ import (
 // whatserverd tokens retire-keys -dry-run | -apply -confirm N (step 7's
 // plan, 7.2): an operator's command, never a migration, since self-hosted
 // installations run the same migrations. It refuses unless the contract
-// is on and tokens are on. The dry run prints, per workspace, every live
-// key (prefix, what it would do, class, origin, scope, name, the service
-// it acts as, its creator's sub or address, its last use) and every
-// standing service account (remove, or kept and why), and writes nothing;
-// the owner reads it, through the platform, before the apply. The apply
-// revokes the keys of class rest and cli, and those in an MCP shape that
-// no consent issued (origin rest or cli), removes the services, and
+// is on and tokens are on. The dry run prints a list the owner can read,
+// through the platform, before the apply: per workspace, by its name, every
+// live key by its own, with its numbers, its creator and the service it acts
+// as by theirs, its last use, and what it would do; and every standing
+// service account (remove, or kept). Each row that stays out says why
+// (keyKeptWhy, keptWhy). It writes nothing. The apply revokes every key but
+// those a live assistant or a live number could need (the store's keepKey,
+// the platform's rule of 2026-12-30), removes the services, and
 // records the run (key_retirements); -confirm must be the dry run's count
 // of keys to revoke. Run again, it revokes nothing, and may remove a
 // service kept before. Its log line, on the command's stdout with the
@@ -27,6 +30,16 @@ import (
 // modes and every workspace's row until it commits, so the contract's
 // feeds, the mode switches and captures wait for that fraction of a
 // second.
+
+// keyKeptWhy says why a key stays out, in words for the owner.
+var keyKeptWhy = map[string]string{
+	store.KeepConnection:     "an assistant's connection uses it",
+	store.KeepSetup:          "an assistant is being connected with it; it ends by itself within 31 minutes",
+	store.KeepLocalAssistant: "it is an assistant's on a person's computer, or looks like one; revoke it by hand if it is not",
+	store.KeepAssistantName:  "its name, or the account it acts as, is an assistant's; revoke it by hand if it is not",
+	store.KeepLastReader:     "it acts as the only account that reads a number no person reads; give a person that number's key first",
+	store.KeepReadInUse:      "it read something in the last 30 days, and an assistant could be reading with it; revoke it by hand, or run this again once it is 30 days unused",
+}
 
 // keptWhy says why a standing service account is kept.
 var keptWhy = map[string]string{
@@ -98,32 +111,39 @@ func printRetirement(out io.Writer, r store.KeyRetirement, apply bool) {
 		}
 		p("workspace %s %q", w.ID, w.Name)
 		for _, k := range w.Keys {
-			did := keep
+			did := keep + ": " + keyKeptWhy[k.Keep]
 			if k.Retire {
 				did = revoke
 			}
-			origin, actsAs, creator, used := "-", "-", "-", "never"
+			origin, actsAs, creator, used, numbers := "-", "none", "the command line", "never", "all"
 			if k.Origin != "" {
 				origin = k.Origin
 			}
 			if k.ActsAs != "" {
 				actsAs = k.ActsAs
 			}
-			if k.Creator != "" {
-				creator = k.Creator
+			if k.CreatorName != "" {
+				creator = k.CreatorName
 			}
 			if k.LastUsedAt != nil {
 				used = k.LastUsedAt.UTC().Format(time.RFC3339)
 			}
-			p("  key %s  %s  class %s  origin %s  scope %s  name %q  acts as %s  creator %s  last used %s", k.Prefix, did, k.Class, origin,
-				k.Scope, k.Name, actsAs, creator, used)
+			if !k.AllNumbers {
+				numbers = quoted(k.Numbers)
+			}
+			p("  key %q (%s)  %s", k.Name, k.Prefix, did)
+			p("    may %s, on numbers: %s; acts as: %s; made by: %s; last used: %s; class %s, origin %s", k.Scope, numbers, actsAs, creator, used, k.Class, origin)
 		}
 		for _, s := range w.Services {
 			if s.Remove {
-				p("  service %s (%s)  %s", s.Name, s.UserID, map[bool]string{true: "removed", false: "remove"}[apply])
+				p("  service %q (%s)  %s", s.Name, s.UserID, map[bool]string{true: "removed", false: "remove"}[apply])
 				continue
 			}
-			p("  service %s (%s)  %s: %s", s.Name, s.UserID, keep, keptWhy[s.Reason])
+			why := keptWhy[s.Reason]
+			if len(s.SoleReaderOf) > 0 {
+				why += ": " + quoted(s.SoleReaderOf)
+			}
+			p("  service %q (%s)  %s: %s", s.Name, s.UserID, keep, why)
 		}
 	}
 	if apply {
@@ -132,4 +152,16 @@ func printRetirement(out io.Writer, r store.KeyRetirement, apply bool) {
 	}
 	p("keys to revoke: %d; service accounts to remove: %d; kept that a retired key acts as: %d", r.Revoke, r.Removed, r.Kept)
 	p("apply with: whatserverd tokens retire-keys -apply -confirm %d", r.Revoke)
+}
+
+// quoted is a list of names, each in quotes, or "none".
+func quoted(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = strconv.Quote(n)
+	}
+	return strings.Join(out, ", ")
 }

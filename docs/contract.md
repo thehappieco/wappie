@@ -1058,24 +1058,40 @@ general key. Discovery then lists `tokens.platform.v1`.
   names it. The one exception is a key acting as a fresh provisional
   account the same person invited, which no connection names yet: a
   content or AI renewal's new key, which the reader uses before the
-  renewal is recorded. This exception is pending the owner's yes
+  renewal is recorded. The owner accepted this exception on 2026-11-18
   ([decisions](decisions.md#platform-tokens-in-wappie-step-7)).
 
 ```
 whatserverd tokens retire-keys -dry-run|-apply -confirm N
 ```
 
-It refuses unless the contract is on and tokens are on. `-dry-run` prints,
-per workspace, every live key (prefix, revoke or keep, class, origin,
-scope, name, the service it acts as, its creator, its last use) and every
-standing service account (remove, or keep and why), and writes nothing.
-`-apply -confirm N` revokes the keys of class `rest` and `cli`, and those
-in an MCP shape that no consent issued. It removes each standing service
-account a retired key acted as, where every number it holds a key of
-keeps another holder who is human. Then it records the run. `N` must be the dry run's count of keys
-to revoke, or nothing is written. A connection's key, a setup in flight
-and an old local MCP token are spared. Run again, it revokes nothing, and
-removes a service kept before that now has a human holder. The apply
+It refuses unless the contract is on and tokens are on. `-dry-run` prints a
+list the owner can read, and writes nothing. Per workspace, by name, it has
+every live key (its name and prefix, revoke or keep, what it may do and on
+which numbers, the service it acts as, who made it, its last use, its class
+and origin) and every standing service account (remove, or keep). A number is
+named by its label, never by its phone number.
+
+**What stays out**, each row with its reason in the list (the platform's rule
+of 2026-12-30: any row that a live assistant or a live number could need). A
+revoked key never comes back, and a kept one is revoked by hand
+(`apikeys.revoke`), so a doubt keeps:
+
+| Reason in the store | The key |
+|---|---|
+| `connection` | an assistant's connection names it |
+| `setup` | it has the shape of an MCP setup's key, which ends by itself within 31 minutes |
+| `local_assistant` | it has the shape of an old local MCP token, whatever issued it |
+| `assistant_name` | its name starts "MCP · ", or it acts as an `mcp-…` account |
+| `last_reader` | it acts as the only account that holds a number's key: no person does |
+| `read_in_use` | a read key used in the last 30 days: a local MCP server runs on a read key of any name |
+
+`-apply -confirm N` revokes every other live key. It removes each standing
+service account a retired key acted as, where every number it holds a key of
+keeps another holder who is human. Then it records the run. `N` must be the
+dry run's count of keys to revoke, or nothing is written. Run again, it
+revokes a key that has no reason to stay any more, and removes a service kept
+before that now has a human holder. The apply
 holds the modes and every workspace's row until it commits. The token
 feed, the account feed, the settings feed, the `contract mode` and
 `contract tokens` switches, and captures wait for it, so run it while the

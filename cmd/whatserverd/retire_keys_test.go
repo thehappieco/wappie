@@ -62,6 +62,17 @@ func TestRetireKeysCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix, _, _ := strings.Cut(key, ".")
+	// One the apply leaves out, on a number by its name.
+	device, err := store.NewDevices(pool).Create(ctx, tenant.String(), "Vendas", "passive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err = keys.IssueActingAsForDevices(ctx, tenant.String(), "phone", store.ScopeRead, &owner.ID, nil, []uuid.UUID{uuid.MustParse(device.ID)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, _, _ := strings.Cut(key, ".")
+	execSQL(t, pool, `UPDATE api_keys SET last_used_at = clock_timestamp() WHERE prefix = $1`, kept)
 	logged := &everyLine{}
 	a := &app{log: slog.New(logged), pools: &pg.Pools{Live: pool, History: pool, API: pool}}
 
@@ -76,8 +87,10 @@ func TestRetireKeysCommand(t *testing.T) {
 	}
 	dry := out.String()
 	for _, want := range []string{"dry run, nothing written", `workspace ` + tenant.String() + ` "Piloto A"`,
-		"key " + prefix + "  revoke  class rest  origin rest  scope read  name \"orders\"  acts as erp  creator owner@acme.test  last used never",
-		"service erp (" + erp.ID.String() + ")  remove", "keys to revoke: 1;", "apply with: whatserverd tokens retire-keys -apply -confirm 1"} {
+		`key "orders" (` + prefix + `)  revoke` + "\n",
+		"may read, on numbers: all; acts as: erp; made by: owner@acme.test; last used: never; class rest, origin rest",
+		`key "phone" (` + kept + `)  keep: it read something in the last 30 days`, `may read, on numbers: "Vendas"; acts as: none`,
+		`service "erp" (` + erp.ID.String() + ")  remove", "keys to revoke: 1;", "apply with: whatserverd tokens retire-keys -apply -confirm 1"} {
 		if !strings.Contains(dry, want) {
 			t.Errorf("the dry run lacks %q:\n%s", want, dry)
 		}
@@ -89,7 +102,7 @@ func TestRetireKeysCommand(t *testing.T) {
 	if err := retireKeys(ctx, a, true, 1, &out); err != nil {
 		t.Fatal(err)
 	}
-	if done := out.String(); !strings.Contains(done, "key "+prefix+"  revoked") || !strings.Contains(done, "revoked 1 keys; removed 1 service") {
+	if done := out.String(); !strings.Contains(done, `key "orders" (`+prefix+")  revoked\n") || !strings.Contains(done, `key "phone" (`+kept+")  kept: ") || !strings.Contains(done, "revoked 1 keys; removed 1 service") {
 		t.Fatalf("the apply:\n%s", done)
 	}
 	// The log holds the prefix and the service's name, never a key's name
@@ -173,5 +186,21 @@ func TestMaintainOnceDeletesEndedKeys(t *testing.T) {
 	}
 	if len(logged.lines) != 1 || !strings.HasPrefix(logged.lines[0], "ended api keys kept: their connection has not ended keys=1") {
 		t.Fatalf("the pass's warnings: %q", logged.lines)
+	}
+}
+
+// TestEveryKeptRowSaysWhy: each reason the store keeps a key or a service
+// for has its words in the list.
+func TestEveryKeptRowSaysWhy(t *testing.T) {
+	for _, reason := range []string{store.KeepConnection, store.KeepSetup, store.KeepLocalAssistant, store.KeepAssistantName, store.KeepLastReader,
+		store.KeepReadInUse} {
+		if keyKeptWhy[reason] == "" {
+			t.Errorf("a key kept for %q says nothing", reason)
+		}
+	}
+	for _, reason := range []string{store.KeptNoRetiredKey, store.KeptSparedKey, store.KeptSoleReader, store.KeptForItsKeys} {
+		if keptWhy[reason] == "" {
+			t.Errorf("a service kept for %q says nothing", reason)
+		}
 	}
 }
