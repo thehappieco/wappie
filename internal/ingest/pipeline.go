@@ -372,9 +372,12 @@ func (p *Pipeline) Ingest(ctx context.Context, env domain.Envelope) (Result, err
 // Without one, a live message or one we sent carries the time of receipt, which
 // is when it happened, give or take its delivery. A past message carries none:
 // it reached this server at the link and not when it was sent, and that time
-// would put an old conversation at the top of the list as new.
+// would put an old conversation at the top of the list as new. Unless its date
+// is up to a day ahead: a phone whose clock or time zone is wrong wrote it, and
+// the message is among its newest.
 func whenOf(env domain.Envelope, received time.Time) time.Time {
-	if env.Source == domain.SourceHistory && !domain.Plausible(env.Timestamp, received) {
+	if env.Source == domain.SourceHistory && !domain.Plausible(env.Timestamp, received) &&
+		(env.Timestamp.Before(received) || env.Timestamp.After(received.Add(24*time.Hour))) {
 		return time.Time{}
 	}
 	return domain.When(env.Timestamp, received)

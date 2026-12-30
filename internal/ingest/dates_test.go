@@ -116,7 +116,7 @@ func TestAPastMessagesDateIsHeldToItsReceipt(t *testing.T) {
 	conv := conversation(good)
 	conv.MuteEndTime = proto.Uint64(math.MaxInt64 / 4)
 	conv.Name = proto.String("Fulano")
-	bad := map[string]uint64{"none": 0, "1970": 1, "tomorrow": uint64(time.Now().Add(24 * time.Hour).Unix()),
+	bad := map[string]uint64{"none": 0, "1970": 1, "next week": uint64(time.Now().Add(7 * 24 * time.Hour).Unix()),
 		"2090": 3_786_912_000, "10000": 253_402_300_800, "the largest": math.MaxUint64}
 	for id, secs := range bad {
 		m := historyMsg(id, text("b"), false)
@@ -137,6 +137,21 @@ func TestAPastMessagesDateIsHeldToItsReceipt(t *testing.T) {
 	c := f.chat(t, chatJID.String())
 	if c.LastTS == nil || !c.LastTS.Equal(sane) || c.Unread != 0 {
 		t.Errorf("the conversation is dated %v with %d unread, want %v and none", c.LastTS, c.Unread, sane)
+	}
+}
+
+// A phone an hour fast dates its newest messages ahead: they keep their place.
+func TestAPastMessageOfAFastPhoneIsTheNewest(t *testing.T) {
+	f := newFixture(t)
+	old, fast := historyMsg("old", text("a"), false), historyMsg("fast", text("b"), false)
+	old.Message.MessageTimestamp = proto.Uint64(uint64(time.Now().Add(-90 * 24 * time.Hour).Unix()))
+	fast.Message.MessageTimestamp = proto.Uint64(uint64(time.Now().Add(time.Hour).Unix()))
+	f.deliver(t, f.router(t), bootstrap(conversation(fast, old)), 2)
+	if at := f.page(t, chatJID.String())["fast"].TS; !isNow(at) {
+		t.Errorf("the message is dated %v, want its receipt", at)
+	}
+	if c := f.chat(t, chatJID.String()); !isNow(c.LastTS) || c.Unread != 0 {
+		t.Errorf("the conversation is dated %v with %d unread, want its receipt and none", c.LastTS, c.Unread)
 	}
 }
 

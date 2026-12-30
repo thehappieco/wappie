@@ -45,31 +45,25 @@ func (m *Messages) Scan(ctx context.Context, tenant, device uuid.UUID, filter Sc
 		// regardless of its sequence.
 		cursor.TS, cursor.Seq = rounded, 0
 	}
-	// matching is the matches among some of the rows, by their time at; the
-	// split keeps the index messages_by_device_time (dates.go).
-	matching := func(some, at string) string {
-		return `(SELECT m.uid FROM messages m
-			 WHERE m.device_id = $1 AND ` + some + `
-			   AND ` + at + ` >= $2
-			   AND ` + at + ` < $3
+	err := pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
+		at, err := orderSQL(ctx, tx, `(SELECT 1) AS k`, `m.device_id = $1`, device)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `
+			SELECT `+rowColumns+`
+			  FROM messages m LEFT JOIN media md ON md.message_uid = m.uid
+			 WHERE m.device_id = $1
+			   AND `+at+` >= $2
+			   AND `+at+` < $3
 			   AND ($4::boolean OR m.sender_key = ANY($5::text[])
 			        OR m.sender_lid = ANY($5::text[]) OR m.sender_pn = ANY($5::text[]))
 			   AND ($6::boolean OR m.chat_key = ANY($7::text[]))
 			   AND ($8::boolean IS NULL OR m.is_from_me = $8)
 			   AND ($9::text = '' OR m.type = $9)
 			   AND ($10::text = '' OR m.kind = $10)
-			   AND ($11::boolean OR (` + at + `,m.seq) < ($12::timestamptz,$13::bigint))
-			 ORDER BY ` + at + ` DESC,m.seq DESC
-			 LIMIT $14)`
-	}
-	err := pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT `+rowColumns+`
-			  FROM (`+matching(plainRows, plainWhen)+`
-			        UNION ALL
-			        `+matching(oddRows, `m.created_at`)+`) found
-			  JOIN messages m USING (uid) LEFT JOIN media md ON md.message_uid = m.uid
-			 ORDER BY `+whenSQL("m")+` DESC,m.seq DESC
+			   AND ($11::boolean OR (`+at+`,m.seq) < ($12::timestamptz,$13::bigint))
+			 ORDER BY `+at+` DESC,m.seq DESC
 			 LIMIT $14`, device, timestampCeiling(filter.From), timestampCeiling(filter.Until),
 			len(filter.SenderKeys) == 0, filter.SenderKeys, len(filter.ChatKeys) == 0, filter.ChatKeys,
 			filter.FromMe, string(filter.Type), string(filter.Kind), before.TS.IsZero(), cursor.TS, cursor.Seq, limit)

@@ -3,9 +3,13 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"math/rand"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"whatserver2/internal/domain"
@@ -124,6 +128,93 @@ func TestTheBoundsAgree(t *testing.T) {
 		}
 		if got, want := rows[0].TS != nil, domain.Plausible(at, now); got != want {
 			t.Errorf("%v: read %v, domain says %v", at, got, want)
+		}
+	}
+}
+
+// Page and Scan give each row once and in order, over ten years with ties and
+// undated rows, plain first and then with dates an older build let in.
+func TestOddDatesKeepOrderAndPaging(t *testing.T) {
+	ctx := context.Background()
+	m, tenant, device, pool := chatFixtureWithPool(t)
+	r := rand.New(rand.NewSource(7))
+	chats := []string{"155501000771@s.whatsapp.net", "999000111@lid"}
+	now := time.Now().Truncate(time.Second)
+	for i := range 160 {
+		at := now.Add(-time.Duration(r.Intn(10*365*24/600)) * 600 * time.Hour)
+		if i%10 == 0 {
+			at = time.Time{}
+		}
+		if _, err := m.Insert(ctx, store.InsertMessage{UID: uuid.New(), TenantID: tenant, DeviceID: device, WAID: fmt.Sprint(i),
+			ChatKey: chats[r.Intn(2)], TS: at, Kind: domain.KindMessage, Type: domain.TypeText, Source: domain.SourceHistory,
+			ContentKeyID: 1, BodySealed: []byte("x")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, odd := range []bool{false, true} {
+		if odd {
+			inTenantTx(ctx, t, pool, tenant, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `UPDATE messages SET ts = (ARRAY['infinity','-infinity','2090-01-01','10000-01-01','1200-01-01 BC','2008-12-31'])[1+seq%6]::timestamptz WHERE seq % 5 = 1`)
+				if err != nil {
+					return err
+				}
+				_, err = tx.Exec(ctx, `UPDATE messages SET created_at = created_at - (seq % 7) * interval '400 days'`)
+				return err
+			})
+		}
+		// By date, or by when the row was stored.
+		type k struct {
+			id  string
+			at  time.Time
+			seq int64
+		}
+		var want []k
+		inTenantTx(ctx, t, pool, tenant, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, `SELECT wa_id, CASE WHEN ts BETWEEN '2009-01-01Z' AND now() + interval '10 min' THEN ts ELSE created_at END, seq FROM messages`)
+			if err != nil {
+				return err
+			}
+			want, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (x k, err error) { err = r.Scan(&x.id, &x.at, &x.seq); return })
+			return err
+		})
+		slices.SortFunc(want, func(a, b k) int {
+			if c := a.at.Compare(b.at); c != 0 {
+				return c
+			}
+			return int(a.seq - b.seq)
+		})
+		var ids []string
+		for _, w := range want {
+			ids = append(ids, w.id)
+		}
+		for _, limit := range []int{1, 2, 7, 33, 500} {
+			for what, read := range map[string]func(store.Cursor) ([]store.Row, error){
+				"page": func(c store.Cursor) ([]store.Row, error) { return m.Page(ctx, tenant, device, chats, c, limit) },
+				"scan": func(c store.Cursor) ([]store.Row, error) {
+					return m.Scan(ctx, tenant, device, store.ScanFilter{From: now.AddDate(-30, 0, 0), Until: now.Add(time.Hour)}, c, limit)
+				},
+			} {
+				var got []string
+				var c store.Cursor
+				for range 400 {
+					rows, err := read(c)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(rows) == 0 {
+						break
+					}
+					var p []string
+					for _, x := range rows {
+						p = append(p, x.WAID)
+					}
+					got = append(p, got...)
+					c = store.Before(rows)
+				}
+				if !slices.Equal(got, ids) {
+					t.Errorf("odd=%v %s limit %d: %d rows want %d, order differs", odd, what, limit, len(got), len(ids))
+				}
+			}
 		}
 	}
 }
