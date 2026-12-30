@@ -195,8 +195,10 @@ func TestRecoveryNoticeSwitchEndToEnd(t *testing.T) {
 }
 
 // An account document's address_book, new in kit v0.13.0, is not stored:
-// what Wappie keeps of a document is what it kept with the kit before. One
-// the kit refuses refuses the whole document (DS64).
+// what Wappie keeps of a document is what it kept with the kit before. A
+// malformed one, since kit v0.14.0, reads as absent and leaves the rest of
+// the document to count, a revocation in it among them; any other member is
+// held as strictly as ever (DS64).
 func TestAddressBookIsNotStored(t *testing.T) {
 	const doc = `{"v":1,"type":"account","app":"wappie","sub":"0190a1b2-1111-7222-8333-444455556666",
 		"generation":"0190a1b2-1111-7222-8333-444455556667","version":3,"status":"closed","disabled_at":null,
@@ -228,7 +230,22 @@ func TestAddressBookIsNotStored(t *testing.T) {
 	if with, without := stored(book), stored(""); with != without || strings.Contains(with, "address_book") {
 		t.Errorf("stored with an address_book\n%s, without\n%s", with, without)
 	}
-	if _, err := read(`,"address_book":{"book_id":"x"}`); err == nil {
-		t.Error("a malformed address_book no longer refuses the document: DS64 says it does")
+	for name, bad := range map[string]string{
+		"a bad id":         `,"address_book":{"book_id":"x"}`,
+		"another type":     `,"address_book":"allowed"`,
+		"an unknown state": strings.Replace(book, "allowed", "perhaps", 1),
+		"given twice":      book + book,
+	} {
+		d, err := read(bad)
+		if err != nil || d.AddressBook != nil || !d.AddressBookMalformed {
+			t.Errorf("%s: DS64 says a malformed address_book reads as absent, and is told: %+v, malformed %v, %v", name, d.AddressBook, d.AddressBookMalformed, err)
+			continue
+		}
+		if with, without := stored(bad), stored(""); with != without {
+			t.Errorf("%s: stored\n%s, without\n%s", name, with, without)
+		}
+	}
+	if _, err := read(`,"address_book":{"book_id":"x"},"sessions_revoked_at":"yesterday"`); err == nil {
+		t.Error("a malformed address_book let another malformed member through")
 	}
 }

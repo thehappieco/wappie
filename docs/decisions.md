@@ -3836,9 +3836,12 @@ once the platform gave its word. Neither is guessed from a time.
 
 *The kit's address book is left alone.* Kit v0.13.0 reads a new member of the
 account's document, `address_book`. Nothing here uses it, so `DocOf` drops it
-and `contract_accounts.doc` holds what it held with v0.12.0. One thing does
-change, in every mode: a malformed `address_book` was ignored and now refuses
-the account's whole document, as any other malformed member does.
+and `contract_accounts.doc` holds what it held with v0.12.0. With v0.13.0 a
+malformed `address_book` refused the account's whole document, and so the page
+of the feed that held it. Since v0.14.0, which came with step 7's v0.16.0, it
+reads as absent and the rest of the document counts, as before v0.13.0; every
+other malformed member still refuses the document
+(`TestAddressBookIsNotStored`).
 
 *A disabled account's notice waits*, as its workspaces' notices do, and goes
 when the account is active again.
