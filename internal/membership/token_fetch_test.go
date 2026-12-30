@@ -58,9 +58,11 @@ func TestATokenGrantNeedsAFreshSignedGET(t *testing.T) {
 	tok := uuid.MustParse(id)
 	gets := func() int { return w.fake.Count(contracttest.CallToken) }
 
-	stale := time.Now().Add(-61 * time.Second)
+	// In microseconds, as the database keeps a time: Linux's clock counts
+	// nanoseconds, and a time compared with its stored self would differ.
+	stale := time.Now().Add(-61 * time.Second).Truncate(time.Microsecond)
 	w.setFetched(t, tok, stale)
-	before, sent := gets(), time.Now()
+	before, sent := gets(), time.Now().Truncate(time.Microsecond)
 	if err := w.members.FetchToken(ctx, w.home, tok); err != nil {
 		t.Fatalf("the GET: %v", err)
 	}
