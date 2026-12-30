@@ -1257,6 +1257,9 @@ func TestEveryGrantCountJoinsAMembership(t *testing.T) {
 		// leaves a token's identity out (contract_apply_account_test.go
 		// sweeps one).
 		{"the orphans' sweep", "contract_apply_orphans.go", "SELECT DISTINCT o.user_id FROM device_key_grants o", "orphanServiceSQL"},
+		// The same accounts, whose ended keys the 13-month deletion keeps for
+		// that sweep (accountsMark).
+		{"the orphans' ended keys", "apikeys_retention.go", "SELECT 1 FROM device_key_grants o", "orphanServiceSQL"},
 		// Its $3 is planSim.members' people, read from the memberships and
 		// the documents: a token's identity is in neither.
 		{"a plan's stranded numbers", "contract_plan.go", "WHERE g.tenant_id = $1 AND g.user_id = $2", "AND h.user_id <> g.user_id AND h.user_id = ANY ($3)"},
