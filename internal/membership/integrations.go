@@ -121,10 +121,8 @@ func integrationRow(in store.ContractIntegration, measured time.Time) (kc.AIInte
 		}
 		at := kc.T(ended)
 		row.EndedAt = &at
-		switch {
-		case slices.Contains(kc.EndReasons(), in.RevokeReason):
-			row.EndReason = codeOf(in.RevokeReason)
-		case mcpview.Live(in.Status):
+		row.EndReason = sentEndReason(in.RevokeReason)
+		if row.EndReason == nil && mcpview.Live(in.Status) {
 			// Past its deadline, before the janitor writes it.
 			row.EndReason = codeOf(store.ReasonExpired)
 		}

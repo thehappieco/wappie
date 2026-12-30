@@ -193,10 +193,8 @@ func connectionRow(c store.ContractMCPConnection, measured time.Time) (kc.MCPCon
 		}
 		at := kc.T(ended)
 		row.EndedAt = &at
-		switch {
-		case slices.Contains(kc.EndReasons(), c.RevokeReason):
-			row.EndReason = codeOf(c.RevokeReason)
-		case mcpview.Live(c.Status):
+		row.EndReason = sentEndReason(c.RevokeReason)
+		if row.EndReason == nil && mcpview.Live(c.Status) {
 			// Past its deadline, before the janitor writes it.
 			row.EndReason = codeOf(store.ReasonExpired)
 		}

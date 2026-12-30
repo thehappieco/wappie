@@ -356,7 +356,7 @@ JavaScript changes the reader's PCR0, so the client's pin moves only in a
 reader release. Between reader releases `go.mod` alone may move ahead, for
 the server (it went from v0.5.0 to v0.12.0 with the client on v0.3.0, until
 the client moved to v0.12.0 for the reader release after 0.6.1, and is at
-v0.13.0 with the client on v0.12.0 since); it never
+v0.16.0 with the client on v0.12.0 since); it never
 trails the client. `TestKitVersionsAgree` checks that, and that the client's
 manifest, its lockfile and every package linking it name the same asset.
 

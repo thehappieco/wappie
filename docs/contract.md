@@ -1780,7 +1780,7 @@ client's id.
 | `integrations[].cap` | never `null`: `limit` the least of the row's own cap and the sealed budget, `used` its charged tokens of the measure's month (UTC; never clamped to the limit), `period` `month` |
 | `integrations[].items` | the numbers the sealed configuration covers |
 | `integrations[].alerts[]` | the stored alerts, their empty function or provider `null` |
-| `integrations[].ended_at`, `end_reason` | only beside `ended`: `revoked_at` (the deadline for one expired) and `revoke_reason`; one live past its deadline, before the janitor writes it, ends at its deadline, `expired` |
+| `integrations[].ended_at`, `end_reason` | only beside `ended`: `revoked_at` (the deadline for one expired) and `revoke_reason`, `null` for one that a recovery ended: `credentials_revoked` is the kit's word since v0.16.0 and Wappie does not send it yet (`sentEndReasons`, DS67); one live past its deadline, before the janitor writes it, ends at its deadline, `expired` |
 
 A workspace Wappie has no tenants row of sends true zeros: `ai_enabled`
 false, empty lists, the server's own off lists. A row whose stored

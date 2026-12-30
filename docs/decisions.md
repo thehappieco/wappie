@@ -3917,6 +3917,22 @@ identity it can fill, or whose key counts.
 Tests: `places_test.go` in `internal/store`, `no_place_test.go` in
 `internal/membership`, `internal/migrate` and `cmd/whatserverd`.
 
+## The kit's words are not Wappie's by themselves (2026-12-29)
+
+**DS67. Wappie keeps its own list of the end reasons it sends.** Until kit
+v0.15.0 a stored reason went to the platform when `kc.EndReasons` had it. Kit
+v0.16.0 adds `credentials_revoked`, which Wappie has stored since 0057 for
+what a recovery ended, so the bump alone would have started to send it, in a
+section that a platform on an earlier kit refuses whole. The list is now
+`sentEndReasons`, the kit's fourteen of v0.15.0, and a test writes it out and
+names what is held back (`TestTheEndReasonsSentArePinned`). An assistant that a
+recovery ended is sent as before: `revoked`, its time, and no reason.
+
+*Step 7 does not need the word.* The bump is for the token part's test server
+and its fixes. Sending it is a change of its own, one line, once the platform
+is told: from the first one sent, neither side goes back below the release
+that knows it.
+
 ## Platform tokens in Wappie (step 7)
 
 The platform's design of 2026-10-26 (`contract-tokens-and-settings.md`,
