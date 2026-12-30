@@ -24,7 +24,7 @@ func (m *mails) send(context.Context) error { m.n++; return nil }
 
 func check(t *testing.T, dir string, newest, at time.Time, send func(context.Context) error, want Outcome) {
 	t.Helper()
-	got, err := Check(context.Background(), dir, newest, at, send)
+	got, err := Check(context.Background(), dir, newest, at, false, send)
 	if err != nil || got != want {
 		t.Fatalf("copy of %s at %s: %d, %v; want %d", newest, at, got, err, want)
 	}
@@ -54,11 +54,33 @@ func TestBackupAlertWindow(t *testing.T) {
 	}
 }
 
+// More to tell is mailed though the newest copy is young, in the same window
+// as a late one: one mail a day, whatever it is about.
+func TestBackupAlertMoreToTell(t *testing.T) {
+	dir, m := t.TempDir(), &mails{}
+	for _, tc := range []struct {
+		at   time.Time
+		more bool
+		want Outcome
+	}{
+		{now, false, OnTime}, {now, true, Sent}, {now.Add(Window - time.Second), true, AlreadyMailed},
+		{now.Add(Window), false, OnTime}, {now.Add(Window), true, Sent},
+	} {
+		if got, err := Check(context.Background(), dir, now.Add(-time.Hour), tc.at, tc.more, m.send); err != nil || got != tc.want {
+			t.Fatalf("%v, more %v: %v, %v", tc.at, tc.more, got, err)
+		}
+	}
+	check(t, dir, late, now.Add(Window), m.send, AlreadyMailed)
+	if m.n != 2 {
+		t.Fatalf("%d mails", m.n)
+	}
+}
+
 // A stamp a little ahead is a fresh copy; one further ahead is an error, and
 // writes nothing.
 func TestBackupAlertFutureStamp(t *testing.T) {
 	dir, m := t.TempDir(), &mails{}
-	if _, err := Check(context.Background(), dir, now.Add(MaxAhead+time.Second), now, m.send); err == nil || !strings.Contains(err.Error(), "in the future") {
+	if _, err := Check(context.Background(), dir, now.Add(MaxAhead+time.Second), now, true, m.send); err == nil || !strings.Contains(err.Error(), "in the future") {
 		t.Fatalf("err = %v", err)
 	}
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
@@ -76,12 +98,12 @@ func TestBackupAlertFailedSendRetries(t *testing.T) {
 	dir, m := t.TempDir(), &mails{}
 	refused := errors.New("mailer: SMTP connection failed")
 	fail := func(context.Context) error { return refused }
-	if _, err := Check(context.Background(), dir, late, now, fail); !errors.Is(err, refused) {
+	if _, err := Check(context.Background(), dir, late, now, false, fail); !errors.Is(err, refused) {
 		t.Fatalf("err = %v", err)
 	}
 	check(t, dir, late, now.Add(time.Minute), m.send, Sent)
 	next := now.Add(25 * time.Hour)
-	if _, err := Check(context.Background(), dir, late, next, fail); !errors.Is(err, refused) {
+	if _, err := Check(context.Background(), dir, late, next, false, fail); !errors.Is(err, refused) {
 		t.Fatalf("err = %v", err)
 	}
 	if st, err := load(filepath.Join(dir, StateFile)); err != nil || !st.Mailed.Equal(now.Add(time.Minute)) {
@@ -110,7 +132,7 @@ func TestBackupAlertConcurrentRuns(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			if _, err := Check(context.Background(), dir, late, now, func(context.Context) error { sent.Add(1); return nil }); err != nil {
+			if _, err := Check(context.Background(), dir, late, now, false, func(context.Context) error { sent.Add(1); return nil }); err != nil {
 				t.Error(err)
 			}
 		})
@@ -132,7 +154,7 @@ func TestBackupAlertUnreadableState(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, newest := range []time.Time{late, now} {
-			if _, err := Check(context.Background(), dir, newest, now, m.send); err == nil || !strings.Contains(err.Error(), StateFile) {
+			if _, err := Check(context.Background(), dir, newest, now, false, m.send); err == nil || !strings.Contains(err.Error(), StateFile) {
 				t.Errorf("%q: err = %v", content, err)
 			}
 		}
@@ -140,7 +162,7 @@ func TestBackupAlertUnreadableState(t *testing.T) {
 			t.Errorf("%q became %q, %v", content, b, err)
 		}
 	}
-	if _, err := Check(context.Background(), filepath.Join(t.TempDir(), "gone"), now, now, m.send); err == nil {
+	if _, err := Check(context.Background(), filepath.Join(t.TempDir(), "gone"), now, now, false, m.send); err == nil {
 		t.Error("no directory: no error")
 	}
 	if m.n != 0 {
