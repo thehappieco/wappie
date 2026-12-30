@@ -2095,6 +2095,10 @@ const (
 	ErrCodeTokenUnconfirmed  = "token_unconfirmed"
 	ErrCodeTokenNoRead       = "token_no_read"
 
+	// ErrCodeAPIPaused answers every frame of a platform token but ping
+	// while its workspace's api is off in an entitlements document that
+	// says enforce (the platform's spec, 15.3). The socket stays open.
+	ErrCodeAPIPaused = "api_paused"
 	// ErrCodeMaintenance answers what a maintenance start refuses: a
 	// hello with an API key or a platform token, and a frame that is neither one of its reads
 	// nor a write it was told to allow (maintenance.go;

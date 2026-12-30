@@ -566,3 +566,52 @@ func SessionHolding(t testing.TB, pool *pgxpool.Pool, user store.User, marker st
 	}
 	return changed
 }
+
+// Entitlements stores the workspace's entitlements document, as a GET
+// computed now brings it (store.Contract.EntGotDoc), at the next version
+// and in mode (kc.ModeObserve, kc.ModeEnforce), its api switch api
+// (kc.SwitchOn, kc.SwitchOff), with a timeline of steps that turn the api
+// off at each of at. The entitlements part observes, as it does live: this
+// release has no other mode.
+func (w *World) Entitlements(mode, api string, at ...time.Time) {
+	w.T.Helper()
+	ctx := context.Background()
+	w.Exec(`INSERT INTO contract_workspaces (workspace_id, kind) VALUES ($1, 'team') ON CONFLICT (workspace_id) DO NOTHING`, w.Tenant)
+	w.Exec(`UPDATE contract_ent_state SET mode = 'observe'`)
+	var version int64
+	if err := w.Pool.QueryRow(ctx, `SELECT coalesce(max(version), 0) + 1 FROM contract_ent_docs WHERE workspace_id = $1`, w.Tenant).Scan(&version); err != nil {
+		w.T.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	computed := now
+	d := kc.EntitlementsDoc{V: kc.EntitlementsV, Type: kc.EntitlementsType, App: store.TokenApp, Generation: w.Gen.String(),
+		WorkspaceID: w.Tenant.String(), Version: version, Mode: mode, Plan: kc.EntitlementsPlan{Source: kc.SourceNone},
+		Places:   kc.EntitlementsPlaces{Kind: kc.ItemNumber},
+		Switches: kc.Switches{API: api, NewLinks: kc.SwitchOn, Sync: kc.SwitchOn, Send: kc.SwitchOn},
+		Timeline: []kc.TimelineStep{}, Items: []kc.ItemTrial{},
+		Links: kc.EntitlementsLinks{Plan: "https://console.thehappie.co/p", Storage: "https://console.thehappie.co/s"}}
+	for _, t := range at {
+		// A step is after the document's computed_at.
+		if !t.After(computed) {
+			computed = t.UTC().Truncate(time.Microsecond).Add(-time.Minute)
+		}
+		d.Timeline = append(d.Timeline, kc.TimelineStep{At: kc.T(t.UTC().Truncate(time.Microsecond)), Off: []string{kc.SwitchAPI}})
+	}
+	d.ComputedAt = kc.T(computed)
+	d.State = kc.EntitlementsState{Name: kc.WorkspaceActive, Since: d.ComputedAt}
+	if err := d.Validate(); err != nil {
+		w.T.Fatalf("the entitlements document: %v", err)
+	}
+	raw, err := json.Marshal(d)
+	if err != nil {
+		w.T.Fatal(err)
+	}
+	doc, ok := store.NewEntDoc(d, raw, true)
+	if !ok {
+		w.T.Fatal("the entitlements document's ids")
+	}
+	res, err := store.NewContract(w.Pool).EntGotDoc(ctx, doc, now)
+	if err != nil || res.Action != store.EntApply {
+		w.T.Fatalf("the entitlements document: %s %v", res.Action, err)
+	}
+}

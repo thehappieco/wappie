@@ -68,6 +68,9 @@ type request struct {
 	actor  access.Actor
 	token  string
 	checks map[uuid.UUID]store.DeviceAction
+	// paused: the last refusal of a token was its workspace's api switched
+	// off, which the answer names.
+	paused bool
 }
 
 func (h *Handler) authenticated(next func(*request)) http.HandlerFunc {
@@ -159,6 +162,10 @@ func (q *request) finishToken(value any) {
 		fail(q.w, http.StatusForbidden, "not_authorized", "workspace access changed; retry the request")
 		return
 	}
+	if live.Paused {
+		q.apiPaused()
+		return
+	}
 	for device, action := range q.checks {
 		if !tokenReaches(live, device, action) {
 			fail(q.w, http.StatusForbidden, "not_authorized", "device access changed; retry the request")
@@ -205,6 +212,14 @@ func (q *request) query(allowed ...string) (url.Values, bool) {
 }
 
 func (q *request) permitted(device uuid.UUID, action store.DeviceAction) (bool, error) {
+	if q.actor.IsToken() {
+		v, err := q.h.checker().TokenAllows(q.r.Context(), q.actor, device, store.TokenNeed{Action: action})
+		q.paused = v.Paused
+		if v.OK && err == nil {
+			q.checks[device] = action
+		}
+		return v.OK, err
+	}
 	ok, err := q.h.checker().Allows(q.r.Context(), q.actor, device, action)
 	if ok && err == nil {
 		q.checks[device] = action
@@ -261,10 +276,26 @@ func (q *request) tokenDevice(raw string, id uuid.UUID, action store.DeviceActio
 		}
 	}
 	if !allowed || err != nil {
-		fail(q.w, http.StatusForbidden, "not_authorized", "this credential cannot access the device")
+		q.refuseToken("this credential cannot access the device")
 		return store.Device{}, false
 	}
 	return device, true
+}
+
+// refuseToken is the one answer to a token's act on something named: 403
+// not_authorized with message, or api_paused while its workspace's api is
+// off, which says nothing of what was named either.
+func (q *request) refuseToken(message string) {
+	if q.paused {
+		q.apiPaused()
+		return
+	}
+	fail(q.w, http.StatusForbidden, "not_authorized", message)
+}
+
+// apiPaused answers a token whose workspace's api is off.
+func (q *request) apiPaused() {
+	fail(q.w, http.StatusForbidden, kc.UseAPIPaused, "API access is paused for this workspace")
 }
 
 func (q *request) uuid(raw string) (uuid.UUID, bool) {

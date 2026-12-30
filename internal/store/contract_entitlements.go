@@ -21,7 +21,9 @@ import (
 // follower's mode and cursor, each workspace's last document, the bad
 // documents owed to an acknowledgement, and the local brake.
 // internal/membership speaks the contract and calls these; nothing here
-// calls the platform, and nothing here enforces a document.
+// calls the platform, and nothing here enforces a document. The one switch
+// of a document this release enforces is a platform token's
+// (contract_token_pause.go).
 //
 // One lock order for every writer of these rows, Restart's:
 // contract_state, contract_workspaces (id order), contract_ent_state,

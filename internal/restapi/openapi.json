@@ -53,7 +53,7 @@
             }
           }
         },
-        "description": "Active credential lacks current device permission/grant, API key scope/whitelist or platform token Read; access changed during the read. For a platform token, a missing device or message gets this answer too, never 404.",
+        "description": "Active credential lacks current device permission/grant, API key scope/whitelist or platform token Read; access changed during the read. For a platform token, a missing device or message gets this answer too, never 404; and every route answers it code api_paused while the workspace's API access is off on the platform.",
         "headers": {
           "Cache-Control": {
             "description": "Archive responses must not be stored.",
@@ -409,6 +409,7 @@
               "bad_request",
               "unauthorized",
               "not_authorized",
+              "api_paused",
               "not_found",
               "internal"
             ],

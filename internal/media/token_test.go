@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	kc "github.com/thehappieco/kit/contract"
 	"github.com/thehappieco/kit/vectors"
 	"go.mau.fi/whatsmeow"
 
@@ -189,6 +190,57 @@ func TestTokenMediaGivesOneAnswer(t *testing.T) {
 	}
 }
 
+// TestThePausedAPIOnMedia: with the workspace's api off in a document that
+// says enforce, a token's download and upload answer 403 api_paused, for a
+// missing attachment and a missing number too; at observe nothing changes.
+func TestThePausedAPIOnMedia(t *testing.T) {
+	m := newTokenMedia(t)
+	w := m.w
+	device := w.Number("Vendas")
+	tok := w.Token(tokentest.Read(device), tokentest.Send(device))
+	uid := m.attachment(t, device, 1000)
+	get := func(uid uuid.UUID) (int, string) {
+		t.Helper()
+		return m.do(t, http.MethodGet, "/v1/media/"+uid.String(), nil, "Bearer "+tok.Text)
+	}
+	upload := func(dev uuid.UUID) (int, string) {
+		t.Helper()
+		return m.do(t, http.MethodPost, "/v1/upload?type=image&device="+dev.String(), strings.NewReader("a photo"), "Bearer "+tok.Text)
+	}
+	const paused = "api_paused: API access is paused for this workspace\n"
+	w.Entitlements(kc.ModeObserve, kc.SwitchOff)
+	if code, body := get(uid); code != http.StatusOK || len(body) != 1000 {
+		t.Fatalf("observe: a download: %d %d bytes", code, len(body))
+	}
+	if code, body := upload(device); code != http.StatusOK {
+		t.Fatalf("observe: an upload: %d %s", code, body)
+	}
+	w.Entitlements(kc.ModeEnforce, kc.SwitchOff)
+	for _, id := range []uuid.UUID{uid, uuid.New()} {
+		if code, body := get(id); code != http.StatusForbidden || body != paused {
+			t.Fatalf("enforce: a download: %d %q", code, body)
+		}
+	}
+	for _, id := range []uuid.UUID{device, uuid.New()} {
+		if code, body := upload(id); code != http.StatusForbidden || body != paused {
+			t.Fatalf("enforce: an upload: %d %q", code, body)
+		}
+	}
+	// Paused while WhatsApp holds the file: no keys.
+	w.Entitlements(kc.ModeEnforce, kc.SwitchOn)
+	m.uploader.during = func() { w.Entitlements(kc.ModeEnforce, kc.SwitchOff) }
+	if code, body := upload(device); code != http.StatusForbidden || body != paused {
+		t.Fatalf("paused mid-upload: %d %q", code, body)
+	}
+	if err := m.checker.Use.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := w.Refusals(tok)
+	if len(got) != 2 || got[device.String()+"/read=api_paused"] != 1 || got[device.String()+"/send=api_paused"] != 2 {
+		t.Fatalf("the refusals: %v", got)
+	}
+}
+
 // TestATokensDownloadEndsShortOnceItsAccessEnds (the plan's 4.6): a
 // download of a token that loses its access mid-body ends short of its
 // Content-Length, by the next second's check, or at once on the token's
@@ -236,11 +288,13 @@ func TestATokensDownloadEndsShortOnceItsAccessEnds(t *testing.T) {
 			w.Switches(nil, &no)
 		}},
 		{"a revocation", func(tok *tokentest.Token) { w.Revoke(tok) }},
+		{"the api paused", func(*tokentest.Token) { w.Entitlements(kc.ModeEnforce, kc.SwitchOff) }},
 		{"a rotation", func(*tokentest.Token) { w.Rotate(device, 2) }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			w.Switches(nil, nil)
+			w.Entitlements(kc.ModeEnforce, kc.SwitchOn)
 			tok := w.Token(tokentest.Read(device))
 			uid := m.attachment(t, device, size)
 			start := time.Now()

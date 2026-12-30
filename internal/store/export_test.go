@@ -240,3 +240,6 @@ func TrimIdentityRecordsForTest(ctx context.Context, pool *pgxpool.Pool, batch i
 // TokenSuspendedSQLForTest is the stops of a workspace's tokens, as (token,
 // cause).
 const TokenSuspendedSQLForTest = tokenSuspendedSQL
+
+// APIPausedAtForTest is apiPausedAt.
+var APIPausedAtForTest = apiPausedAt

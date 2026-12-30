@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	kc "github.com/thehappieco/kit/contract"
 	"github.com/thehappieco/kit/vectors"
 	"go.mau.fi/whatsmeow/types"
 
@@ -517,6 +518,86 @@ func TestTokenSwitchesOnTheSocket(t *testing.T) {
 	}
 	if m := payload[wsapi.SealedMessage](t, ask("m3", wsapi.TypeMessageGet, wsapi.MessageGetRequest{UID: image.String()})); m.Media == nil || m.Media.MediaKeySealed == nil {
 		t.Fatalf("attachments on: %+v", m)
+	}
+}
+
+// TestThePausedAPIOnTheSocket: the workspace's api goes off in a document
+// that says enforce while a token's socket is open and subscribed. The
+// socket stays open: within a second no live frame passes, and every frame
+// but ping is refused as api_paused, a made-up number's and a listing's
+// too, counted on a number of the workspace. A hello still opens one. The
+// api on again gives it all back. The same switch in a document that says
+// observe changes nothing.
+func TestThePausedAPIOnTheSocket(t *testing.T) {
+	ts := newTokenSocket(t)
+	w := ts.w
+	a := w.Number("Vendas")
+	tok := w.Token(tokentest.Read(a), tokentest.Send(a), tokentest.Manage(a))
+	conn := ts.open(t, tok)
+	frames := drain(conn)
+	ask := func(kind string, p any) wsapi.Frame {
+		t.Helper()
+		id := "r" + strconv.FormatInt(reqs.Add(1), 10)
+		request(t, conn, id, kind, p)
+		return replyOn(t, frames, id)
+	}
+	request(t, conn, "sub", wsapi.TypeSubscribe, wsapi.Subscribe{LiveOnly: true})
+	next(t, frames, wsapi.TypeReplayEnd)
+	publish := func() uuid.UUID {
+		t.Helper()
+		uid := uuid.New()
+		if _, err := store.NewMessages(ts.pool).Insert(context.Background(), store.InsertMessage{UID: uid, TenantID: w.Tenant, DeviceID: a,
+			WAID: "wa-" + uid.String(), ChatKey: "5511999999999@s.whatsapp.net", TS: time.Now(), Kind: domain.KindMessage, Type: domain.TypeText,
+			Source: domain.SourceLive, BodySealed: []byte("text")}); err != nil {
+			t.Fatal(err)
+		}
+		ts.bus.Publish(w.Tenant, ingest.Event{Class: ingest.ClassMessage, TenantID: w.Tenant, DeviceID: a, UID: uid, Seq: 1 << 40,
+			Kind: domain.KindMessage, Type: domain.TypeText})
+		return uid
+	}
+	paused := func(name string, f wsapi.Frame) {
+		t.Helper()
+		if e := wantError(t, f, wsapi.ErrCodeAPIPaused); strings.Contains(e.Message, a.String()) {
+			t.Errorf("%s: %+v", name, e)
+		}
+	}
+	live := func(name string) {
+		t.Helper()
+		if d := payload[wsapi.Devices](t, ask(wsapi.TypeDevicesList, nil)); len(d.Devices) != 1 {
+			t.Fatalf("%s: the listing: %+v", name, d)
+		}
+		uid := publish()
+		if m := payload[wsapi.SealedMessage](t, next(t, frames, wsapi.TypeMessage)); m.UID != uid.String() {
+			t.Fatalf("%s: the live frame: %+v", name, m)
+		}
+	}
+	w.Entitlements(kc.ModeObserve, kc.SwitchOff)
+	live("observe, the api off")
+
+	w.Entitlements(kc.ModeEnforce, kc.SwitchOff)
+	stopped := publish()
+	paused("a listing", ask(wsapi.TypeDevicesList, nil))
+	paused("the chats", ask(wsapi.TypeChatsList, wsapi.DeviceRef{DeviceID: a.String()}))
+	paused("a made-up number", ask(wsapi.TypeChatsList, wsapi.DeviceRef{DeviceID: uuid.NewString()}))
+	paused("a pause", ask(wsapi.TypeDeviceStop, wsapi.DeviceRef{DeviceID: a.String()}))
+	paused("a message", ask(wsapi.TypeMessageGet, wsapi.MessageGetRequest{UID: stopped.String()}))
+	refusedWith(t, "a frame no token sends", ask(wsapi.TypeUsersList, nil), tokenFrameRefused)
+	if f := ask(wsapi.TypePing, nil); f.Type != wsapi.TypePong {
+		t.Fatalf("a ping: %s %s", f.Type, f.Payload)
+	}
+	late := ts.open(t, tok)
+	paused("a subscription, on a socket opened since", on(t, late, wsapi.TypeSubscribe, wsapi.Subscribe{LiveOnly: true, Devices: []string{a.String()}}))
+
+	w.Entitlements(kc.ModeEnforce, kc.SwitchOn)
+	// The next live frame is the one published now: the one published
+	// during the pause was never written.
+	live("the api on again")
+	if err := ts.checker.Use.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := w.Refusals(tok)
+	if len(got) != 2 || got[a.String()+"/read=api_paused"] != 2 || got[a.String()+"/manage=api_paused"] != 1 {
+		t.Fatalf("the refusals: %v", got)
 	}
 }
 

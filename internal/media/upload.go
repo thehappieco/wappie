@@ -204,12 +204,8 @@ func (h *UploadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A token's Send is checked again once WhatsApp holds the file and
 	// before its keys are handed out (F11): a token stopped, narrowed or
 	// gone stale meanwhile gets no keys to send it with.
-	if actor.IsToken() {
-		allowed, err := h.checker().Allows(r.Context(), actor, uuid.MustParse(dev.ID), store.ActionSend)
-		if err != nil || !allowed {
-			http.Error(w, "this credential cannot send on this number", http.StatusForbidden)
-			return
-		}
+	if actor.IsToken() && !h.tokenSends(w, r, actor, uuid.MustParse(dev.ID)) {
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -231,16 +227,33 @@ func (h *UploadHandler) tokenDevice(w http.ResponseWriter, r *http.Request, acto
 		http.Error(w, "device must be a full id", http.StatusBadRequest)
 		return store.Device{}, false
 	}
-	allowed, err := h.checker().Allows(r.Context(), actor, id, store.ActionSend)
-	var dev store.Device
-	if err == nil && allowed {
-		dev, err = h.Devices.Get(r.Context(), actor.Tenant.String(), id.String())
+	if !h.tokenSends(w, r, actor, id) {
+		return store.Device{}, false
 	}
-	if err != nil || !allowed {
-		http.Error(w, "this credential cannot send on this number", http.StatusForbidden)
+	dev, err := h.Devices.Get(r.Context(), actor.Tenant.String(), id.String())
+	if err != nil {
+		http.Error(w, tokenCannotSend, http.StatusForbidden)
 		return store.Device{}, false
 	}
 	return dev, true
+}
+
+// tokenCannotSend is a token's one refusal here, a missing number's too.
+const tokenCannotSend = "this credential cannot send on this number" //nolint:gosec // G101: a refusal's text, not a credential
+
+// tokenSends asks whether a token sends on device now, counted, and answers
+// the refusal: the pause's while its workspace's api is off.
+func (h *UploadHandler) tokenSends(w http.ResponseWriter, r *http.Request, actor access.Actor, device uuid.UUID) bool {
+	v, err := h.checker().TokenAllows(r.Context(), actor, device, store.TokenNeed{Action: store.ActionSend})
+	switch {
+	case err == nil && v.OK:
+		return true
+	case err == nil && v.Paused:
+		refusePaused(w)
+	default:
+		http.Error(w, tokenCannotSend, http.StatusForbidden)
+	}
+	return false
 }
 
 // countingReader counts what passed through, so a limit can be enforced after

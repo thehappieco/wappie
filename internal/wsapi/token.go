@@ -29,6 +29,7 @@ const (
 	tokenNumberRefused = "this token cannot do that on this number"
 	tokenHelloRefused  = "credential expired, revoked or invalid" //nolint:gosec // G101: a refusal's text, not a credential
 	tokenStartRefused  = "this number cannot be resumed now"
+	tokenPausedRefused = "API access is paused for this workspace"
 )
 
 // tokenRule is what a frame needs of a token: its action on the number the
@@ -208,7 +209,7 @@ func narrower(a, b store.TokenLive) store.TokenLive {
 		}
 		return out
 	}
-	return store.TokenLive{Live: a.Live && b.Live, Closed: a.Closed || b.Closed, MediaOn: a.MediaOn && b.MediaOn,
+	return store.TokenLive{Live: a.Live && b.Live, Closed: a.Closed || b.Closed, Paused: a.Paused || b.Paused, MediaOn: a.MediaOn && b.MediaOn,
 		Reads: both(a.Reads, b.Reads), Sends: both(a.Sends, b.Sends), Manages: both(a.Manages, b.Manages)}
 }
 
@@ -277,7 +278,7 @@ func (s *session) tokenWritable(f Frame, live store.TokenLive) (Frame, bool) {
 	if f.reads != nil {
 		for _, d := range f.reads.devices {
 			if _, ok := live.Reads[d]; !ok {
-				refusal, err := encode(TypeError, f.ReqID, Error{Code: ErrCodeNotAuthorized, Message: tokenNumberRefused})
+				refusal, err := encode(TypeError, f.ReqID, tokenRefusal(live.Paused))
 				return refusal, err == nil
 			}
 		}
@@ -341,6 +342,47 @@ func (s *session) tokenReadsNow(ctx context.Context, device uuid.UUID) bool {
 	return err == nil && ok
 }
 
+// tokenRefusal is the one answer to a token's act on a number, or, while its
+// workspace's api is off, the pause's: neither says anything of the number.
+func tokenRefusal(paused bool) Error {
+	if paused {
+		return Error{Code: ErrCodeAPIPaused, Message: tokenPausedRefused}
+	}
+	return Error{Code: ErrCodeNotAuthorized, Message: tokenNumberRefused}
+}
+
+// refusePaused answers a token's frame while its workspace's api is off, as
+// the check before the frame read it, and reports whether it did. A frame
+// that names a number is judged on the first it names, so that the refusal
+// is counted on it (a made-up id counts nothing); one that names none has
+// nothing to count. A ping is answered.
+func (s *session) refusePaused(ctx context.Context, f Frame) bool {
+	if f.Type == TypePing || !s.tokenSets().Paused {
+		return false
+	}
+	var named struct {
+		DeviceID string   `json:"device_id"`
+		Devices  []string `json:"devices"`
+	}
+	//nolint:errcheck // a payload that does not decode names no number
+	_ = json.Unmarshal(f.Payload, &named)
+	if named.DeviceID == "" && len(named.Devices) > 0 {
+		named.DeviceID = named.Devices[0]
+	}
+	if id, err := uuid.Parse(named.DeviceID); err == nil && id.String() == named.DeviceID {
+		who, rule := s.actor(), ruleOf(f.Type)
+		if tenant, err := uuid.Parse(who.tenant); err == nil {
+			v, err := s.checker().TokenAllows(ctx, access.Actor{Tenant: tenant, Token: who.token}, id, store.TokenNeed{Action: rule.action, Media: rule.media})
+			if err == nil && !v.Paused {
+				// Lifted since the check: the frame goes its usual way.
+				return false
+			}
+		}
+	}
+	s.replyError(f.ReqID, ErrCodeAPIPaused, tokenPausedRefused)
+	return true
+}
+
 // tokenResolve is resolveDevice for a token: a full canonical id, its
 // rule's check before any lookup, and one answer for every refusal.
 func (s *session) tokenResolve(ctx context.Context, f Frame, tenant uuid.UUID, deviceID string) (uuid.UUID, uuid.UUID, bool) {
@@ -370,7 +412,8 @@ func (s *session) authorizeToken(ctx context.Context, f Frame, device uuid.UUID,
 		return false
 	}
 	if !v.OK {
-		s.replyError(f.ReqID, ErrCodeNotAuthorized, tokenNumberRefused)
+		refusal := tokenRefusal(v.Paused)
+		s.replyError(f.ReqID, refusal.Code, refusal.Message)
 		return false
 	}
 	if need.Action == store.ActionRead || need.Action == store.ActionView {

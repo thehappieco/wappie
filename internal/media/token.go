@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	kc "github.com/thehappieco/kit/contract"
 
 	"whatserver2/internal/access"
 	"whatserver2/internal/blob"
@@ -21,7 +22,8 @@ import (
 // A platform token's download (the plan's 4.6 and 6.2). It reads the
 // attachment only with Read on its number, a grant at the number's current
 // epoch, and the workspace's text and attachments switches on; every
-// refusal is the one 404 an attachment that does not exist gets. MCP's
+// refusal is the one 404 an attachment that does not exist gets, but for a
+// workspace whose api is off, whose 403 names the pause for both. MCP's
 // gate never sees a token. The body goes out in chunks while a monitor
 // checks again at least every second, and at once on the token's NOTIFY:
 // once the token no longer reads the number, or attachments go off, the
@@ -42,6 +44,12 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request, actor acces
 	ctx := r.Context()
 	ref, err := h.Media.Object(ctx, actor.Tenant, uid)
 	if errors.Is(err, store.ErrNoMedia) {
+		// While the workspace's api is off, the answer is the pause's
+		// whether the attachment exists or not.
+		if live, err := checker.TokenSets(ctx, actor); err == nil && live.Paused {
+			refusePaused(w)
+			return
+		}
 		http.Error(w, "no such attachment", http.StatusNotFound)
 		return
 	}
@@ -51,6 +59,10 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request, actor acces
 		return
 	}
 	v, err := checker.TokenAllows(ctx, actor, ref.DeviceID, store.TokenNeed{Action: store.ActionRead, Media: true})
+	if err == nil && v.Paused {
+		refusePaused(w)
+		return
+	}
 	if err != nil || !v.OK {
 		http.Error(w, "no such attachment", http.StatusNotFound)
 		return
@@ -168,6 +180,11 @@ func streamAllowed(ctx context.Context, checker *access.Checker, actor access.Ac
 	}
 	_, ok := live.Reads[device]
 	return ok
+}
+
+// refusePaused is the 403 of a token whose workspace's api is off.
+func refusePaused(w http.ResponseWriter) {
+	http.Error(w, kc.UseAPIPaused+": API access is paused for this workspace", http.StatusForbidden)
 }
 
 // abort ends the response short of its Content-Length: over HTTP/1.1 the

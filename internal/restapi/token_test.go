@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	kc "github.com/thehappieco/kit/contract"
 	"github.com/thehappieco/kit/vectors"
 
 	"whatserver2/internal/access"
@@ -170,6 +172,69 @@ func TestATokenLearnsNoNumberIdsOrExistenceOnREST(t *testing.T) {
 	}
 	if got := w.Refusals(goneTok); len(got) != 0 {
 		t.Fatalf("a deleted number counted: %v", got)
+	}
+}
+
+// TestThePausedAPIOnREST: with the workspace's api off in a document that
+// says enforce, every route answers a token 403 api_paused, the same for a
+// number or a message that does not exist, and counts it on a number of its
+// workspace; with the same switch in a document that says observe, nothing
+// changes. A person's session is never stopped by it.
+func TestThePausedAPIOnREST(t *testing.T) {
+	r := newTokenREST(t)
+	w := r.w
+	device := w.Number("Vendas")
+	tok := w.Token(tokentest.Read(device))
+	message := r.message(t, device, domain.TypeText)
+	owner, err := w.Users.Get(context.Background(), w.Tenant, w.Owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, _, err := w.Users.StartSession(context.Background(), owner, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := []string{"/v1/devices/" + device.String() + "/chats", "/v1/devices/" + device.String() + "/messages?chat_key=5511999999999@s.whatsapp.net",
+		"/v1/devices/" + device.String() + "/contacts", "/v1/devices/" + device.String() + "/keys?ids=1",
+		"/v1/messages/" + message.String(), "/v1/messages/" + message.String() + "/history"}
+	missing := []string{"/v1/devices/" + uuid.NewString() + "/chats", "/v1/messages/" + uuid.NewString()}
+	lists := []string{"/v1/devices", "/v1/grants"}
+	const paused = `{"code":"api_paused","message":"API access is paused for this workspace"}` + "\n"
+
+	for _, mode := range []string{kc.ModeObserve, kc.ModeEnforce} {
+		w.Entitlements(mode, kc.SwitchOff)
+		for _, path := range slices.Concat(named, lists) {
+			code, body := r.do(t, path, bearer(tok.Text)...)
+			if mode == kc.ModeObserve && code != http.StatusOK {
+				t.Errorf("observe: %s: %d %s", path, code, body)
+			}
+			if mode == kc.ModeEnforce && (code != http.StatusForbidden || body != paused) {
+				t.Errorf("enforce: %s: %d %s", path, code, body)
+			}
+			if code, body := r.do(t, path, bearer(session)...); code != http.StatusOK {
+				t.Errorf("%s: a person's %s: %d %s", mode, path, code, body)
+			}
+		}
+		for _, path := range missing {
+			code, body := r.do(t, path, bearer(tok.Text)...)
+			if code != http.StatusForbidden || (body == paused) != (mode == kc.ModeEnforce) {
+				t.Errorf("%s: missing %s: %d %s", mode, path, code, body)
+			}
+		}
+	}
+	if err := r.use.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.Refusals(tok); len(got) != 1 || got[device.String()+"/read=api_paused"] != int64(len(named)) {
+		t.Fatalf("the refusals: %v", got)
+	}
+
+	// Paused between a request's first check and its answer.
+	w.Entitlements(kc.ModeEnforce, kc.SwitchOn)
+	w.ExecIn(`UPDATE devices SET status = 'online' WHERE id = $1`, device)
+	r.running = func() { w.Entitlements(kc.ModeEnforce, kc.SwitchOff) }
+	if code, body := r.do(t, "/v1/devices", bearer(tok.Text)...); code != http.StatusForbidden || body != paused {
+		t.Fatalf("paused before the answer: %d %s", code, body)
 	}
 }
 

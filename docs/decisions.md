@@ -3933,6 +3933,37 @@ and its fixes. Sending it is a change of its own, one line, once the platform
 is told: from the first one sent, neither side goes back below the release
 that knows it.
 
+## A token obeys the api switch, only at enforce (2026-12-30)
+
+**DS68. A platform token is refused while `api` is off in a document that
+says enforce, and at observe nothing changes for it.** The platform settled
+it on 2026-12-30 from its contract (15.5): an app obeys a document's switches
+only in its `enforce` mode, and the exception that obeys one at observe is for
+a new MCP of Mailie's alone (its decision 0080). The rest of the entitlements
+part still only observes (E0).
+
+*Judged in the token's own statement.* The document is joined to the one
+statement that judges a token's act, only when it says enforce, so an open
+socket and a running download follow it within their one-second check and
+nothing has to be told. At observe the join finds no row. What fires a
+timeline's step is held to the kit's vectors
+(`TestAnAPIStepFiresAsTheVectorsSay`).
+
+*Named, on every surface.* The answer is `api_paused`, never `no such
+attachment` nor an empty list: a client that is told the truth stops asking
+and says so to a person. It says nothing of the number or the message asked
+for, and is the same for one that does not exist.
+
+*Not under the brake.* E0 puts its own hold on every workspace whose document
+says enforce. If that hold lifted the pause, no document could ever pause a
+token. The way out is the part's own switch, off.
+
+*The one-row state table is read by subquery.* Joined, with no statistics yet,
+PostgreSQL costs it as hundreds of rows and compiles the statement: 1.2
+seconds for a check that takes 3 milliseconds, long enough for a download to
+end before it was cut. `TestATokensDownloadEndsShortOnceItsAccessEnds` fails
+on it.
+
 ## Platform tokens in Wappie (step 7)
 
 The platform's design of 2026-10-26 (`contract-tokens-and-settings.md`,

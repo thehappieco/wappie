@@ -824,6 +824,9 @@ func (s *session) dispatch(ctx context.Context, f Frame) {
 			s.replyError(f.ReqID, ErrCodeNotAuthorized, tokenFrameRefused)
 			return
 		}
+		if s.refusePaused(ctx, f) {
+			return
+		}
 		ctx = withTokenReq(ctx)
 	}
 	if s.initCallOwner() == "" {

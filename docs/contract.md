@@ -962,7 +962,8 @@ not say closed (`workspace_closed`, at observe too):
 | manage, pause and resume | an applied Manage, and a token feed under an hour old |
 
 A refused act counts in the usage report with its code: `no_permission`,
-`no_grant`, `switch_off`, `stale_feed` or `workspace_closed`. It counts
+`no_grant`, `switch_off`, `stale_feed`, `workspace_closed` or
+`api_paused` ([the api switch](#the-api-switch)). It counts
 only on a number of the token's workspace, so a made-up id adds nothing.
 
 **The switches** are read per request from the workspace's own columns
@@ -997,8 +998,46 @@ features leave them out.
 A failed check or a changed version closes it, and queued frames are not
 written. The belt, an expiry, a revocation and a stop fail the check. A
 narrowing that leaves the version alone (a switch, a key rotation, the
-workspace closed, or a stale feed for send and manage) empties the
-token's sets, so the next frame for those numbers is refused.
+workspace closed or its api off, or a stale feed for send and manage)
+empties the token's sets, so the next frame for those numbers is refused.
+
+### The api switch
+
+The platform's entitlements document has a switch for the API
+([entitlements](#entitlements-and-usage); its spec, 15.3 and 15.5). While
+the last applied document of a token's workspace says **`enforce`** and its
+`api` is off, every act of the token is refused as `api_paused`. While the
+document says **`observe`**, nothing changes for a token, whatever its
+switches say (DS68). It is the one member of a document that this release
+enforces.
+
+- **Off** is the document's own `switches.api`, or a step of its timeline
+  that turns `api` off, once its time has come. A step fires only if the
+  entitlements feed, or a GET, was under 24 hours old at the step's time
+  (spec 15.6): an outage of the platform pauses nothing. After a reset, which
+  forgets how fresh the document was, a step whose time has passed counts as
+  fired, so that a reset never opens what was closed.
+- **REST** answers `403 api_paused` on every route, the listings included.
+  **Media** and **upload** answer 403 with a body that starts `api_paused`.
+  An upload under way when the switch goes off gets no keys, and a
+  download under way ends short within a second.
+- **The socket** still takes the token's hello, and an open one stays open.
+  Within a second no live frame is written, and every frame but `ping` is
+  answered `api_paused`. It goes on by itself once the switch is on again;
+  a client that missed events asks for them by `since_seq`, as after a
+  reconnection.
+- The answer is the same for a number or a message that does not exist. Only
+  an act on a number of the workspace counts in the usage report, as
+  `api_paused`; a listing counts nothing. A closed workspace answers
+  `workspace_closed` first.
+- It stops tokens only: a person's session, the grant page, a self-hosted
+  API key and MCP go on.
+- **The local brake does not lift it.** This release holds every workspace
+  whose document says `enforce` at observe by itself (`enforce_in_e0`),
+  because it enforces nothing else of it. If a wrong document pauses a
+  workspace, tell the platform, which writes the next one. The operator's own
+  way out is `contract entitlements off`, for every workspace at once: with
+  the part off, no document is read.
 
 ## Wappie's own keys under tokens
 
@@ -2376,7 +2415,9 @@ entitlements document per platform workspace, on a feed of its own with its
 own acknowledgement, and a GET that computes it now. This release (E0)
 **observes only**: it follows the feed, acknowledges it, sends the GETs and
 logs what each document would do, with ids, enums and times only. Nothing a
-document says is enforced: Wappie's own storage pause, its 72 hour and 105 %
+document says is enforced, but for one switch: a platform token is refused
+while `api` is off in a document that says `enforce`
+([the api switch](#the-api-switch)). Wappie's own storage pause, its 72 hour and 105 %
 accounting, its trial clock and its capacity writers stay as they are, and
 no trim order ever runs.
 
@@ -2402,8 +2443,9 @@ whatserverd contract entitlements status [--check]
   observes too.
 - **The local brake** (spec 15.5; Q54): `hold` holds a workspace at
   observe, `release` lets it go; each is logged with ids only and reported
-  to the platform's chat. In E0 a brake changes nothing else, since nothing
-  is enforced; it is stored so that a later release inherits it.
+  to the platform's chat. In E0 a brake changes nothing else, and does not
+  lift a token's `api_paused`; it is stored so that a later release
+  inherits it.
 - **A document that says `enforce`**, which the platform never sends before
   Wappie's E2 (P7), holds its workspace at observe at once, in the
   document's own transaction (`enforce_in_e0`), logs the ERROR "contract:

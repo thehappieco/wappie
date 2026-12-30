@@ -97,10 +97,14 @@ type TokenNeed struct {
 // are set on a refusal that counts (the plan's 4.3 table); a refusal with
 // no code counts nothing: the token is no longer live or narrowed (Live
 // false), or the number is not one of its workspace's (Number false).
+// Paused says the workspace's api is off (contract_token_pause.go), whether
+// or not the number is one of its own: the answer names the pause and says
+// nothing of the number.
 type TokenVerdict struct {
 	OK      bool
 	Live    bool
 	Number  bool
+	Paused  bool
 	Code    string
 	Perm    string
 	MediaOn bool
@@ -109,11 +113,13 @@ type TokenVerdict struct {
 // TokenLive is what a token reaches now: the numbers it reads, sends on and
 // manages, for a socket's checks, the listings and a media stream's
 // re-check. Live false closes a socket and ends a stream; a closed
-// workspace or a switch empties the sets and closes nothing, so each act is
-// then refused and counted with its code.
+// workspace, a paused api or a switch empties the sets and closes nothing,
+// so each act is then refused and counted with its code.
 type TokenLive struct {
-	Live    bool
-	Closed  bool
+	Live   bool
+	Closed bool
+	// Paused: the workspace's api is off (contract_token_pause.go).
+	Paused  bool
 	MediaOn bool
 	// Reads: an applied read, a grant at the number's current epoch, the
 	// text switch on, the workspace open.
@@ -312,7 +318,8 @@ func usagePerm(a DeviceAction) string {
 // under its workspace (the plan's 4.3). The token must still be live with
 // the version it authenticated with, and the number one of its workspace's,
 // not deleted; then, the first test that fails gives the code:
-// workspace_closed; for a read (view is read), no_permission without an
+// workspace_closed; api_paused with the workspace's api off in a document
+// that says enforce (contract_token_pause.go); for a read (view is read), no_permission without an
 // applied read, switch_off with the text switch off (or, fetching an
 // attachment, the attachments switch), no_grant without a grant to its
 // identity at the number's current epoch; for send, manage and pause (pause
@@ -321,6 +328,7 @@ func usagePerm(a DeviceAction) string {
 func (t *Tokens) Allows(ctx context.Context, tok TokenAuth, device uuid.UUID, need TokenNeed, sw TokenSwitches, now time.Time) (TokenVerdict, error) {
 	var version int64
 	var live, number, closed, textOn, mediaOn, fresh, canRead, canSend, canManage, hasGrant bool
+	var pause tokenPause
 	err := pg.InTenantTx(ctx, t.pool, tok.Tenant.String(), func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `SELECT t.access_version, `+tokenLiveSQL("$3")+`,
 				d.id IS NOT NULL, `+tokenClosedSQL+`,
@@ -330,13 +338,16 @@ func (t *Tokens) Allows(ctx context.Context, tok TokenAuth, device uuid.UUID, ne
 				EXISTS (SELECT 1 FROM contract_token_perms p WHERE p.token_id = t.id AND p.device_id = d.id AND p.perm = 'send' AND p.state = 'applied'),
 				EXISTS (SELECT 1 FROM contract_token_perms p WHERE p.token_id = t.id AND p.device_id = d.id AND p.perm = 'manage' AND p.state = 'applied'),
 				t.identity_dropped_at IS NULL AND EXISTS (SELECT 1 FROM device_key_grants g
-					WHERE g.user_id = t.identity_user_id AND g.device_id = d.id AND g.epoch = d.current_epoch)
+					WHERE g.user_id = t.identity_user_id AND g.device_id = d.id AND g.epoch = d.current_epoch),
+				`+tokenPauseColumns+`
 			FROM contract_tokens t
 			JOIN tenants w ON w.id = t.tenant_id
 			CROSS JOIN contract_token_state ts
 			LEFT JOIN devices d ON d.id = $2
+			`+tokenPauseJoin+`
 			WHERE t.id = $1`, tok.ID, device, now, sw.Default, sw.deny()).
-			Scan(&version, &live, &number, &closed, &textOn, &mediaOn, &fresh, &canRead, &canSend, &canManage, &hasGrant)
+			Scan(append([]any{&version, &live, &number, &closed, &textOn, &mediaOn, &fresh, &canRead, &canSend, &canManage, &hasGrant},
+				pause.dest()...)...)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TokenVerdict{}, nil
@@ -347,7 +358,11 @@ func (t *Tokens) Allows(ctx context.Context, tok TokenAuth, device uuid.UUID, ne
 	if !live || version != tok.Version {
 		return TokenVerdict{}, nil
 	}
-	v := TokenVerdict{Live: true, Number: number, MediaOn: mediaOn, Perm: usagePerm(need.Action)}
+	paused, err := pause.paused(now)
+	if err != nil {
+		return TokenVerdict{}, err
+	}
+	v := TokenVerdict{Live: true, Number: number, Paused: paused && !closed, MediaOn: mediaOn, Perm: usagePerm(need.Action)}
 	if !number {
 		v.Perm = ""
 		return v, nil
@@ -358,6 +373,9 @@ func (t *Tokens) Allows(ctx context.Context, tok TokenAuth, device uuid.UUID, ne
 	}
 	if closed {
 		return refuse(kc.UseWorkspaceClosed)
+	}
+	if v.Paused {
+		return refuse(kc.UseAPIPaused)
 	}
 	switch need.Action {
 	case ActionRead, ActionView:
@@ -396,6 +414,7 @@ func (t *Tokens) Allows(ctx context.Context, tok TokenAuth, device uuid.UUID, ne
 func (t *Tokens) ConnectionToken(ctx context.Context, tok TokenAuth, sw TokenSwitches, now time.Time) (TokenLive, error) {
 	var version int64
 	var live, closed, textOn, mediaOn, fresh bool
+	var pause tokenPause
 	var reads, sends, manages []uuid.UUID
 	err := pg.InTenantTx(ctx, t.pool, tok.Tenant.String(), func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `SELECT t.access_version, `+tokenLiveSQL("$2")+`, `+tokenClosedSQL+`,
@@ -408,12 +427,14 @@ func (t *Tokens) ConnectionToken(ctx context.Context, tok TokenAuth, sw TokenSwi
 				coalesce((SELECT array_agg(p.device_id) FROM contract_token_perms p JOIN devices d ON d.id = p.device_id
 					WHERE p.token_id = t.id AND p.perm = 'send' AND p.state = 'applied'), '{}'::uuid[]),
 				coalesce((SELECT array_agg(p.device_id) FROM contract_token_perms p JOIN devices d ON d.id = p.device_id
-					WHERE p.token_id = t.id AND p.perm = 'manage' AND p.state = 'applied'), '{}'::uuid[])
+					WHERE p.token_id = t.id AND p.perm = 'manage' AND p.state = 'applied'), '{}'::uuid[]),
+				`+tokenPauseColumns+`
 			FROM contract_tokens t
 			JOIN tenants w ON w.id = t.tenant_id
 			CROSS JOIN contract_token_state ts
+			`+tokenPauseJoin+`
 			WHERE t.id = $1`, tok.ID, now, sw.Default, sw.deny()).
-			Scan(&version, &live, &closed, &textOn, &mediaOn, &fresh, &reads, &sends, &manages)
+			Scan(append([]any{&version, &live, &closed, &textOn, &mediaOn, &fresh, &reads, &sends, &manages}, pause.dest()...)...)
 	})
 	out := TokenLive{Reads: map[uuid.UUID]struct{}{}, Sends: map[uuid.UUID]struct{}{}, Manages: map[uuid.UUID]struct{}{}}
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -425,8 +446,12 @@ func (t *Tokens) ConnectionToken(ctx context.Context, tok TokenAuth, sw TokenSwi
 	if !live || version != tok.Version {
 		return out, nil
 	}
-	out.Live, out.Closed, out.MediaOn = true, closed, mediaOn
-	if closed {
+	paused, err := pause.paused(now)
+	if err != nil {
+		return out, err
+	}
+	out.Live, out.Closed, out.Paused, out.MediaOn = true, closed, paused && !closed, mediaOn
+	if out.Closed || out.Paused {
 		return out, nil
 	}
 	if textOn {

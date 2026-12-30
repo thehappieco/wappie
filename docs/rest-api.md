@@ -68,7 +68,9 @@ The authorization rules are shared with `internal/access`:
   token's Send and Manage do nothing here. A token names a number by its
   full id only. A number or a message that does not exist, another
   workspace's, and one the token may not read get the same `403
-  not_authorized`, with no id.
+  not_authorized`, with no id. While the platform holds the workspace's
+  API access off, every route answers a token `403 api_paused` instead
+  ([the api switch](contract.md#the-api-switch)); a session never gets it.
   `GET /v1/devices` lists only the numbers the token reads.
 - With the workspace's attachments switch off, a token still reads the
   rows that carry an attachment, but each comes with `withheld:
@@ -221,6 +223,7 @@ Authenticated handlers return `{code, message}` with these statuses:
 | 400 | `bad_request` | Invalid UUID, query, limit, key ID or incomplete cursor. |
 | 401 | `unauthorized` | Missing, expired, revoked or invalid credential; unavailable workspace/account. Includes `WWW-Authenticate: Bearer realm="wappie"`. |
 | 403 | `not_authorized` | Current grant/permission, API key restriction or recipient account is insufficient, or access changed while reading. |
+| 403 | `api_paused` | A platform token only: its workspace's API access is off on the platform. Nothing is said of what was asked for. The same token works again once it is back on, so a client keeps it and tries again later. |
 | 404 | `not_found` | The item does not exist in this credential's workspace. Cross-workspace items are indistinguishable from missing items. |
 | 500 | `internal` | Archive or authorization infrastructure could not complete the read. No partial data response is emitted. |
 

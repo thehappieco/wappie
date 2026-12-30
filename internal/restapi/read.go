@@ -281,13 +281,19 @@ func (q *request) messageRow() (store.Row, bool) {
 		}
 		allowed := false
 		if err == nil {
-			if allowed, err = q.permitted(row.DeviceID, store.ActionRead); err != nil {
-				q.internal(err)
-				return store.Row{}, false
-			}
+			allowed, err = q.permitted(row.DeviceID, store.ActionRead)
+		} else {
+			// No message, so no number to ask about: the pause alone.
+			var live store.TokenLive
+			live, err = q.h.checker().TokenSets(q.r.Context(), q.actor)
+			q.paused = live.Paused
+		}
+		if err != nil {
+			q.internal(err)
+			return store.Row{}, false
 		}
 		if !allowed {
-			fail(q.w, http.StatusForbidden, "not_authorized", "this credential cannot read the message")
+			q.refuseToken("this credential cannot read the message")
 			return store.Row{}, false
 		}
 		return row, true
