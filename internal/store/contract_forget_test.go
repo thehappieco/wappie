@@ -792,6 +792,44 @@ func TestForgetKeepsWhatIsAnothers(t *testing.T) {
 	}
 }
 
+// The keys' retirement keeps its report for 13 months, with who made each
+// key. A person forgotten goes from it: by their sub, by their address, and
+// with every row of their personal workspace. Another's rows stay, and so
+// do the counts.
+func TestForgetTakesThePersonOutOfTheRetirements(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	owner, p := w.person(t), w.person(t)
+	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""})
+	w.exec(t, `INSERT INTO key_retirements (revoked, services_removed, services_kept, by, report) VALUES (4, 0, 2, 'wappie', jsonb_build_object(
+		'keys', jsonb_build_array(
+			jsonb_build_object('workspace', $1::text, 'prefix', 'aaaaaaaa', 'name', 'by sub', 'creator', $2::text),
+			jsonb_build_object('workspace', $1::text, 'prefix', 'bbbbbbbb', 'name', 'by address', 'creator', $3::text),
+			jsonb_build_object('workspace', $1::text, 'prefix', 'cccccccc', 'name', 'another person''s', 'creator', $4::text),
+			jsonb_build_object('workspace', $5::text, 'prefix', 'dddddddd', 'name', 'personal', 'creator', $2::text)),
+		'kept', jsonb_build_array(
+			jsonb_build_object('workspace', $1::text, 'user_id', $6::text, 'reason', 'sole_reader'),
+			jsonb_build_object('workspace', $5::text, 'user_id', $6::text, 'reason', 'sole_reader'))))`,
+		team.String(), p.sub.String(), p.user.String()[:8]+"@example.com", owner.sub.String(), p.personal.String(), uuid.NewString())
+	// One past its 13 months, with no keys left.
+	w.exec(t, `INSERT INTO key_retirements (applied_at, revoked, services_removed, services_kept, by, report)
+		VALUES (clock_timestamp() - interval '14 months', 0, 0, 0, 'wappie', '{"kept": []}')`)
+	w.purged(t, p)
+	w.cleans(t, p)
+	w.forgotten(t, p)
+	var keys, old string
+	var kept, revoked int
+	if err := w.pool.QueryRow(ctx, `SELECT (SELECT string_agg(concat_ws('=', e->>'name', e->>'creator'), ';' ORDER BY e->>'prefix')
+			FROM jsonb_array_elements(report->'keys') e), jsonb_array_length(report->'kept'), revoked,
+			(SELECT report::text FROM key_retirements ORDER BY applied_at LIMIT 1)
+		FROM key_retirements ORDER BY applied_at DESC LIMIT 1`).Scan(&keys, &kept, &revoked, &old); err != nil {
+		t.Fatal(err)
+	}
+	if want := "by sub=;by address=;another person's=" + owner.sub.String(); keys != want || kept != 1 || revoked != 4 || old != `{"kept": []}` {
+		t.Fatalf("the reports: %q, kept %d, revoked %d, the old one %s; want %q", keys, kept, revoked, old, want)
+	}
+}
+
 // A platform token of the personal workspace goes with it: its row, its
 // perms and its hidden identity in the forgetting, its dropped instances at
 // the next retention. Its selector stays until its created_at + 365 days: it

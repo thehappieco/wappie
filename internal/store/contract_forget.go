@@ -759,8 +759,26 @@ func (s closingStep) forgetAddressTx(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM email_signup_verifications WHERE email = ANY ($1)`, addresses); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `DELETE FROM invites WHERE lower(email) = ANY ($1)
-		AND (completed_at IS NOT NULL OR revoked_at IS NOT NULL OR expires_at <= clock_timestamp())`, addresses)
+	if _, err := tx.Exec(ctx, `DELETE FROM invites WHERE lower(email) = ANY ($1)
+		AND (completed_at IS NOT NULL OR revoked_at IS NOT NULL OR expires_at <= clock_timestamp())`, addresses); err != nil {
+		return err
+	}
+	return s.forgetRetirementsTx(ctx, tx, addresses)
+}
+
+// forgetRetirementsTx takes the person out of the reports of the keys'
+// retirements: a key they made says so no more, and the rows of their
+// personal workspace go. The counts stay.
+func (s closingStep) forgetRetirementsTx(ctx context.Context, tx pgx.Tx, addresses []string) error {
+	_, err := tx.Exec(ctx, `UPDATE key_retirements r SET report = n.report
+		FROM (SELECT applied_at, report
+			|| CASE WHEN report ? 'keys' THEN jsonb_build_object('keys', coalesce((SELECT jsonb_agg(
+					CASE WHEN e->>'creator' = $1::uuid::text OR lower(e->>'creator') = ANY ($2) THEN e || '{"creator": ""}' ELSE e END ORDER BY i)
+				FROM jsonb_array_elements(report->'keys') WITH ORDINALITY k(e, i) WHERE e->>'workspace' <> $3::uuid::text), '[]')) ELSE '{}' END
+			|| CASE WHEN report ? 'kept' THEN jsonb_build_object('kept', coalesce((SELECT jsonb_agg(e ORDER BY i)
+				FROM jsonb_array_elements(report->'kept') WITH ORDINALITY k(e, i) WHERE e->>'workspace' <> $3::uuid::text), '[]')) ELSE '{}' END AS report
+			FROM key_retirements) n
+		WHERE n.applied_at = r.applied_at AND n.report <> r.report`, s.Sub, addresses, s.personal)
 	return err
 }
 
