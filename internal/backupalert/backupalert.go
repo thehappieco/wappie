@@ -1,7 +1,8 @@
 // Package backupalert mails the operator when the newest backup off the host
-// is too old, or none is known (docs/deployment.md, "Backup-age alert").
+// is too old, or none is known, or when the host says that its copies need a
+// look for another reason (docs/deployment.md, "Backup-age alert").
 //
-// The host's daily prune knows that backup's stamp and hands it over
+// The host's daily prune knows that backup's stamp, and the rest, and hands it over
 // (whatserverd backup-alert). This package decides whether it is late, and
 // keeps in its own small file when it last mailed: at most once per Window.
 package backupalert
@@ -39,9 +40,9 @@ type Outcome int
 const (
 	// OnTime: the newest copy is not late, and nothing is mailed.
 	OnTime Outcome = iota
-	// Sent: it is late, and the mail went.
+	// Sent: it is late or there is more to tell, and the mail went.
 	Sent
-	// AlreadyMailed: it is late, and a mail went within Window.
+	// AlreadyMailed: the same, and a mail went within Window.
 	AlreadyMailed
 )
 
@@ -52,7 +53,8 @@ type state struct {
 }
 
 // Check mails with send when the copy taken at newest is late at now, or
-// when newest is zero: none is known. A stamp more than MaxAhead ahead is an
+// when newest is zero: none is known, or when there is more to tell of a
+// newest copy that is not late. A stamp more than MaxAhead ahead is an
 // error, never a fresh copy.
 //
 // The mail is claimed in the file in dir before it is sent, so a crash
@@ -60,7 +62,7 @@ type state struct {
 // that fails gives the claim back. The lock is held until the send ends, so
 // a second run waits and then knows whether it went. The file is read even
 // when nothing is late: one that cannot be kept is known before it matters.
-func Check(ctx context.Context, dir string, newest, now time.Time, send func(context.Context) error) (Outcome, error) {
+func Check(ctx context.Context, dir string, newest, now time.Time, more bool, send func(context.Context) error) (Outcome, error) {
 	if newest.Sub(now) > MaxAhead {
 		return OnTime, fmt.Errorf("the stamp %s is in the future", newest.UTC().Format(time.RFC3339))
 	}
@@ -75,7 +77,7 @@ func Check(ctx context.Context, dir string, newest, now time.Time, send func(con
 		return OnTime, err
 	}
 	switch {
-	case !newest.IsZero() && now.Sub(newest) <= LateAfter:
+	case !more && !newest.IsZero() && now.Sub(newest) <= LateAfter:
 		return OnTime, nil
 	case within(now, st.Mailed, Window):
 		return AlreadyMailed, nil
