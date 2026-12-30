@@ -598,6 +598,15 @@ signed page as it moves (its `next_after` never behind the cursor; with
 by record judged in Go first, so a bad record never stalls the revocations
 behind it.
 
+- **A record that the platform cannot publish** (the contract's 13) never
+  arrives: the platform keeps the token's last record, goes on with the
+  other tokens', and holds `published_through` at the change that waits.
+  So Wappie goes on with the token as it stood, and an hour later the feed
+  counts as stale: every token's send and manage are refused as
+  `stale_feed`, and reads go on. The signed `GET` of that token answers
+  `unavailable`, which Wappie takes as no answer: a grant to it, which
+  needs a fresh record, is refused as `token_unconfirmed`, and a lookup is
+  asked again. It is never a `not_found`, and never a bad record.
 - **No page** (no answer, unverified, a refusal) moves nothing: backoff
   from 1 second doubled to 5 seconds, never the account feed's minute, a
   WARN at most once a minute, and after 15 minutes without a page one
@@ -832,6 +841,10 @@ from the lookup by selector (while the contract is on).
 retention) deletes, on Wappie's clock (what goes at a token's `created_at`
 plus 365 days, and the stops, never before the database's clock either):
 
+- **The subs a token names** stay also when that person's account is closed
+  and forgotten here, as decision 0056 allows: the giver of each grant in a
+  team's token with its record, up to 30 days after the token's end, and
+  its creator in its security record, up to its `created_at` plus 365 days.
 - **A token's record**, 30 days after it ends (revoked, or expired by
   Wappie's clock): the record as received, its name, terms and perms, and
   the grant instances it keeps off (`contract_token_removed`, which keeps
@@ -937,17 +950,25 @@ cache:
 - the token mode on and caught up, and the contract not off, so `contract
   tokens off` and `contract mode off` refuse every token at once in every
   process;
-- no stop of Wappie's own: an operator's, `apply_failed`,
-  `creator_disabled_here` (the creator's local account is disabled), or
+- no stop of Wappie's own: an operator's; `apply_failed` (a record Wappie
+  could not apply); `creator_disabled_here` (the creator's local account is
+  disabled by the operator, or is still disabled while the stored document
+  says active, an enable not applied yet); and, before enforce only,
   `local_rule` (the creator is not an active owner or admin of the
-  workspace here; a personal workspace's person is its owner). These two
-  lift when their rule does, and the acknowledgement reports them in
-  `suspended`;
-- the belt: the creator's stored account document still lists the
-  workspace, and its `disabled_at` and `credentials_revoked_at` are not
-  after the token's `created_at`, by the platform's times with no margin.
-  It holds at observe, and stops tokens only;
-- the workspace active.
+  workspace here; a personal workspace's person is its owner). At enforce
+  the platform's documents say who is what, so a creator who is a local
+  member, or who never opened Wappie, stops nothing. The last two lift when
+  their rule does. The acknowledgement reports all four in `suspended`,
+  `apply_failed` as `local_rule`, at enforce too;
+- the belt: the creator's stored account document is active and still lists
+  the workspace, and its `disabled_at` and `credentials_revoked_at` are not
+  after the token's `created_at`, by the platform's times with no margin;
+  and the creator is not a person whose closed account is forgotten here,
+  whose document went with them. It holds at observe, and stops tokens
+  only;
+- the workspace active, or suspended only because the platform closed the
+  team: its tokens still authenticate, and each act is refused as
+  `workspace_closed`.
 
 **What each act needs**, on a number of the token's workspace, not
 deleted, named by its full id, while the stored workspace document does
@@ -3184,8 +3205,7 @@ bucket could not be read), `unsettled`, `mismatch`, `active` or
 WARN "contract: sign-in refused" (`reason` `account_disabled`,
 `account_closed`, `stale`, `not_applied` or `unread`).
 
-The token part's (migration 0061; its own section comes with the release
-that turns it on): "contract: a token record could not be applied; its
+The token part's (migration 0061; [the token feed](#the-token-feed)): "contract: a token record could not be applied; its
 token is stopped here" (class `token_apply_failed`: even its narrowings
 failed, so Wappie stops the token itself, `apply_failed`, reported as
 `suspended {local_rule}`, until a later version applies), "contract: a

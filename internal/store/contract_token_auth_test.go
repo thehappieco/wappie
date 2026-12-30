@@ -243,6 +243,11 @@ func TestAtEnforceTheDocumentsDecideATokensPeople(t *testing.T) {
 		{"an enable not applied yet", func() { status("contract", "active") }, kc.UseSuspendedHere, kc.SuspendedCreatorDisabledHere},
 		{"active", func() { status("", "active") }, "", ""},
 		{"no account here", func() { tok = strangersToken(t, w, tok, tokentest.Send(device)) }, "", ""},
+		// The document that stopped it went with the person.
+		{"a closed account, forgotten", func() {
+			w.ExecIn(`INSERT INTO contract_closings (sub, confirmed_at, purge_due_at, approved_at, approved_by, forgotten_at)
+				SELECT created_by, clock_timestamp(), clock_timestamp(), clock_timestamp(), 'test', clock_timestamp() FROM contract_tokens WHERE id = $1`, tok.ID)
+		}, kc.UseRevoked, ""},
 	} {
 		c.set()
 		_, fail, refused := forAuth(t, w, tok.Text)

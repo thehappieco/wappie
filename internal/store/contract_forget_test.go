@@ -835,7 +835,8 @@ func TestForgetTakesThePersonOutOfTheRetirements(t *testing.T) {
 // the next retention. Its selector stays until its created_at + 365 days: it
 // names a workspace that is no more, and no person. A token the person made
 // in a team stays the team's, with the ids its record names (the platform's
-// decision 0056 lets them last 30 days after the token's end).
+// decision 0056 lets them last), and acts no more
+// (TestAtEnforceTheDocumentsDecideATokensPeople).
 func TestForgetTakesThePersonalTokens(t *testing.T) {
 	ctx := context.Background()
 	w := newApplyWorld(t)

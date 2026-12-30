@@ -153,7 +153,9 @@ type tokenLiveParts struct {
 	// NotSuspended: none of Wappie's own stops (tokenSuspendedSQL).
 	NotSuspended string
 	// Belt: the creator's stored account document is active and keeps the
-	// workspace, and no disable or recovery came after the token.
+	// workspace, and no disable or recovery came after the token; and the
+	// creator is not a person whose closed account is forgotten, whose
+	// document went with them.
 	Belt string
 	// TenantActive: the workspace is active, or suspended only because the
 	// platform closed the team (at enforce): a closed team ends no token,
@@ -178,7 +180,8 @@ func newTokenLiveParts(now, id, tenant string) tokenLiveParts {
 	AND (a.status <> 'active' OR a.disabled_at > t.created_at OR a.credentials_revoked_at > t.created_at
 	     OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(a.doc->'workspaces') = 'array'
 	                                                       THEN a.doc->'workspaces' ELSE '[]' END) aw
-	                    WHERE aw->>'id' = t.tenant_id::text)))`,
+	                    WHERE aw->>'id' = t.tenant_id::text)))
+	AND NOT EXISTS (SELECT 1 FROM contract_closings cl WHERE cl.sub = t.created_by AND cl.forgotten_at IS NOT NULL)`,
 		TenantActive: r.Replace(`EXISTS (SELECT 1 FROM tenants tw WHERE tw.id = {tenant} AND (tw.status = 'active'
 	OR EXISTS (SELECT 1 FROM contract_workspaces cw WHERE cw.workspace_id = tw.id AND cw.status = 'closed' AND cw.applied_status = 'closed')))`),
 	}
@@ -195,7 +198,8 @@ func (p tokenLiveParts) all() []string {
 // in the statement and never from a cache; no stop of Wappie's own
 // (tokenSuspendedSQL: the operator's, apply_failed, creator_disabled_here,
 // local_rule); the belt (the creator's stored account document is not active or
-// drops the workspace, or a disable or a recovery came after the token);
+// drops the workspace, or a disable or a recovery came after the token, or
+// the creator's closed account is forgotten);
 // and an active workspace, or a team the platform closed. Token auth, the socket's check, the grant write and
 // the snapshot share it, part by part (tokenLiveParts).
 func tokenLiveSQL(now string) string {
