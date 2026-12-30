@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io/fs"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	kc "github.com/thehappieco/kit/contract"
 	kitvectors "github.com/thehappieco/kit/vectors"
 
 	"whatserver2/internal/store"
@@ -27,12 +29,16 @@ type actionCase struct {
 
 // TestTokenActionVectors replays the kit's 17 action cases (kit v0.9.0,
 // vectors.FS's platform/contract-v1/wire-tokens.json) through
-// CommitTokenPage, the case's action and code the oracle, never one derived
+// CommitTokenPage, and with them the token feed pages of kit v0.11.0
+// (wire-v011.json's pages), each one record in a page of its own
+// generation: a record there that names another is a bad record. The case's action and code the oracle, never one derived
 // from the kit's functions: each case is replayed on a workspace that holds
 // no token, and on one that holds the token at a lower version with the
 // grants of the case's first record, to show what it narrows.
 //   - refuse: nothing stored, nothing refused, the cursor advances, logged;
-//   - reset: ErrPageGeneration, nothing stored, the cursor where it was;
+//   - reset: of a record alone (a signed GET's), nothing stored and every
+//     loop woken; of a page, ErrPageGeneration, nothing stored, the cursor
+//     where it was;
 //   - narrow: no live row; each grant it lists refused with the code; its
 //     revocation sticks; on the held token, nothing widens;
 //   - revoke: the token revoked with the code as its reason, sticky, and no
@@ -134,8 +140,24 @@ func TestTokenActionVectors(t *testing.T) {
 		slices.Sort(l.grants)
 		return l
 	}
+	cases := v.Actions
+	for _, p := range tokenPageCases(t) {
+		if p.page != nil {
+			t.Run(p.Name, func(t *testing.T) {
+				w := world(t, p.App)
+				hold(t, w)
+				before := w.cursor()
+				_, err := w.tokens.CommitTokenPage(w.ctx(), store.TokenPage{After: before, SeenGeneration: w.gen, Feed: *p.page, Now: w.now})
+				if !errors.Is(err, store.ErrPageGeneration) || w.cursor() != before || len(w.perms(token)) != 2 {
+					t.Fatalf("a page of another generation: %v, the cursor %d (was %d), perms %v", err, w.cursor(), before, w.perms(token))
+				}
+			})
+			continue
+		}
+		cases = append(cases, p.actionCase)
+	}
 	seen := map[string]int{}
-	for _, c := range v.Actions {
+	for _, c := range cases {
 		seen[c.Action]++
 		l := read(c)
 		for _, held := range []bool{false, true} {
@@ -154,16 +176,22 @@ func TestTokenActionVectors(t *testing.T) {
 					hold(t, w)
 				}
 				before, perms := w.cursor(), w.perms(token)
-				res, err := w.tryPage(false, c.Value)
 				if c.Action == "reset" {
-					if !errors.Is(err, store.ErrPageGeneration) || w.cursor() != before {
-						t.Fatalf("a reset: %v, the cursor %d (was %d)", err, w.cursor(), before)
+					// A record outside a page: a signed GET's.
+					rec, err := kc.TokenFeedItem{Token: c.Value}.Record()
+					if err != nil {
+						t.Fatal(err)
+					}
+					res, err := w.tokens.ApplyTokenRecord(w.ctx(), rec, w.now, w.now)
+					if err != nil || !res.OtherGeneration || res.Narrowed || w.cursor() != before {
+						t.Fatalf("a reset: %+v %v, the cursor %d (was %d)", res, err, w.cursor(), before)
 					}
 					if held && len(w.perms(token)) != 2 || !held && w.token(token).Exists {
 						t.Fatal("a reset's record was stored")
 					}
 					return
 				}
+				res, err := w.tryPage(false, c.Value)
 				if err != nil || !res.Committed || w.cursor() != before+1 {
 					t.Fatalf("the page: %+v %v, the cursor %d (was %d)\n%s", res, err, w.cursor(), before, w.logs.String())
 				}
@@ -194,7 +222,7 @@ func TestTokenActionVectors(t *testing.T) {
 					var want []string
 					if !held {
 						for _, g := range l.grants {
-							want = append(want, g+"="+*c.Code+"@4")
+							want = append(want, g+"="+*c.Code+"@"+strconv.FormatInt(l.version, 10))
 						}
 					}
 					if !slices.Equal(refused, want) {
@@ -236,4 +264,53 @@ func TestTokenActionVectors(t *testing.T) {
 			t.Errorf("no case shows %s", a)
 		}
 	}
+}
+
+// tokenPageCase is a page of wire-v011.json: an actionCase of its one
+// record when the page is of the app's generation, else the page itself.
+type tokenPageCase struct {
+	actionCase
+	page *kc.TokenFeed
+}
+
+// tokenPageCases are wire-v011.json's token feed pages.
+func tokenPageCases(t *testing.T) []tokenPageCase {
+	t.Helper()
+	data, err := fs.ReadFile(kitvectors.FS, "platform/contract-v1/wire-v011.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Pages []actionCase `json:"pages"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil || len(v.Pages) != 6 {
+		t.Fatalf("the token feed's pages: %d, %v", len(v.Pages), err)
+	}
+	var out []tokenPageCase
+	resets := 0
+	for _, c := range v.Pages {
+		var f kc.TokenFeed
+		if err := json.Unmarshal(c.Value, &f); err != nil || f.Validate() != nil || len(f.Items) != 1 {
+			t.Fatalf("%s: %v %v, %d records", c.Name, err, f.Validate(), len(f.Items))
+		}
+		p := tokenPageCase{actionCase: c}
+		p.Name = "a page: " + c.Name
+		switch {
+		case c.Action == "reset":
+			resets++
+			if f.Generation == c.Generation {
+				t.Fatalf("%s: a page of the app's own generation", c.Name)
+			}
+			p.page = &f
+		case f.Generation != c.Generation:
+			t.Fatalf("%s: a page of another generation is no reset", c.Name)
+		default:
+			p.Value = f.Items[0].Token
+		}
+		out = append(out, p)
+	}
+	if resets != 2 {
+		t.Fatalf("%d pages are a reset", resets)
+	}
+	return out
 }

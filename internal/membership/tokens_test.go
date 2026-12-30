@@ -886,28 +886,61 @@ func TestASlowTokenCommitIsRecorded(t *testing.T) {
 	}
 }
 
-// A token page whose record is of another generation than its page's
-// resets both feeds; a platform that keeps sending such a page never
-// restarts the contract in a loop: a reset that follows another with no
-// page committed between waits the backoff first, from its least doubled
-// to its most. (With no wait, the account side's adoption makes the next
-// reset within milliseconds.)
-func TestARecordOfAnotherGenerationNeverResetsInALoop(t *testing.T) {
+// A record of another generation in a page of Wappie's own is a bad record
+// (kit v0.11.0, SPEC 11.18), never a reset: its grants are refused, the
+// cursor moves past it, the record behind it applies, and no feed restarts.
+func TestARecordOfAnotherGenerationInAPageIsABadRecord(t *testing.T) {
 	w := newTokenWorld(t)
 	gen := w.generation(t)
-	other := uuid.NewString()
+	bad, good := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	items := []kc.TokenFeedItem{tokenItem(t, 1, w.tokenRecord(uuid.NewString(), bad, 1, kc.CanSend)),
+		tokenItem(t, 2, w.tokenRecord(gen, good, 1, kc.CanSend))}
 	page := func(after int64) kc.TokenFeed {
-		rec := w.tokenRecord(other, uuid.Must(uuid.NewV7()), 1)
-		return kc.TokenFeed{Generation: gen, Head: after + 1, PublishedThrough: kc.T(time.Now()),
-			Items: []kc.TokenFeedItem{tokenItem(t, after+1, rec)}, NextAfter: after + 1}
+		f := kc.TokenFeed{Generation: gen, Head: 2, PublishedThrough: kc.T(time.Now()), Items: []kc.TokenFeedItem{}, NextAfter: 2}
+		if after == 0 {
+			f.Items = items
+		}
+		return f
 	}
+	s, logs := &signedTokens{}, &membershiptest.Logs{}
+	run(t, w.tokenLeader(w.membersOn(w.signedTokens(t, s, page), logs), logs, lockKey(t)))
+	refused := func() bool {
+		for _, a := range s.taken() {
+			for _, r := range a.Refused {
+				if r.Token == bad.String() && r.Code == kc.RefusedInvalidRecord {
+					return a.Through == 2
+				}
+			}
+		}
+		return false
+	}
+	eventually(t, 10*time.Second, "the bad record's grant refused", refused)
+	if f := w.feed(t); f.cursor != 2 {
+		t.Fatalf("the cursor is at %d, not past the bad record", f.cursor)
+	}
+	if v, revoked, _ := w.stored(t, good.String()); v != 1 || revoked {
+		t.Fatalf("the record behind the bad one: version %d, revoked %v", v, revoked)
+	}
+	if n := logs.Lines("generation changed"); len(n) != 0 {
+		t.Fatalf("a record reset the feeds: %v", n)
+	}
+}
+
+// A platform whose token feed keeps answering gone never restarts the
+// contract in a loop: a reset that follows another with no page committed
+// between waits the backoff first, from its least doubled to its most.
+// (With no wait, the account side's adoption makes the next reset within
+// milliseconds.)
+func TestATokenFeedAlwaysGoneNeverResetsInALoop(t *testing.T) {
+	w := newTokenWorld(t)
+	w.fake.RefuseAlways(contracttest.CallTokens, kc.CodeGone)
 	logs := &membershiptest.Logs{}
-	l := w.tokenLeader(w.membersOn(w.signedTokens(t, &signedTokens{}, page), logs), logs, lockKey(t))
+	l := w.tokenLeader(w.members, logs, lockKey(t))
 	const least, most = 500 * time.Millisecond, 2 * time.Second
 	l.TokenBackoffMin, l.TokenBackoffMax = least, most
 	run(t, l)
 	resets := func() []string {
-		return logs.Lines("contract: the token feed says the platform's generation changed", "why=record_generation")
+		return logs.Lines("contract: the token feed says the platform's generation changed", "why=gone")
 	}
 	eventuallySteps(t, 10*time.Second, "five resets", 5, func() int { return len(resets()) })
 	var at []time.Time
@@ -928,7 +961,7 @@ func TestARecordOfAnotherGenerationNeverResetsInALoop(t *testing.T) {
 		wait = min(wait*2, most)
 	}
 	if f := w.feed(t); f.cursor != 0 {
-		t.Fatalf("a record of another generation moved the cursor to %d", f.cursor)
+		t.Fatalf("a token feed that is gone moved the cursor to %d", f.cursor)
 	}
 }
 
@@ -974,8 +1007,7 @@ func spacedBy(t *testing.T, at []time.Time, floor time.Duration, logs *membershi
 // A reset the token feed starts resets the command state too (restartTx:
 // the command feed from 0, every section and person document due again,
 // the results not delivered dropped), so it keeps the command feed's
-// floor: a platform that keeps sending a record of another generation
-// resets everything at most once a floor, each second one an ERROR
+// floor: a platform whose token feed keeps answering gone resets everything at most once a floor, each second one an ERROR
 // recorded for --check (token_reset_loop), never once a token backoff. And
 // the floor is one for both sides: beside a command feed that keeps
 // answering gone, no reset comes within the floor of another, whichever
@@ -983,28 +1015,15 @@ func spacedBy(t *testing.T, at []time.Time, floor time.Duration, logs *membershi
 func TestTokenAndCommandResetsKeepOneFloor(t *testing.T) {
 	w := newTokenWorld(t)
 	w.settingsOn(t, store.SettingsRead)
-	gen := w.generation(t)
 	platform, err := url.Parse(w.fake.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// bad: every token page carries a record of another generation than
-	// its own; otherwise the fake answers.
+	// bad: every token feed request is gone; otherwise the fake answers.
 	var bad atomic.Bool
-	other := uuid.NewString()
 	client := clientOn(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path == "/contract/v1/tokens" && bad.Load() {
-			after, err := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
-			if err != nil {
-				return nil, err
-			}
-			rec := w.tokenRecord(other, uuid.Must(uuid.NewV7()), 1)
-			body, err := json.Marshal(kc.TokenFeed{Generation: gen, Head: after + 1, PublishedThrough: kc.T(time.Now()),
-				Items: []kc.TokenFeedItem{tokenItem(t, after+1, rec)}, NextAfter: after + 1})
-			if err != nil {
-				return nil, err
-			}
-			return signedAnswer(r, w.secret, http.StatusOK, body, time.Now()), nil
+			return w.refused(r, http.StatusGone, kc.CodeGone), nil
 		}
 		out := r.Clone(r.Context())
 		out.URL.Scheme, out.URL.Host, out.Host = platform.Scheme, platform.Host, platform.Host

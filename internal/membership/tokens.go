@@ -22,11 +22,11 @@ import (
 // start, every mode check and each notice) and stops them when it reads
 // off.
 //
-// A reset is the account side's too: a signed gone, a page or a record of
-// another generation, or a feed rewound (its head or next_after behind the
-// cursor in the same generation) restarts every feed, the account, token
-// and command feeds, in one transaction (RestartFromTokens), which never
-// widens what Wappie held, and the round subscribes everyone again. It
+// A reset is the account side's too: a signed gone, a page of another
+// generation, or a feed rewound (its head or next_after behind the cursor
+// in the same generation) restarts every feed, the account, token, command
+// and entitlements feeds, in one transaction (RestartFromTokens), which
+// never widens what Wappie held, and the round subscribes everyone again. It
 // waits a minute after the last reset from this side or the command
 // feed's, each of which resets the command state (resetGate). While the
 // account side holds no generation the token follower asks the platform
@@ -180,9 +180,9 @@ func (tw *tokenWork) follow(ctx context.Context) {
 	// resetRun: a reset since the last page committed. One that follows it
 	// with no page between waits resetBack first, from the backoff's least
 	// doubled to its most, and no notice cuts that wait (the account side's
-	// adoption follows every reset at once): a platform that keeps sending a
-	// record of another generation than its page's would otherwise restart
-	// the whole contract in a loop, every sub PUT again each time. The
+	// adoption follows every reset at once): a platform that keeps sending
+	// pages of another generation than its account feed's would otherwise
+	// restart the whole contract in a loop, every sub PUT again each time. The
 	// reset itself then waits out the floor since the last one (reset).
 	resetRun, resetBack := false, minBack
 	reset := func(seen uuid.UUID, gen *uuid.UUID, confirmed bool, why string) {
@@ -269,10 +269,6 @@ func (tw *tokenWork) follow(ctx context.Context) {
 		res, err := m.Tokens.CommitTokenPage(ctx, store.TokenPage{After: st.Cursor, SeenGeneration: seen, Feed: page, Now: time.Now(),
 			StaleStart: stale})
 		switch {
-		case errors.Is(err, store.ErrPageGeneration):
-			// A record of another generation than its page's.
-			reset(seen, nil, false, "record_generation")
-			continue
 		case errors.Is(err, store.ErrFeedRewound):
 			reset(seen, nil, false, "rewound")
 			continue

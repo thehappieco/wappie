@@ -146,15 +146,17 @@ type tokenItem struct {
 	// id is the record's token id; uuid.Nil when it is not one.
 	id uuid.UUID
 	// bad is why only its narrowings apply: invalid_record (it does not
-	// decode or fails Validate) or reading_key_changed (its fingerprint is
-	// not its key's); "" for a good record.
+	// decode, fails Validate, or names another generation than its page's)
+	// or reading_key_changed (its fingerprint is not its key's); "" for a
+	// good record.
 	bad string
 }
 
-// decodeTokenItems decodes a page's records in its order, leaving out
-// another app's (logged), and refuses the page as a reset when one is of
-// another valid generation than gen.
-func (t *Tokens) decodeTokenItems(ctx context.Context, gen uuid.UUID, items []kc.TokenFeedItem) ([]tokenItem, int, error) {
+// decodeTokenItems decodes the records of a page of generation gen in its
+// order, leaving out another app's (logged). One that names another
+// generation than its page's is a bad record, never a reset: only the
+// page's own generation resets (kit v0.11.0).
+func (t *Tokens) decodeTokenItems(ctx context.Context, gen uuid.UUID, items []kc.TokenFeedItem) ([]tokenItem, int) {
 	out := make([]tokenItem, 0, len(items))
 	skipped := 0
 	for _, it := range items {
@@ -164,12 +166,9 @@ func (t *Tokens) decodeTokenItems(ctx context.Context, gen uuid.UUID, items []kc
 			skipped++
 			continue
 		}
-		if kc.ValidUUID(rec.Generation) && rec.Generation != gen.String() {
-			return nil, 0, ErrPageGeneration
-		}
 		ti := tokenItem{seq: it.Seq, raw: it.Token, rec: rec}
 		switch {
-		case err != nil || rec.Validate() != nil:
+		case err != nil || rec.Validate() != nil || rec.Generation != gen.String():
 			ti.bad = tokenRefusedInvalid
 		case rec.ReadingKey != nil && rec.ReadingKey.Check() != nil:
 			ti.bad = tokenRefusedKey
@@ -179,7 +178,7 @@ func (t *Tokens) decodeTokenItems(ctx context.Context, gen uuid.UUID, items []kc
 		}
 		out = append(out, ti)
 	}
-	return out, skipped, nil
+	return out, skipped
 }
 
 // tokenLogAttrs names a record in a log line: its id, selector and version
@@ -217,9 +216,9 @@ func lockTokenStateTx(ctx context.Context, tx pgx.Tx) (tokenFeedState, error) {
 // CommitTokenPage applies a signed token page in one transaction (the
 // plan's 4.2), contract_token_state locked first and contract_state's
 // generation read after it with no lock: none stored is ErrNoGeneration;
-// the page's of another generation than the follower held, or a record of
-// another valid one, is ErrPageGeneration (a reset); a head or next_after
-// behind the cursor is ErrFeedRewound. When the cursor or the generation
+// the page's of another generation than the follower held is
+// ErrPageGeneration (a reset), a record's of another than its page's a bad
+// record; a head or next_after behind the cursor is ErrFeedRewound. When the cursor or the generation
 // moved since the follower read them, nothing is written (Committed false).
 // Each record is decoded and judged before its workspace's writes, which
 // run workspace by workspace in id order, set-based, under one savepoint;
@@ -237,10 +236,7 @@ func (t *Tokens) CommitTokenPage(ctx context.Context, p TokenPage) (TokenPageRes
 	if gen != p.SeenGeneration {
 		return TokenPageResult{}, ErrPageGeneration
 	}
-	items, skipped, err := t.decodeTokenItems(ctx, gen, p.Feed.Items)
-	if err != nil {
-		return TokenPageResult{}, err
-	}
+	items, skipped := t.decodeTokenItems(ctx, gen, p.Feed.Items)
 	var res TokenPageResult
 	err = retryDeadlock(ctx, func() error {
 		res = TokenPageResult{Skipped: skipped}

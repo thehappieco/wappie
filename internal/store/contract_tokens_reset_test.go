@@ -461,7 +461,8 @@ func TestEveryResetResetsTheCommandAndTokenFeeds(t *testing.T) {
 	if ok, err := l.c.RestartFromTokens(ctx, l.gen, nil, false); err != nil || !ok {
 		t.Fatalf("RestartFromTokens: %v %v", ok, err)
 	}
-	if c, memory, sections, persons := commandFeed(); c != 0 || memory != 0 || sections != 1 || persons != 1 {
+	// The workspace's three sections (0056: integrations, mcp, numbers).
+	if c, memory, sections, persons := commandFeed(); c != 0 || memory != 0 || sections != 3 || persons != 1 {
 		t.Fatalf("after the token feed's reset: command cursor %d, %d memory rows, %d sections and %d persons due afresh",
 			c, memory, sections, persons)
 	}
@@ -555,11 +556,22 @@ func TestOneGenerationResetsBothFeeds(t *testing.T) {
 	if _, err := w.tryPage(false, w.record(id, 2)); !errors.Is(err, store.ErrNoGeneration) {
 		t.Fatalf("a token page with no generation: %v", err)
 	}
-	// A page of another generation is a reset; a rewound one too.
+	// A page of another generation is a reset; a rewound one too. A record
+	// of another generation in a page of Wappie's own is a bad record: it
+	// narrows and gives nothing, and the cursor moves on.
 	w.exec(`UPDATE contract_state SET generation = $1`, w.gen)
-	other := w.record(id, 3, func(r *kc.TokenRecord) { r.Generation = uuid.NewString() })
-	if _, err := w.tryPage(false, other); !errors.Is(err, store.ErrPageGeneration) {
-		t.Fatalf("a record of another generation: %v", err)
+	next = uuid.New()
+	if _, err := w.tokens.CommitTokenPage(w.ctx(), store.TokenPage{After: w.cursor(), SeenGeneration: w.gen, Now: w.now,
+		Feed: kc.TokenFeed{Generation: next.String(), Head: w.cursor(), NextAfter: w.cursor(), PublishedThrough: kc.T(w.now),
+			Items: []kc.TokenFeedItem{}}}); !errors.Is(err, store.ErrPageGeneration) {
+		t.Fatalf("a page of another generation: %v", err)
+	}
+	other := w.record(id, 3, func(r *kc.TokenRecord) { r.Generation = next.String() })
+	if res, err := w.tryPage(false, other); err != nil || !res.Committed || res.Bad != 1 {
+		t.Fatalf("a record of another generation: %+v %v", res, err)
+	}
+	if st, err := w.contract.State(w.ctx()); err != nil || st.Generation == nil || *st.Generation != w.gen {
+		t.Fatalf("a record moved the generation: %+v %v", st, err)
 	}
 	w.page(false, w.record(id, 3))
 	if _, err := w.tokens.CommitTokenPage(w.ctx(), store.TokenPage{After: w.cursor(), SeenGeneration: w.gen, Now: w.now,

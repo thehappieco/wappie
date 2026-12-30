@@ -260,7 +260,7 @@ func (c *Contract) Restart(ctx context.Context, seenGeneration *uuid.UUID, seenC
 }
 
 // RestartFromTokens is Restart for the token follower, which saw the reset
-// first (a signed gone, a page or record of another generation, a rewound
+// first (a signed gone, a page of another generation, a rewound
 // feed): by compare-and-set on the generation alone, since it does not know
 // the account feed's cursor, with the same locks in the same order (DB25).
 // It wakes every contract loop with "generation", so the other feeds'

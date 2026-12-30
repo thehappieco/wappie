@@ -604,15 +604,21 @@ behind it.
   ERROR ("contract: no token feed page for a long time", class
   `token_feed_silent`). An early empty page is followed by a pause of the
   backoff's first second.
-- **A reset**: a signed `gone`, a page or a record of another generation,
-  or a feed rewound (its `head` or `next_after` behind the cursor in the
-  same generation) restarts every feed, the account, token and command
-  feeds, in one transaction, which never widens what Wappie held, and the
+- **A bad record** applies only for what it narrows (a revocation, an
+  earlier `expires_at`, an item or permission it no longer lists), its
+  grants refused with `invalid_record`, or `reading_key_changed` for a
+  fingerprint that is not its key's; the cursor moves on. One that names
+  another generation than its page's is a bad record too, never a reset
+  (kit v0.11.0, SPEC 11.18): only the page's own generation resets.
+- **A reset**: a signed `gone`, a page of another generation, or a feed
+  rewound (its `head` or `next_after` behind the cursor in the
+  same generation) restarts every feed, the account, token, command
+  and entitlements feeds, in one transaction, which never widens what Wappie held, and the
   round subscribes every sub again (WARN "contract: the token feed says the
   platform's generation changed: every sub is subscribed again and every
   feed read from 0"). A reset that follows another with no token page
   committed between waits the backoff first, so a platform that keeps
-  sending a record of another generation never restarts the contract in a
+  sending pages of another generation never restarts the contract in a
   loop. And since each also resets the command state (every section and
   person document due again, the results not delivered dropped), it keeps
   the command feed's floor: one within a minute of the last reset either
