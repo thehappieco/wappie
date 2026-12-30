@@ -81,27 +81,27 @@ func SetRetention(ctx context.Context, pool *pgxpool.Pool, tenant uuid.UUID, day
 // Messages carry their media by cascade; receipts and group changes are
 // separate rows keyed by time. Chats and contacts stay: a conversation that
 // is empty is still a conversation, and the name a contact was saved under
-// is not a message. A row with no date goes by when it was stored.
+// is not a message.
 func Purge(ctx context.Context, pool *pgxpool.Pool, tenant uuid.UUID, before time.Time) (PurgeCounts, error) {
 	var out PurgeCounts
 	err := pg.InTenantTx(ctx, pool, tenant.String(), func(tx pgx.Tx) error {
 		keys, err := objectKeysWhere(ctx, tx,
 			`SELECT m.object_key FROM media m JOIN messages msg ON msg.uid = m.message_uid
-			  WHERE m.object_key IS NOT NULL AND `+whenSQL("msg")+` < $1`, before)
+			  WHERE m.object_key IS NOT NULL AND msg.ts < $1`, before)
 		if err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, `DELETE FROM messages WHERE `+whenSQL("messages")+` < $1`, before)
+		tag, err := tx.Exec(ctx, `DELETE FROM messages WHERE ts < $1`, before)
 		if err != nil {
 			return fmt.Errorf("store: purge messages: %w", err)
 		}
 		out.Messages = tag.RowsAffected()
-		tag, err = tx.Exec(ctx, `DELETE FROM receipts WHERE `+whenSQL("receipts")+` < $1`, before)
+		tag, err = tx.Exec(ctx, `DELETE FROM receipts WHERE ts < $1`, before)
 		if err != nil {
 			return fmt.Errorf("store: purge receipts: %w", err)
 		}
 		out.Receipts = tag.RowsAffected()
-		tag, err = tx.Exec(ctx, `DELETE FROM group_changes WHERE `+whenSQL("group_changes")+` < $1`, before)
+		tag, err = tx.Exec(ctx, `DELETE FROM group_changes WHERE ts < $1`, before)
 		if err != nil {
 			return fmt.Errorf("store: purge group changes: %w", err)
 		}

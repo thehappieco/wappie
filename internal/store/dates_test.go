@@ -102,14 +102,6 @@ func TestAConversationRecoversFromADate(t *testing.T) {
 			if got := chatFor(t, m, tenant, device, chat); got.LastTS == nil || !got.LastTS.Equal(now.Add(-time.Hour)) || got.LastKind != string(domain.KindMessage) {
 				t.Errorf("after the next message: %v %s", got.LastTS, got.LastKind)
 			}
-
-			// The retention goes by when the row was stored.
-			if n, err := store.Purge(ctx, pool, tenant, now.Add(-4*time.Hour)); err != nil || n.Messages != 0 {
-				t.Errorf("purged %d messages before their time, %v", n.Messages, err)
-			}
-			if n, err := store.Purge(ctx, pool, tenant, now.Add(-150*time.Minute)); err != nil || n.Messages != 1 {
-				t.Errorf("purged %d messages, %v, want the one past its time", n.Messages, err)
-			}
 		})
 	}
 }
