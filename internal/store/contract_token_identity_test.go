@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1220,26 +1221,29 @@ func TestAnOldEpochsTokenGrantHoldsTheNumber(t *testing.T) {
 // names one account by equality (a parameter, a connection's service
 // account, a token's identity), directly or through a joined row whose
 // user_id does (F3's consenterReadsTx: the grant's user_id is the
-// permission row's, which is the person's). Everyone but one (<>) is no
-// account, and a LEFT JOIN, or a membership bound to another row, is no
-// membership. A new query that counts holders without either fails here;
-// the few that read every account's grants are named below, each with what
-// keeps identities out of it. Writes are not counted.
+// permission row's, which is the person's). A kept service's row
+// (contract_kept_services) is a membership's by its foreign key. Everyone
+// but one (<>) is no account, and a LEFT JOIN, or a membership bound to
+// another row, is no membership. A new query that counts holders without
+// either fails here; the few that read every account's grants are named
+// below, each with what keeps identities out of it. A query put together
+// from pieces is read whole, a call in it by its function's name. Writes
+// are not counted, nor the table an INSERT ... SELECT writes to.
 func TestEveryGrantCountJoinsAMembership(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	grantAlias := regexp.MustCompile(`(?i)\bdevice_key_grants\b(?:\s+(?:AS\s+)?([a-z_]+))?`)
-	members := regexp.MustCompile(`(?i)\b(LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|JOIN|FROM)\s+workspace_memberships\s+([a-z_]+)`)
+	members := regexp.MustCompile(`(?i)\b(LEFT\s+JOIN|RIGHT\s+JOIN|FULL\s+JOIN|JOIN|FROM)\s+(?:workspace_memberships|contract_kept_services)\s+([a-z_]+)`)
 	usersOn := regexp.MustCompile(`(?i)\bJOIN\s+users\s+([a-z_]+)\s+ON\s+(?:([a-z_]+)\.id\s*=\s*([a-z_]+)\.user_id|([a-z_]+)\.user_id\s*=\s*([a-z_]+)\.id)`)
 	write := regexp.MustCompile(`(?is)^\s*(INSERT|DELETE|UPDATE)\b`)
+	writtenTo := regexp.MustCompile(`(?i)\bINSERT\s+INTO\s+device_key_grants\b`)
 	keywords := map[string]bool{"where": true, "join": true, "on": true, "left": true, "inner": true, "using": true, "group": true, "order": true}
 	// The queries that read every account's grants on purpose, and what
 	// keeps a token identity out of each.
-	exempt := []struct {
-		name, file, marks, keeps string
-	}{
+	type exemption struct{ name, file, marks, keeps string }
+	exempt := []exemption{
 		// 0040's rule counts every account with rows, its membership
 		// disabled or gone (fail closed); its callers leave identities out.
 		{"accessRowsQuery", "transfer_access.go", "WITH held AS", ""},
@@ -1249,6 +1253,13 @@ func TestEveryGrantCountJoinsAMembership(t *testing.T) {
 		// It bumps memberships' access_version: a row a token identity
 		// never has.
 		{"a deletion's access bump", "device_deletion.go", "UPDATE workspace_memberships SET access_version", "UPDATE workspace_memberships"},
+		// Accounts with no membership are what it looks for; the function
+		// leaves a token's identity out (contract_apply_account_test.go
+		// sweeps one).
+		{"the orphans' sweep", "contract_apply_orphans.go", "SELECT DISTINCT o.user_id FROM device_key_grants o", "orphanServiceSQL"},
+		// Its $3 is planSim.members' people, read from the memberships and
+		// the documents: a token's identity is in neither.
+		{"a plan's stranded numbers", "contract_plan.go", "WHERE g.tenant_id = $1 AND g.user_id = $2", "AND h.user_id <> g.user_id AND h.user_id = ANY ($3)"},
 	}
 	// One account: the grant's user_id = a parameter or an account column,
 	// written grant side first (an anti-join's "c.service_user_id =
@@ -1279,29 +1290,22 @@ func TestEveryGrantCountJoinsAMembership(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			lit, ok := n.(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				return true
-			}
-			q, err := strconv.Unquote(lit.Value)
-			if err != nil || !strings.Contains(q, "device_key_grants") || !strings.Contains(q, "SELECT") && !strings.Contains(q, "DELETE") {
+		for _, q := range wholeStrings(f) {
+			if !strings.Contains(q, "device_key_grants") || !strings.Contains(q, "SELECT") && !strings.Contains(q, "DELETE") {
 				// A table's name alone, in a list of tables, is no query.
-				return true
+				continue
 			}
 			files14[path] = true
 			if write.MatchString(q) && !strings.Contains(q, "SELECT") {
-				return true
+				continue
 			}
 			seen++
-			for _, e := range exempt {
-				if path == e.file && strings.Contains(q, e.marks) {
-					used[e.name] = true
-					if !strings.Contains(q, e.keeps) {
-						t.Errorf("%s: %s no longer has %q, which keeps token identities out of it:\n%s", path, e.name, e.keeps, q)
-					}
-					return true
+			if e := slices.IndexFunc(exempt, func(e exemption) bool { return path == e.file && strings.Contains(q, e.marks) }); e >= 0 {
+				used[exempt[e].name] = true
+				if !strings.Contains(q, exempt[e].keeps) {
+					t.Errorf("%s: %s no longer has %q, which keeps token identities out of it:\n%s", path, exempt[e].name, exempt[e].keeps, q)
 				}
+				continue
 			}
 			aliases := map[string]bool{}
 			for _, m := range members.FindAllStringSubmatch(q, -1) {
@@ -1314,18 +1318,17 @@ func TestEveryGrantCountJoinsAMembership(t *testing.T) {
 					aliases[m[1]] = true
 				}
 			}
-			for _, g := range grantAlias.FindAllStringSubmatch(q, -1) {
+			for _, g := range grantAlias.FindAllStringSubmatch(writtenTo.ReplaceAllString(q, "INSERT INTO it"), -1) {
 				ref := `user_id`
 				if a := strings.ToLower(g[1]); a != "" && !keywords[a] {
 					ref = regexp.QuoteMeta(a) + `\.user_id`
 				}
 				if !oneAccount(q, ref) && !bound(q, ref, aliases) {
 					t.Errorf("%s: a query reads device_key_grants bound to no membership and no one account:\n%s", path, q)
-					return true
+					break
 				}
 			}
-			return true
-		})
+		}
 	}
 	if seen < 20 || len(files14) < 14 {
 		t.Fatalf("the scan found %d queries in %d files: not the store's", seen, len(files14))
@@ -1379,4 +1382,56 @@ func TestEveryGrantCountJoinsAMembership(t *testing.T) {
 	if callers < 2 {
 		t.Fatalf("%d queries over accessRowsQuery: the scan no longer finds its callers", callers)
 	}
+}
+
+// wholeStrings is every string in the source under root: each literal, and
+// each concatenation as one string, a name in it as itself and a call by its
+// function's name (the call's arguments are strings of their own).
+func wholeStrings(root ast.Node) []string {
+	var out []string
+	var visit func(n ast.Node) bool
+	visit = func(n ast.Node) bool {
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+			if s, err := strconv.Unquote(lit.Value); err == nil {
+				out = append(out, s)
+			}
+		}
+		sum, ok := n.(*ast.BinaryExpr)
+		if !ok || sum.Op != token.ADD {
+			return true
+		}
+		var whole strings.Builder
+		var add func(e ast.Expr)
+		add = func(e ast.Expr) {
+			switch x := e.(type) {
+			case *ast.BinaryExpr:
+				if x.Op == token.ADD {
+					add(x.X)
+					add(x.Y)
+					return
+				}
+			case *ast.ParenExpr:
+				add(x.X)
+				return
+			case *ast.BasicLit:
+				if s, err := strconv.Unquote(x.Value); err == nil && x.Kind == token.STRING {
+					whole.WriteString(s)
+				}
+				return
+			case *ast.Ident:
+				whole.WriteString(x.Name)
+				return
+			case *ast.CallExpr:
+				if f, ok := x.Fun.(*ast.Ident); ok {
+					whole.WriteString(f.Name)
+				}
+			}
+			ast.Inspect(e, visit)
+		}
+		add(sum)
+		out = append(out, whole.String())
+		return false
+	}
+	ast.Inspect(root, visit)
+	return out
 }
