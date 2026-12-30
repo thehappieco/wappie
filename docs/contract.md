@@ -1218,6 +1218,106 @@ reading key yet has no identity, and holds none: `user_id` is empty. On
 the socket each reply is tagged with its numbers, so one built just
 before the token lost Read on one of them is refused in its place.
 
+### The page's frames, field by field
+
+Wappie Cloud's page is `/console/grant-token?workspace=&item=&token=` (the
+platform's `grant-token` act; the platform adds `&return=`). It belongs to the
+same release as tokens. The three frames below are exact
+(`TestTheGrantPagesFramesAreAsDocumented`): a change to one is a change to the
+page. Ids are full, lowercase UUIDs; at most 100 numbers go in one frame.
+
+`token.grant_context`, then its reply `token.grant_context.result`:
+
+```json
+{"token_id": "…", "device_ids": ["…"]}
+```
+
+```json
+{
+  "token_id": "…",
+  "name": "Nightly report",
+  "reading_key": "…",
+  "reading_key_fingerprint": "…",
+  "identity_id": "…",
+  "live": true,
+  "key_changed": false,
+  "fresh": true,
+  "fetched_at": "2026-12-30T12:00:00Z",
+  "numbers": [
+    {
+      "device_id": "…",
+      "archive_tenant_id": "…",
+      "epoch": 1,
+      "archive_key_fingerprint": "…",
+      "read": "applied",
+      "granted": false
+    }
+  ]
+}
+```
+
+- `reading_key` is 32 bytes in base64url with no padding; the grant is sealed
+  to it and to no key from the URL. `reading_key_fingerprint` is the kit's.
+  The page shows it to the person, who compares it with the one the platform's
+  console shows.
+- `key_changed` true: a record brought another key, and no grant is taken.
+- `fetched_at` is absent before the first signed GET.
+- A number that is not live in the workspace is left out of `numbers`.
+  `archive_key_fingerprint` is absent for a number with no archive key. `read`
+  is `applied`, `waiting`, `refused` or `none`: the state of the token's Read,
+  where `waiting` is one Wappie has not applied, not one that waits for a key.
+  The page offers a grant where `read` is `applied` and `granted` is false.
+
+`token.grant`, then its reply `device.readers`:
+
+```json
+{
+  "token_id": "…",
+  "device_id": "…",
+  "epoch": 1,
+  "archive_key_fingerprint": "…",
+  "sealed_dsk": "…"
+}
+```
+
+```json
+{
+  "device_id": "…",
+  "readers": [
+    {"user_id": "…", "email": "…", "role": "owner", "epoch": 1, "granted_at": "2026-12-30T12:00:00Z", "granted_by": "…"}
+  ],
+  "tokens": [
+    {"id": "…", "name": "Nightly report", "epoch": 1, "granted_at": "2026-12-30T12:00:00Z", "granted_by": "…"}
+  ]
+}
+```
+
+- `sealed_dsk` is the number's private archive key sealed as `grant.add` seals
+  it for a person, with the token's `reading_key` as the public key and its
+  `identity_id` as the user: the row is `GrantRow(archive_tenant_id,
+  device_id, identity_id, epoch)`. In JSON it is standard base64 with padding.
+- `archive_key_fingerprint` is the one the page computed (above, never the
+  context's echoed).
+- `granted_by` is absent when nobody is named.
+
+`token.waiting` (its payload may be left out), then its reply
+`token.waiting.list`:
+
+```json
+{"device_ids": ["…"]}
+```
+
+```json
+{"tokens": [{"device_id": "…", "token_id": "…", "name": "Nightly report"}]}
+```
+
+The page, in order: sign in; the context for `item` and `token`; show the
+name, the number and the reading key's fingerprint; open the number's private
+key and compute its public half's fingerprint, and stop if it is not the
+context's; ask for the step-up (a passkey or a sign-in in the last 10
+minutes); seal; `token.grant`; go back to `return`. A `conflict` starts again
+from the context.
+
 ## Observe's comparison
 
 Each document newly stored (from the feed, the round, a sign-in or a GET)
