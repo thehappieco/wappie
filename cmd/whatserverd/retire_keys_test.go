@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"whatserver2/internal/migrate"
 	"whatserver2/internal/pg"
@@ -186,6 +187,48 @@ func TestMaintainOnceDeletesEndedKeys(t *testing.T) {
 	}
 	if len(logged.lines) != 1 || !strings.HasPrefix(logged.lines[0], "ended api keys kept: their connection has not ended keys=1") {
 		t.Fatalf("the pass's warnings: %q", logged.lines)
+	}
+}
+
+// TestMaintainOnceRemovesAKeptAccountBeforeItsKey: a kept account is found
+// only through its old token's revoked key, so the pass that deletes that
+// key at its 13 months removes the account first. The other way round, the
+// account would stay for good.
+func TestMaintainOnceRemovesAKeptAccountBeforeItsKey(t *testing.T) {
+	pool := pgtest.Fresh(t, migrate.Run)
+	ctx := context.Background()
+	var tenant uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO tenants (name) VALUES ('acme') RETURNING id`).Scan(&tenant); err != nil {
+		t.Fatal(err)
+	}
+	users := store.NewUsers(pool)
+	owner, err := users.Create(ctx, store.NewUser{TenantID: tenant, Email: "owner@acme.test", Role: "owner", AuthKey: "test",
+		KDFSalt: make([]byte, 16), KDFParams: store.DefaultKDFParams(), PublicKey: make([]byte, 32), WrappedUSK: []byte("wrapped")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, _, err := users.NewMemberInvitation(ctx, tenant, owner.ID, store.RoleService, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := users.SignupService(ctx, secret, "mcp-0a1b2c3d", bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, pool, `INSERT INTO api_keys (tenant_id, prefix, key_hash, name, scope, devices_restricted, acts_as, revoked_at, created_by, origin)
+		VALUES ($1, '0000000a', 'x', $2, 'read', true, $3, clock_timestamp() - interval '14 months', $4, 'legacy_mcp')`,
+		tenant, store.LegacyTokenPrefix+"Claude", account.ID, owner.ID)
+	a := &app{log: slog.New(slog.DiscardHandler), pools: &pg.Pools{Live: pool, History: pool, API: pool}, storage: store.NewStorage(pool)}
+	a.maintainOnce(ctx, 30*24*time.Hour, &fakeObjects{})
+	var keys, accounts int
+	if err := pg.InTenantTx(ctx, pool, tenant.String(), func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM api_keys), (SELECT count(*) FROM workspace_memberships WHERE user_id = $1)`, account.ID).
+			Scan(&keys, &accounts)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if keys != 0 || accounts != 0 {
+		t.Fatalf("after the pass: %d keys, the account %d times; want neither", keys, accounts)
 	}
 }
 
