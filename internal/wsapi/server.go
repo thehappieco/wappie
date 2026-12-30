@@ -318,6 +318,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log:        s.log,
 		peer:       ratelimit.ClientIP(r, proxies),
 		accessWake: make(chan struct{}, 1),
+		readsBack:  make(chan struct{}, 1),
 	}
 	sess.run(r.Context())
 }
@@ -477,6 +478,11 @@ type session struct {
 	tokenLive               store.TokenLive
 	tokenWake               <-chan struct{}
 	tokenAsked, tokenStored uint64
+	// gaps is what the writer withheld of each number a token's
+	// subscription carries but the token cannot read now, and readsBack
+	// wakes the writer when one of them is readable again (token_gap.go).
+	gaps      map[uuid.UUID]gap
+	readsBack chan struct{}
 
 	callMu        sync.Mutex
 	callOwner     string
@@ -999,11 +1005,13 @@ func (s *session) dispatch(ctx context.Context, f Frame) {
 // accessLoop closes an idle one.
 func (s *session) writeLoop(ctx context.Context) {
 	batch := make([]Frame, 0, writeBatch)
+	var replay gap
 	for {
 		batch = batch[:0]
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.readsBack:
 		case f := <-s.out:
 			batch = append(batch, f)
 		case f := <-s.stream:
@@ -1015,6 +1023,12 @@ func (s *session) writeLoop(ctx context.Context) {
 			return
 		}
 		who := s.actor()
+		// Woken for a number a token reads again, with nothing queued: its
+		// client learns of the gap now, not at the next message.
+		if len(batch) == 0 && !s.tellGap(ctx, narrower(own, s.tokenSets())) {
+			s.closeQuietly()
+			return
+		}
 		// Read once per batch too, and only when a status frame needs it.
 		var viewable map[uuid.UUID]struct{}
 		for _, f := range batch {
@@ -1026,15 +1040,29 @@ func (s *session) writeLoop(ctx context.Context) {
 				// client stretches the batch. A narrowing that bumps no
 				// version stops the frames still in it.
 				live = narrower(own, s.tokenSets())
+				// Before the first frame that passes again.
+				if !s.tellGap(ctx, live) {
+					s.closeQuietly()
+					return
+				}
 			}
 			// Checked per frame, as it is written, not per batch: a number
 			// the bus dropped after its frames were queued, or taken into
 			// this batch, stops here, so nothing of it is written once its
 			// deletion has committed (bus.DropDevice runs right after).
-			if f.device != uuid.Nil && !s.carries(f.device, live) {
-				continue
+			if f.device != uuid.Nil {
+				if !s.carries(f.device) {
+					continue
+				}
+				if _, reads := live.Reads[f.device]; who.isToken() && !reads {
+					s.withhold(f, &replay)
+					continue
+				}
 			}
 			if who.isToken() {
+				if f, ok = s.gapFrame(f, &replay); !ok {
+					continue
+				}
 				if f, ok = s.tokenWritable(f, live); !ok {
 					continue
 				}
@@ -1083,21 +1111,13 @@ func (s *session) writeLoop(ctx context.Context) {
 // carries reports whether the connection's subscription delivers a device
 // now, as the bus's filter has it (bus.Subscription.Allows): no database
 // read, so it costs a frame two uncontended locks. No subscription, as
-// after one ended, carries nothing. A token's subscription stops carrying
-// a number as soon as the token no longer reads it under live, whatever
-// its filter says.
-func (s *session) carries(device uuid.UUID, live store.TokenLive) bool {
+// after one ended, carries nothing. Whether a token still reads the number
+// is the writer's next question.
+func (s *session) carries(device uuid.UUID) bool {
 	s.subMu.Lock()
 	sub := s.sub
 	s.subMu.Unlock()
-	if sub == nil || !sub.Allows(device) {
-		return false
-	}
-	if !s.actor().isToken() {
-		return true
-	}
-	_, ok := live.Reads[device]
-	return ok
+	return sub != nil && sub.Allows(device)
 }
 
 // gather fills a batch with frames already queued, without waiting.
@@ -1191,20 +1211,20 @@ func (s *session) send(f Frame) {
 //
 // It reports false once the connection is going away, and the caller stops.
 func (s *session) push(ctx context.Context, frameType, reqID string, payload any) bool {
-	return s.pushOf(ctx, uuid.Nil, frameType, reqID, payload)
+	return s.pushOf(ctx, uuid.Nil, 0, frameType, reqID, payload)
 }
 
 // pushOf is push for a frame that carries one number's traffic: a message,
-// a receipt, a presence or a change to a chat, replayed or live. The writer
-// drops it if the subscription has stopped carrying that number by the
-// time it goes out.
-func (s *session) pushOf(ctx context.Context, device uuid.UUID, frameType, reqID string, payload any) bool {
+// a receipt, a presence or a change to a chat, replayed or live. seq is its
+// place in the archive, zero for what has none. The writer drops it if the
+// subscription has stopped carrying that number by the time it goes out.
+func (s *session) pushOf(ctx context.Context, device uuid.UUID, seq int64, frameType, reqID string, payload any) bool {
 	f, err := encode(frameType, reqID, payload)
 	if err != nil {
 		s.log.Error("encoding a frame failed", "type", frameType, "error", err)
 		return true
 	}
-	f.device = device
+	f.device, f.seq = device, seq
 	if ctx.Err() != nil {
 		return false
 	}

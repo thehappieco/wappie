@@ -86,6 +86,7 @@ func (s *session) accessLoop(ctx context.Context) {
 		if !s.validAccess(ctx) {
 			return
 		}
+		s.wakeForGaps()
 	}
 }
 

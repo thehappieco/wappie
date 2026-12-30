@@ -32,6 +32,11 @@ type Frame struct {
 	// against the subscription as it is when the frame goes out, so a frame
 	// queued before a deletion is not written after it (writeLoop).
 	device uuid.UUID
+	// seq is the place in the archive of what a subscription frame carries,
+	// a message's or a receipt's, and zero on every other frame. Never on
+	// the wire: it is where a token's client resumes from when the writer
+	// withheld the frame (token_gap.go).
+	seq int64
 	// reads is the numbers a token's reply was read under, nil on every
 	// other frame. Never on the wire: the writer refuses the reply in its
 	// place unless the token still reads each one (token.go).
@@ -901,6 +906,8 @@ type ReplayBegin struct {
 }
 
 // ReplayEnd reports where the replay actually stopped. Live traffic follows.
+// Every row up to LastSeq was sent: a token's replay that withheld some
+// stops before the first of them, and Count leaves them out.
 type ReplayEnd struct {
 	LastSeq int64 `json:"last_seq"`
 	Count   int   `json:"count"`
@@ -910,7 +917,9 @@ type ReplayEnd struct {
 //
 // Sent instead of closing the connection. The v1 server dropped a slow
 // consumer, which turned a phone on a bad connection into a lost session; here
-// the client refetches from the sequence below and carries on.
+// the client refetches from the sequence below and carries on. A token's
+// socket sends it too when a number it could not read for a while is back
+// (token_gap.go): FromSeq is the first sequence withheld.
 type Lag struct {
 	FromSeq int64 `json:"from_seq"`
 	Dropped int   `json:"dropped"`

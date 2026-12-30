@@ -194,14 +194,14 @@ func (s *session) handleSubscribe(ctx context.Context, f Frame) {
 				if gone || !sub.Allows(r.DeviceID) {
 					return
 				}
-				gone = !s.pushOf(ctx, r.DeviceID, TypeMessage, f.ReqID, sealedMessage(r))
+				gone = !s.pushOf(ctx, r.DeviceID, r.Seq, TypeMessage, f.ReqID, sealedMessage(r))
 				sent++
 			},
 			func(b store.ReceiptBatch) {
 				if gone || !sub.Allows(b.DeviceID) {
 					return
 				}
-				gone = !s.pushOf(ctx, b.DeviceID, TypeReceipt, f.ReqID, receiptEvent(b))
+				gone = !s.pushOf(ctx, b.DeviceID, b.Seq, TypeReceipt, f.ReqID, receiptEvent(b))
 				sent++
 			})
 
@@ -375,7 +375,7 @@ func (s *session) deliver(ctx context.Context, tenant uuid.UUID, reqID string, e
 		if ev.Presence == nil {
 			return true
 		}
-		return s.pushOf(ctx, ev.DeviceID, TypePresence, reqID, PresenceEvent{
+		return s.pushOf(ctx, ev.DeviceID, 0, TypePresence, reqID, PresenceEvent{
 			DeviceID:  ev.DeviceID.String(),
 			ChatKey:   ev.Presence.ChatKey,
 			SenderKey: ev.Presence.SenderKey,
@@ -395,7 +395,7 @@ func (s *session) deliver(ctx context.Context, tenant uuid.UUID, reqID string, e
 		if ev.Chat == nil {
 			return true
 		}
-		return s.pushOf(ctx, ev.DeviceID, TypeChatUpdate, reqID, ChatUpdateEvent{
+		return s.pushOf(ctx, ev.DeviceID, 0, TypeChatUpdate, reqID, ChatUpdateEvent{
 			DeviceID:  ev.DeviceID.String(),
 			ChatKey:   ev.Chat.ChatKey,
 			Unread:    ev.Chat.Unread,
@@ -412,7 +412,7 @@ func (s *session) deliver(ctx context.Context, tenant uuid.UUID, reqID string, e
 			s.log.Error("could not load a published receipt", "seq", ev.Seq, "error", err)
 			return true
 		}
-		return s.pushOf(ctx, batch.DeviceID, TypeReceipt, reqID, receiptEvent(batch))
+		return s.pushOf(ctx, batch.DeviceID, batch.Seq, TypeReceipt, reqID, receiptEvent(batch))
 	}
 
 	row, err := s.srv.cfg.Messages.Get(ctx, tenant, ev.UID)
@@ -420,7 +420,7 @@ func (s *session) deliver(ctx context.Context, tenant uuid.UUID, reqID string, e
 		s.log.Error("could not load a published message", "uid", ev.UID, "error", err)
 		return true
 	}
-	return s.pushOf(ctx, row.DeviceID, TypeMessage, reqID, sealedMessage(row))
+	return s.pushOf(ctx, row.DeviceID, row.Seq, TypeMessage, reqID, sealedMessage(row))
 }
 
 func sealedMessage(r store.Row) SealedMessage {
