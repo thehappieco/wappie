@@ -103,12 +103,9 @@ func (s *session) handleDraftSend(ctx context.Context, f Frame, req SendRequest)
 		return
 	}
 	result := s.srv.archiveSent(sendCtx, s.log, t, sent)
-	outcome := store.DraftOutcome{Status: store.OutboundSent, WAID: sent.ID, Edited: req.MCPEdited, At: sent.Timestamp}
+	outcome := store.DraftOutcome{Status: store.OutboundSent, WAID: sent.ID, Edited: req.MCPEdited, At: result.Timestamp}
 	if uid, err := uuid.Parse(result.UID); err == nil {
 		outcome.MessageUID = &uid
-	}
-	if outcome.At.IsZero() {
-		outcome.At = time.Now()
 	}
 	s.finishDraft(sendCtx, t, claimed, outcome)
 	s.reply(TypeSendResult, f.ReqID, result)
@@ -177,8 +174,9 @@ func (s *Server) SendText(ctx context.Context, in Text) (TextSent, error) {
 	if err != nil {
 		return TextSent{}, err
 	}
-	out := TextSent{WAID: sent.ID, Timestamp: sent.Timestamp}
-	if uid, err := uuid.Parse(s.archiveSent(ctx, s.log, t, sent).UID); err == nil {
+	result := s.archiveSent(ctx, s.log, t, sent)
+	out := TextSent{WAID: sent.ID, Timestamp: result.Timestamp}
+	if uid, err := uuid.Parse(result.UID); err == nil {
 		out.UID = &uid
 	}
 	return out, nil

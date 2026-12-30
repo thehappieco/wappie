@@ -49,8 +49,8 @@ func (r *Router) handleMarkChatAsRead(ctx context.Context, deviceID string, evt 
 	}
 
 	var at *time.Time
-	if ts := evt.Action.GetMessageRange().GetLastMessageTimestamp(); ts > 0 {
-		when := time.Unix(ts, 0)
+	// No plausible time is no time: the whole conversation was read.
+	if when := time.Unix(evt.Action.GetMessageRange().GetLastMessageTimestamp(), 0); domain.Plausible(when, time.Now()) {
 		at = &when
 	}
 	if err := r.cfg.Unread.MarkChatReadAt(ctx, info.TenantID, device, chat, at); err != nil {

@@ -202,8 +202,15 @@ func fail(w http.ResponseWriter, status int, code, message string) {
 	}{code, message})
 }
 func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(value); err != nil {
+	// Whole before the status goes out: an answer JSON cannot carry is an
+	// error, not an empty success.
+	body, err := json.Marshal(value)
+	if err != nil {
+		slog.Error("a REST answer could not be written", "error", err)
+		fail(w, http.StatusInternalServerError, "internal", "could not write the answer")
 		return
-	} // The requester disconnected; never append another JSON response.
+	}
+	w.WriteHeader(status)
+	//nolint:errcheck // the requester disconnected; never append another JSON response
+	_, _ = w.Write(append(body, '\n'))
 }

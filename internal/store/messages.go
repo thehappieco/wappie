@@ -613,11 +613,12 @@ func upsertChat(ctx context.Context, tx pgx.Tx, in InsertMessage, seq int64, res
 			-- message from last year overwrote the projection with its own
 			-- timestamp and preview -- and the chat list is ordered by exactly
 			-- this. GREATEST ignores nulls, which is what a message with no
-			-- timestamp should do here: nothing.
-			last_ts   = GREATEST(chats.last_ts, EXCLUDED.last_ts),
-			last_kind = CASE WHEN chats.last_ts IS NULL OR EXCLUDED.last_ts > chats.last_ts
+			-- timestamp should do here: nothing. A date ahead of now, from an
+			-- older build, gives way (dates.go).
+			last_ts   = GREATEST(`+newestSQL("chats")+`, EXCLUDED.last_ts),
+			last_kind = CASE WHEN chats.last_ts IS NULL OR chats.last_ts > `+lastDate+` OR EXCLUDED.last_ts > chats.last_ts
 			                 THEN EXCLUDED.last_kind ELSE chats.last_kind END,
-			last_type = CASE WHEN chats.last_ts IS NULL OR EXCLUDED.last_ts > chats.last_ts
+			last_type = CASE WHEN chats.last_ts IS NULL OR chats.last_ts > `+lastDate+` OR EXCLUDED.last_ts > chats.last_ts
 			                 THEN EXCLUDED.last_type ELSE chats.last_type END,
 			-- Learned from the messages themselves. Every message in a chat
 			-- with disappearing messages on carries the timer, which is how a
@@ -710,21 +711,6 @@ func nullableTime(t time.Time) *time.Time {
 		return nil
 	}
 	return writable(&t)
-}
-
-// writable returns t, or nil for a date outside the years 1 to 9998 (a time
-// zone may move the last hours of 9999 past it). The column holds such a date and an answer cannot: encoding/json refuses it, and
-// the whole answer with it, so one row would keep a conversation list from
-// ever being sent. No date is what the row has then, on the way in and on the
-// way out.
-func writable(t *time.Time) *time.Time {
-	if t == nil {
-		return nil
-	}
-	if y := t.UTC().Year(); y < 1 || y >= 9999 {
-		return nil
-	}
-	return t
 }
 
 // nullableKeyID renders a content key id for the column, treating zero as

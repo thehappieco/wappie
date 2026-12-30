@@ -295,12 +295,12 @@ func (g *Groups) Changes(ctx context.Context, tenant, device uuid.UUID, chatKey 
 	var out []GroupChange
 	err := pg.InTenantTx(ctx, g.pool, tenant.String(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			SELECT ts, coalesce(actor_key,''), coalesce(actor_lid,''), coalesce(actor_pn,''),
+			SELECT `+whenSQL("group_changes")+`, coalesce(actor_key,''), coalesce(actor_lid,''), coalesce(actor_pn,''),
 			       action, coalesce(subject_key,''), coalesce(subject_lid,''),
 			       coalesce(subject_pn,''), coalesce(detail,'')
 			  FROM group_changes
 			 WHERE device_id = $1 AND chat_key = $2
-			 ORDER BY ts DESC, id DESC
+			 ORDER BY `+whenSQL("group_changes")+` DESC, id DESC
 			 LIMIT $3`, device, chatKey, limit)
 		if err != nil {
 			return err
@@ -331,7 +331,7 @@ func (g *Groups) Since(ctx context.Context, tenant, device uuid.UUID, chatKey st
 	var at *time.Time
 	err := pg.InTenantTx(ctx, g.pool, tenant.String(), func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `
-			SELECT min(ts) FROM group_changes WHERE device_id = $1 AND chat_key = $2`,
+			SELECT min(`+whenSQL("group_changes")+`) FROM group_changes WHERE device_id = $1 AND chat_key = $2`,
 			device, chatKey).Scan(&at)
 	})
 	if err != nil {

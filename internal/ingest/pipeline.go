@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -271,6 +272,7 @@ func (p *Pipeline) Ingest(ctx context.Context, env domain.Envelope) (Result, err
 	if err := validate(env); err != nil {
 		return Result{}, err
 	}
+	env.Timestamp = whenOf(env, time.Now())
 	p.resolvePhones(ctx, &env)
 
 	// The row identity is chosen here because the sealed fields bind to it.
@@ -364,6 +366,26 @@ func (p *Pipeline) Ingest(ctx context.Context, env domain.Envelope) (Result, err
 	return out, nil
 }
 
+// whenOf is the date a message is stored with: its own, when that is plausible
+// for one that reached this server at received.
+//
+// Without one, a live message or one we sent carries the time of receipt, which
+// is when it happened, give or take its delivery. A past message carries none:
+// it reached this server at the link and not when it was sent, and that time
+// would put an old conversation at the top of the list as new.
+func whenOf(env domain.Envelope, received time.Time) time.Time {
+	if env.Source == domain.SourceHistory && !domain.Plausible(env.Timestamp, received) {
+		return time.Time{}
+	}
+	return domain.When(env.Timestamp, received)
+}
+
+// storable makes a string that a sender wrote one Postgres takes. It refuses
+// bytes that are no UTF-8, and a NUL, and the whole message with them.
+func storable(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
+}
+
 // queueMedia nudges the download of the attachment a write just stored.
 func (p *Pipeline) queueMedia(ctx context.Context, in store.InsertMessage, uid uuid.UUID) {
 	if in.Media == nil || p.media == nil {
@@ -390,7 +412,7 @@ func (p *Pipeline) row(ctx context.Context, uid, deviceID uuid.UUID, env domain.
 		TenantID: p.tenant,
 		DeviceID: deviceID,
 
-		WAID:      env.MessageID,
+		WAID:      storable(env.MessageID),
 		ChatKey:   env.Chat.Primary().String(),
 		ChatLID:   jidString(env.Chat.LID),
 		ChatPN:    jidString(env.Chat.PN),
@@ -410,8 +432,8 @@ func (p *Pipeline) row(ctx context.Context, uid, deviceID uuid.UUID, env domain.
 		// payload is sealed; without this the answer is unreachable.
 		Unsupported: env.Content.Unsupported,
 
-		TargetWAID: env.TargetID,
-		ReplyTo:    env.ReplyTo,
+		TargetWAID: storable(env.TargetID),
+		ReplyTo:    storable(env.ReplyTo),
 
 		IsForwarded:     env.IsForwarded,
 		ForwardingScore: int32(min(env.ForwardingScore, 1<<31-1)),
@@ -452,11 +474,13 @@ func (p *Pipeline) seal(ctx context.Context, uid uuid.UUID, env domain.Envelope)
 	// as the body, so a client that opens the body has already done the
 	// asymmetric work needed to open this too.
 	if pl := env.Content.Payload(); !pl.Empty() {
-		b, err := pl.Marshal()
-		if err != nil {
-			return nil, 0, fmt.Errorf("ingest: encode payload: %w", err)
+		if b, err := pl.Marshal(); err != nil {
+			// The message matters more than its card, and the raw copy still
+			// has what the sender wrote.
+			p.log.Error("could not encode a message's payload", "type", env.Type, "error", err)
+		} else {
+			values[seal.KindPayload] = b
 		}
-		values[seal.KindPayload] = b
 	}
 	if m := env.Content.Media; m != nil {
 		if len(m.MediaKey) > 0 {
@@ -490,12 +514,12 @@ func (p *Pipeline) seal(ctx context.Context, uid uuid.UUID, env domain.Envelope)
 func mediaRow(typ domain.Type, m *domain.Media, sealed map[seal.Kind][]byte) *store.InsertMedia {
 	return &store.InsertMedia{
 		MediaType:     string(typ),
-		MimeType:      m.MimeType,
+		MimeType:      storable(m.MimeType),
 		FileLength:    int64(min(m.FileLength, 1<<62)),
 		FileSHA256:    m.FileSHA256,
 		FileEncSHA256: m.FileEncSHA256,
-		DirectPath:    m.DirectPath,
-		URL:           m.URL,
+		DirectPath:    storable(m.DirectPath),
+		URL:           storable(m.URL),
 		Width:         int32(min(m.Width, 1<<31-1)),
 		Height:        int32(min(m.Height, 1<<31-1)),
 		Seconds:       int32(min(m.Seconds, 1<<31-1)),

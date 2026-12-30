@@ -2,6 +2,7 @@ package normalize
 
 import (
 	"errors"
+	"time"
 
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -65,17 +66,6 @@ func ReceiptFrom(evt *events.Receipt, opts Options) (domain.Receipt, error) {
 		return domain.Receipt{}, errors.New("normalize: receipt reader is not an individual")
 	}
 
-	// evt.IsFromMe is set when the acknowledgement came from one of our own
-	// devices. The two "self" receipt types imply it even when the flag is
-	// not set, because they exist precisely to describe that case.
-	ts := evt.Timestamp
-	if ts.IsZero() {
-		return domain.Receipt{}, errors.New("normalize: receipt with no timestamp")
-	}
-	if !validTimestamp(ts) {
-		return domain.Receipt{}, errors.New("normalize: receipt timestamp is not plausible")
-	}
-
 	ids := make([]string, 0, len(evt.MessageIDs))
 	for _, id := range evt.MessageIDs {
 		if id != "" {
@@ -86,6 +76,12 @@ func ReceiptFrom(evt *events.Receipt, opts Options) (domain.Receipt, error) {
 		return domain.Receipt{}, ErrNotArchived
 	}
 
+	// evt.IsFromMe is set when the acknowledgement came from one of our own
+	// devices. The two "self" receipt types imply it even when the flag is
+	// not set, because they exist precisely to describe that case.
+	//
+	// A date that is not plausible is replaced, not refused: that somebody
+	// read a message matters more than when.
 	return domain.Receipt{
 		TenantID:   opts.TenantID,
 		DeviceID:   opts.DeviceID,
@@ -94,7 +90,7 @@ func ReceiptFrom(evt *events.Receipt, opts Options) (domain.Receipt, error) {
 		IsFromMe:   fromMe || evt.IsFromMe,
 		MessageIDs: ids,
 		Kind:       kind,
-		TS:         ts,
+		TS:         domain.When(evt.Timestamp, time.Now()),
 	}, nil
 }
 

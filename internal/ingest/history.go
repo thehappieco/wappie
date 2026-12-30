@@ -295,7 +295,7 @@ func (r *Router) storeChatMeta(ctx context.Context, chunk historyChunk,
 		pinned := conv.GetPinned() > 0
 		meta.Pinned = &pinned
 	}
-	if v := conv.GetMuteEndTime(); v > 0 && v < 1<<62 {
+	if v := conv.GetMuteEndTime(); v > 0 && v <= domain.LatestUnix {
 		//nolint:gosec // G115: bounded immediately above
 		until := time.Unix(int64(v), 0)
 		meta.MuteUntil = &until

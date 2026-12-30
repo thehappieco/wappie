@@ -39,7 +39,7 @@ func (r *Router) handlePresence(ctx context.Context, deviceID string, evt *event
 		status = "unavailable"
 	}
 	var lastSeen *time.Time
-	if evt.Unavailable && !evt.LastSeen.IsZero() {
+	if evt.Unavailable && domain.Plausible(evt.LastSeen, time.Now()) {
 		lastSeen = &evt.LastSeen
 	}
 	r.cfg.Bus.Publish(info.TenantID, Event{

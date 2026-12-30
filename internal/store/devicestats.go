@@ -60,7 +60,7 @@ func (d *Devices) Stats(ctx context.Context, tenantID string) ([]DeviceStat, err
 		// carry a projection of their last message, so this answers "when did
 		// anything last happen" without touching the messages table.
 		rows, err := tx.Query(ctx, `
-			SELECT device_id::text, count(*), max(last_ts)
+			SELECT device_id::text, count(*), max(`+datedSQL("last_ts")+`)
 			  FROM chats WHERE device_id IN (SELECT id FROM devices) GROUP BY device_id`)
 		if err != nil {
 			return fmt.Errorf("store: count chats: %w", err)
@@ -73,7 +73,6 @@ func (d *Devices) Stats(ctx context.Context, tenantID string) ([]DeviceStat, err
 				rows.Close()
 				return err
 			}
-			last = writable(last)
 			s := at(id)
 			s.Chats = n
 			if last != nil {

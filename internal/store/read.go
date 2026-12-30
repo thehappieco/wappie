@@ -152,12 +152,13 @@ type ChatRow struct {
 	LastBodyKeyID  uint32
 }
 
-const rowColumns = `
+var rowColumns = `
 	m.uid, m.seq, m.device_id, m.wa_id, m.chat_key,
 	coalesce(m.sender_key,''), coalesce(m.sender_lid,''), coalesce(m.sender_pn,''),
-	m.ts, m.created_at, m.is_from_me, m.is_group, m.kind, m.type,
+	` + datedSQL("m.ts") + `, m.created_at, m.is_from_me, m.is_group, m.kind, m.type,
 	coalesce(m.target_wa_id,''), m.target_uid, coalesce(m.target_rel,''), coalesce(m.reply_to,''),
-	m.is_forwarded, m.forwarding_score, m.expiration, m.expires_at,
+	m.is_forwarded, m.forwarding_score, m.expiration,
+	CASE WHEN m.expires_at BETWEEN ` + firstDate + ` AND ` + latestDate + ` THEN m.expires_at END,
 	m.view_once, m.ephemeral, m.source,
 	coalesce(m.content_key_id,0), m.body_sealed, m.raw_sealed, m.payload_sealed,
 	coalesce(m.unsupported_field,''),
@@ -196,7 +197,6 @@ func scanRow(rows pgx.Rows) (Row, error) {
 	); err != nil {
 		return Row{}, err
 	}
-	r.TS, r.ExpiresAt = writable(r.TS), writable(r.ExpiresAt)
 	r.TargetRel = domain.TargetRel(rel)
 	if keyID > 0 {
 		r.ContentKeyID = uint32(keyID)
@@ -320,8 +320,8 @@ func (m *Messages) Page(ctx context.Context, tenant, device uuid.UUID,
 			  FROM messages m LEFT JOIN media md ON md.message_uid = m.uid
 			 WHERE m.device_id = $1 AND m.chat_key = ANY($2::text[])
 			   AND ($3::boolean
-			        OR (coalesce(m.ts, m.created_at), m.seq) < ($4::timestamptz, $5::bigint))
-			 ORDER BY coalesce(m.ts, m.created_at) DESC, m.seq DESC
+			        OR (`+whenSQL("m")+`, m.seq) < ($4::timestamptz, $5::bigint))
+			 ORDER BY `+whenSQL("m")+` DESC, m.seq DESC
 			 LIMIT $6`, device, chatKeys, latest, ts, seq, limit)
 		if err != nil {
 			return err
@@ -420,7 +420,7 @@ func (m *Messages) chatRows(ctx context.Context, tenant, device uuid.UUID, limit
 		rows, err := tx.Query(ctx, `
 			SELECT coalesce(c.uid, '00000000-0000-0000-0000-000000000000'::uuid),
 			       c.chat_key, coalesce(c.chat_lid,''), coalesce(c.chat_pn,''), c.is_group,
-			       c.last_seq, c.last_ts, c.created_at, c.group_created_at,
+			       c.last_seq, `+newestSQL("c")+`, c.created_at, `+datedSQL("c.group_created_at")+`,
 			       c.participant_count, c.ephemeral_expiration,
 			       coalesce(c.last_kind,''), coalesce(c.last_type,''),
 			       c.unread, c.archived, c.pinned, c.name_sealed, coalesce(c.name_key_id,0),
@@ -431,11 +431,13 @@ func (m *Messages) chatRows(ctx context.Context, tenant, device uuid.UUID, limit
 			  -- lateral rather than a join on last_seq: last_seq is what the
 			  -- history sync last reported and can lag a live insert, and a
 			  -- preview showing the second-newest message looks like a bug.
-			  -- messages_by_chat covers this, so it is an index hit per chat.
+			  -- messages_by_chat_time covers this, so it is an index hit per
+			  -- chat. A row an older build dated ahead is not the newest.
 			  LEFT JOIN LATERAL (
 			      SELECT uid, body_sealed, content_key_id
 			        FROM messages
 			       WHERE device_id = c.device_id AND chat_key = c.chat_key
+			         AND coalesce(ts, created_at) <= `+lastDate+`
 			       ORDER BY coalesce(ts, created_at) DESC, seq DESC
 			       LIMIT 1
 			  ) m ON true
@@ -455,7 +457,7 @@ func (m *Messages) chatRows(ctx context.Context, tenant, device uuid.UUID, limit
 			 -- which for six hundred groups found by one boot sync is a single
 			 -- instant, and promoting that to a sort key would put all of them
 			 -- at the top of the sidebar at once.
-			 ORDER BY coalesce(c.last_ts, c.group_created_at) DESC NULLS LAST,
+			 ORDER BY coalesce(`+newestSQL("c")+`, `+datedSQL("c.group_created_at")+`) DESC NULLS LAST,
 			          c.created_at DESC, c.last_seq DESC
 			 LIMIT $2`, device, limit, chatKey)
 		if err != nil {
@@ -472,7 +474,6 @@ func (m *Messages) chatRows(ctx context.Context, tenant, device uuid.UUID, limit
 				&c.LastUID, &c.LastBodySealed, &lastKeyID); err != nil {
 				return err
 			}
-			c.LastTS, c.GroupCreatedAt = writable(c.LastTS), writable(c.GroupCreatedAt)
 			if keyID > 0 {
 				c.NameKeyID = uint32(keyID)
 			}

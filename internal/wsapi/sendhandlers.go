@@ -76,7 +76,7 @@ func (s *session) archive(ctx context.Context, t sendTarget, sent send.Sent, f F
 // stored, and says what it became. A failure is logged and leaves the uid
 // empty: the message left all the same.
 func (s *Server) archiveSent(ctx context.Context, log *slog.Logger, t sendTarget, sent send.Sent) SendResult {
-	result := SendResult{ID: sent.ID, Timestamp: sent.Timestamp}
+	result := SendResult{ID: sent.ID, Timestamp: domain.When(sent.Timestamp, time.Now())}
 	if s.cfg.Router != nil {
 		res, err := s.cfg.Router.IngestOutbound(ctx, t.tenant, t.device.ID(), sent.Envelope)
 		if err != nil {

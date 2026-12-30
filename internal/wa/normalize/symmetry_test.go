@@ -332,6 +332,7 @@ func TestAReactionsTimeIsHeldToItsMessage(t *testing.T) {
 		"the year 10000":      {253_402_300_800_000, sentAt},
 		"the largest number":  {math.MaxInt64, sentAt},
 		"before the epoch":    {-1, sentAt},
+		"before WhatsApp":     {time.Date(2008, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(), sentAt},
 		"before year 1":       {-99_999_999_999_999, sentAt},
 		"the smallest number": {math.MinInt64, sentAt},
 	} {

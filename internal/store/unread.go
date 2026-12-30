@@ -176,7 +176,7 @@ func (u *Unread) MarkChatReadAt(ctx context.Context, tenant, device uuid.UUID,
 			err = tx.QueryRow(ctx, `
 				SELECT coalesce(max(seq), 0) FROM messages
 				 WHERE device_id = $1 AND chat_key = $2
-				   AND counts_unread AND ts <= $3`, device, resolved, *at).Scan(&anchor)
+				   AND counts_unread AND `+whenSQL("messages")+` <= $3`, device, resolved, *at).Scan(&anchor)
 		}
 		if err != nil {
 			return err
