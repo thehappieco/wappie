@@ -15,6 +15,17 @@ const (
 	latestDate = `timestamptz '2200-01-01 00:00:00+00'`
 )
 
+// The rows of messages m in two parts, each with the column it sorts by.
+// whenSQL over all of them is an expression no index holds, and a page of a
+// long conversation would read and sort the whole of it. The plain rows sort by
+// plainWhen, which the indexes hold; the odd ones, with a date an older build
+// let in, by created_at, and are found at the two ends of the same index.
+const (
+	plainWhen = `coalesce(m.ts, m.created_at)`
+	plainRows = plainWhen + ` BETWEEN ` + firstDate + ` AND ` + lastDate
+	oddRows   = `(` + plainWhen + ` < ` + firstDate + ` OR ` + plainWhen + ` > ` + lastDate + `)`
+)
+
 // datedSQL is a column's date, or NULL when it is not plausible.
 func datedSQL(col string) string {
 	return `CASE WHEN ` + col + ` BETWEEN ` + firstDate + ` AND ` + lastDate + ` THEN ` + col + ` END`

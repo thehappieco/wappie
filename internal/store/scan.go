@@ -45,9 +45,8 @@ func (m *Messages) Scan(ctx context.Context, tenant, device uuid.UUID, filter Sc
 		// regardless of its sequence.
 		cursor.TS, cursor.Seq = rounded, 0
 	}
-	// matching is the matches among some rows, by their time at. The rows with
-	// a date an older build let in (dates.go) sort by another column than all
-	// the others, which so keep the index messages_by_device_time.
+	// matching is the matches among some of the rows, by their time at; the
+	// split keeps the index messages_by_device_time (dates.go).
 	matching := func(some, at string) string {
 		return `(SELECT m.uid FROM messages m
 			 WHERE m.device_id = $1 AND ` + some + `
@@ -63,13 +62,12 @@ func (m *Messages) Scan(ctx context.Context, tenant, device uuid.UUID, filter Sc
 			 ORDER BY ` + at + ` DESC,m.seq DESC
 			 LIMIT $14)`
 	}
-	const at = `coalesce(m.ts,m.created_at)`
 	err := pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT `+rowColumns+`
-			  FROM (`+matching(at+` BETWEEN `+firstDate+` AND `+lastDate, at)+`
+			  FROM (`+matching(plainRows, plainWhen)+`
 			        UNION ALL
-			        `+matching(`(`+at+` < `+firstDate+` OR `+at+` > `+lastDate+`)`, `m.created_at`)+`) found
+			        `+matching(oddRows, `m.created_at`)+`) found
 			  JOIN messages m USING (uid) LEFT JOIN media md ON md.message_uid = m.uid
 			 ORDER BY `+whenSQL("m")+` DESC,m.seq DESC
 			 LIMIT $14`, device, timestampCeiling(filter.From), timestampCeiling(filter.Until),

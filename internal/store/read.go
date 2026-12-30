@@ -312,15 +312,24 @@ func (m *Messages) Page(ctx context.Context, tenant, device uuid.UUID,
 	ts := before.TS
 	seq := before.Seq
 	latest := ts.IsZero()
+	// found is the page among some of the rows, by their time at; the split
+	// keeps the index (dates.go).
+	found := func(some, at string) string {
+		return `(SELECT m.uid FROM messages m
+			 WHERE m.device_id = $1 AND m.chat_key = ANY($2::text[]) AND ` + some + `
+			   AND ($3::boolean OR (` + at + `, m.seq) < ($4::timestamptz, $5::bigint))
+			 ORDER BY ` + at + ` DESC, m.seq DESC
+			 LIMIT $6)`
+	}
 
 	var out []Row
 	err := pg.InTenantTx(ctx, m.pool, tenant.String(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT `+rowColumns+`
-			  FROM messages m LEFT JOIN media md ON md.message_uid = m.uid
-			 WHERE m.device_id = $1 AND m.chat_key = ANY($2::text[])
-			   AND ($3::boolean
-			        OR (`+whenSQL("m")+`, m.seq) < ($4::timestamptz, $5::bigint))
+			  FROM (`+found(plainRows, plainWhen)+`
+			        UNION ALL
+			        `+found(oddRows, `m.created_at`)+`) found
+			  JOIN messages m USING (uid) LEFT JOIN media md ON md.message_uid = m.uid
 			 ORDER BY `+whenSQL("m")+` DESC, m.seq DESC
 			 LIMIT $6`, device, chatKeys, latest, ts, seq, limit)
 		if err != nil {
