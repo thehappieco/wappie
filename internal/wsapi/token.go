@@ -29,7 +29,7 @@ const (
 	tokenNumberRefused = "this token cannot do that on this number"
 	tokenHelloRefused  = "credential expired, revoked or invalid" //nolint:gosec // G101: a refusal's text, not a credential
 	tokenStartRefused  = "this number cannot be resumed now"
-	tokenPausedRefused = "API access is paused for this workspace"
+	tokenPausedRefused = "API access is paused for this workspace" //nolint:gosec // G101: a refusal's text, not a credential
 )
 
 // tokenRule is what a frame needs of a token: its action on the number the

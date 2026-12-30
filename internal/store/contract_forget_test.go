@@ -845,7 +845,7 @@ func TestForgetTakesThePersonalTokens(t *testing.T) {
 	token := func(tenant uuid.UUID) (id, identity uuid.UUID) {
 		t.Helper()
 		id, identity = uuid.New(), uuid.New()
-		w.in(t, tenant, func(tx pgx.Tx) error {
+		w.in(t, tenant, func(tx pgx.Tx) error { //nolint:contextcheck // the world's helpers run on a context of their own
 			for _, q := range []struct {
 				sql  string
 				args []any

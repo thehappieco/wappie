@@ -30,7 +30,7 @@ func TestThePausedAPIRefusesATokenOnlyAtEnforce(t *testing.T) {
 	sw := store.TokenSwitches{Default: true}
 	paused := func(when string, want bool) {
 		t.Helper()
-		auth := w.Auth(tok)
+		auth := w.Auth(tok) //nolint:contextcheck // the world's helpers run on a context of their own
 		for perm, need := range map[string]store.TokenNeed{
 			kc.CanRead:   {Action: store.ActionRead, Media: true},
 			kc.CanSend:   {Action: store.ActionSend},

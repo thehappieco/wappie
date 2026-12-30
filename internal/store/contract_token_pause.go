@@ -33,6 +33,7 @@ import (
 const (
 	tokenPauseJoin = `LEFT JOIN contract_ent_docs en ON en.workspace_id = t.tenant_id AND en.mode = 'enforce' AND en.applied_at IS NOT NULL
 				AND (SELECT es.mode <> 'off' FROM contract_ent_state es)`
+	//nolint:gosec // G101: a query, not a credential
 	tokenPauseColumns = `en.doc, coalesce(en.feed_held_back, false), en.feed_fresh_at, en.get_fresh_at,
 				(SELECT es.published_through FROM contract_ent_state es)`
 )
