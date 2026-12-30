@@ -147,19 +147,20 @@
 --                          whose selector Wappie keeps (its secret
 --                          matched); deleted once reported, at the start of
 --                          the second UTC day after their day; reported or
---                          not, a refusal 30 days after its day, a refusal
---                          on a number and a day of use with the token's
---                          forget (the platform keeps the last day of use
---                          with its token), and any with the token's
---                          selector.
+--                          not, a refusal 30 days after its day, each of
+--                          them with the token's forget (the platform
+--                          keeps the last day of use with its token), and
+--                          any with the token's selector.
 --   key_retirements        the operator's record of tokens retire-keys:
 --                          its counts, who ran it, and a report. The
 --                          report names each key it revoked (workspace,
 --                          prefix, name, class, the creator's sub or
 --                          address, the service it acted as) until 13
---                          months after the run (RetainAPIKeys). It also
---                          names, by user id, each service account it
---                          kept; those stay, so a later run finds them.
+--                          months after the run (RetainAPIKeys), and
+--                          loses a creator whose closed account Wappie
+--                          forgets. It also names, by user id, each
+--                          service account it kept; those stay, so a later
+--                          run finds them.
 --   users.token_identity   the hidden identity a live token's grants are
 --                          sealed to (its public_key is the token's pinned
 --                          reading key): a service-shaped row with no
