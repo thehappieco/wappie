@@ -870,7 +870,7 @@ func TestQuarantineScopeHasOneDoor(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range migrations {
-		if strings.Contains(m.SQL, guc) && m.Version != 50 && m.Version != 53 {
+		if strings.Contains(m.SQL, guc) && m.Version != 50 && m.Version != 61 {
 			t.Errorf("%04d_%s names %s", m.Version, m.Name, guc)
 		}
 	}
