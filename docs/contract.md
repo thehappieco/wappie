@@ -1020,6 +1020,31 @@ narrowing that leaves the version alone (a switch, a key rotation, the
 workspace closed or its api off, or a stale feed for send and manage)
 empties the token's sets, so the next frame for those numbers is refused.
 
+**What a subscription missed.** Such a narrowing closes nothing, so the
+subscription goes on, and the messages and receipts of the numbers the token
+cannot read are not written. When a number is readable again (a new grant
+after a rotation, the switch or the api on again), its frames flow again on
+the same subscription, and first the client gets one `lag` frame: `{from_seq,
+dropped}`, the first sequence it did not get and how many. It comes before the
+first message of the number that passes, and within about a second when there
+is no message. The client opens a new socket and subscribes with `since_seq`
+one below `from_seq` (a second `subscribe` on the same socket is refused as
+`conflict`); it gets some rows twice, and tells them by their `uid`. A
+presence or a chat's change that was missed cannot be asked for again, and
+gives no `lag`.
+
+A replay that did not write some rows ends before them: `replay.end`'s
+`last_seq` is one below the first of them, and `count` leaves them out.
+Everything up to `last_seq` was sent, whatever came after it.
+
+A hole in the sequences says nothing by itself, since a workspace's numbers
+share them. And no `lag` comes on a socket that ended before the number was
+back. So a client keeps the last sequence it got **of each number**, and when a
+number comes back to its `devices.list`, or appears in it, asks for that
+number from there (`subscribe` with `since_seq` and `devices`). A
+subscription carries the numbers that were readable when it began; one given
+later needs a new one.
+
 ### The api switch
 
 The platform's entitlements document has a switch for the API
@@ -1042,9 +1067,9 @@ enforces.
   download under way ends short within a second.
 - **The socket** still takes the token's hello, and an open one stays open.
   Within a second no live frame is written, and every frame but `ping` is
-  answered `api_paused`. It goes on by itself once the switch is on again;
-  a client that missed events asks for them by `since_seq`, as after a
-  reconnection.
+  answered `api_paused`. It goes on by itself once the switch is on again,
+  and a client that missed events is told from where to ask for them
+  ([an open socket](#a-tokens-requests)).
 - The answer is the same for a number or a message that does not exist. Only
   an act on a number of the workspace counts in the usage report, as
   `api_paused`; a listing counts nothing. A closed workspace answers
@@ -2193,7 +2218,7 @@ check that fails answering it with the seq it was judged on (DS5, DS15):
 | `mcp.send_resume` | only its consenter | its consenter with any role | `not_found` (no connection of the id, or an AI integration), `state_changed` (ended, past its deadline, with no sending, or not paused) | `SetSendPaused`'s resume: the pause lifted |
 | `mcp.switch_on` | an owner (Wappie's switches route) | owner | in this order, after the retry gates: `owner_only`, `state_changed` (`before.set` is not the stored set, `null` for none), `operator_off` (the operator denies the switch or one it rides on: the connector off, the workspace denied, or that switch's own kill switch off), `switch_off` (a switch it rides on is off, set or by the default); a workspace Wappie has no tenants row of is `not_found` | the switch set `true` in the tenants row, with `mcp_switched_at` and `mcp_switched_by`; the others untouched, so a switch turned off with text stays off; this process's switches hold it at once (`WorkspaceSwitches.Put`) |
 | `mcp.switch_off` | an owner | owner | `owner_only` | the switch and its dependents set `false` in one UPDATE of the tenants row, whatever their set (`null` included), when and by whom only when a column changed; `detail.also_off` the fixed dependents in the kit's order (`text`: `attachments`, `drafts`, `ai`; `attachments`: `ai`; `drafts` and `ai`: `[]`), a switch off already, a rerun and a workspace Wappie has no tenants row of (nothing written) too; this process's switches hold it at once |
-| `mcp.legacy_token_revoke` | an owner or an admin (Wappie's key revoke) | owner or admin | `not_found` (a key that is no old local MCP token: a connection's key, any other key) | the key revoked (one revoked already is `ran`); the standing account it acts as removed too only when no other live key acts as it, no connection holds it, it is no number's last key holder (`sole_key_holders`), and on every number it holds a grant for at an epoch not retired a person holds the key at that epoch (an active account, an active deadline-free membership, Read); otherwise it stays, and the hourly janitor (`store.RemoveKeptLegacyAccounts`) removes it, with no command, once that holds (the console cannot ask again: the revoked key leaves `legacy_tokens`), as it does an old token's account that Wappie's own key revoke left behind; the sockets on this process check their access again |
+| `mcp.legacy_token_revoke` | an owner or an admin (Wappie's key revoke) | owner or admin | `not_found` (a key that is no old local MCP token: a connection's key, any other key) | the key revoked (one revoked already is `ran`); the standing account it acts as removed too only when no other live key acts as it, no connection holds it, it is no number's last key holder (`sole_key_holders`), and on every number it holds a grant for at an epoch not retired a person holds the key at that epoch (an active account, an active deadline-free membership, Read); otherwise it stays, and the hourly janitor (`store.RemoveKeptLegacyAccounts`) removes it, with no command, once that holds, however long it takes: the revoked key, by which it finds the account, stays as long as the account does (the console cannot ask again: the revoked key leaves `legacy_tokens`), as it does an old token's account that Wappie's own key revoke left behind; the sockets on this process check their access again |
 
 **The AI kinds** (R4; the spec's 14.7 `ai.*`) take the integrations
 section's rows by the id the section sent (`target.row`, one of Wappie's

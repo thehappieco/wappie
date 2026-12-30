@@ -504,7 +504,8 @@ purge then removes its archive and its attachment objects
 ([device lifecycle](docs/devices.md#deletion-and-recovery)).
 
 An API key goes 13 months after its end, its revocation or its expiry,
-whichever came first ([ended API keys](docs/deployment.md#ended-api-keys)). An
+whichever came first ([ended API keys](docs/deployment.md#ended-api-keys)); one
+that marks a service account still to be removed goes after that account. An
 assistant connection's record goes with its key: the connection, its chats,
 its send ledger, its usage counts and its notices. An AI integration's results
 stay. On an installation connected to The Happie Co, the record of a

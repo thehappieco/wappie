@@ -4245,9 +4245,8 @@ report kept, and those a revoked old local token acted as (M2L revokes
 one and keeps its account while a number has no other human holder). A
 service kept for want of a holder is listed in the report, so a later run
 removes it once one exists, even after the keys are deleted. A revoked old
-token's account is found by the token itself only until the token is
-deleted, 13 months after its revoke; a run in that time lists it. Nothing
-is stranded and no notice is raised.
+token's account is found by the token itself, which stays as long as the
+account does. Nothing is stranded and no notice is raised.
 
 The apply is one transaction. It holds `contract_state` and
 `contract_token_state` FOR SHARE (DB25 steps 1 and 2), so neither mode
@@ -4275,6 +4274,30 @@ of the revocation and the expiry, by Wappie's clock and the database's. Every
 class and origin goes the same way, a retired key included, and its MCP
 connection's record with it. A retirement's report loses its per-key
 entries at the same time; its counts and the services it kept stay.
+
+One kind of ended key stays longer (`accountsMark`): the only thing by which
+a sweep still finds a service account it has to remove. That is a revoked old
+local MCP token whose standing account is still there
+(`RemoveKeptLegacyAccounts`), and a key, or a connection, of an account that is
+no member any more and still holds a number's key (`SweepOrphanServices`).
+Both wait for a person to hold the key, which may take more than 13 months.
+With the ended key gone, nothing would ever remove the account or its key of
+the number. The ended key goes in the pass after.
+
+**DS70. A token's subscription tells what it withheld** (the review of
+2026-12-30). A narrowing that leaves the token's version alone keeps its
+socket open, and the writer drops the frames of the numbers the token cannot
+read. They used to go in silence: a program subscribed to a number whose key
+was rotated got the first message after its new grant, moved its cursor past
+the hours between, and never asked for them. A person's socket does not have
+this, since whatever takes their Read closes it. Now the writer keeps the
+first sequence it withheld of each number, and once the token reads the number
+again it writes the `lag` frame a slow consumer already gets, before anything
+else of that number. `replay.end` never covers a withheld row
+([an open socket](contract.md#a-tokens-requests)). Closing the socket
+instead, or bumping the version, was not enough: a client's cursor is one for
+all its numbers and moves on with the others' messages, so only the sequence
+says where the hole starts.
 
 **A person's lost Read never reaches a token** (DS47, the platform's
 0061). A platform token is its own holder kind (0053): its Read and its

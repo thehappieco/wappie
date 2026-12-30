@@ -244,6 +244,12 @@ latest version. Store v16 (whatsmeow `f9f3b1a41006`) adds
 `whatsmeow_chat_settings.wasa_root_secret_id` with compat 8, so the previous
 build (store v15) opens it and ignores the column.
 
+Migration 0061 (the platform's tokens) is applied with `wappie-api` and
+`wappie-billing` both stopped, as 0057 was: it alters `users` and `devices`,
+and a request of the billing service that holds one while it asks for the
+other would deadlock with it, which fails the server's start or the request.
+Start the billing service again once the new server is up.
+
 ### Number offline alerts
 
 On 2026-12-07 at 23:23Z the owner's number went offline (WhatsApp answered
@@ -578,6 +584,13 @@ ended" with a count; a key and its connection end together, so look into
 it. A connection past its expiry has ended, whatever its status says: where
 MCP is off, no pass marks it expired. The INFO line "api keys deleted"
 gives counts by origin, never a prefix.
+
+A key also stays while Wappie needs it to find a service account that waits to
+be removed: an old local MCP token's standing account, until a person holds
+the key of its numbers, or an account that is no member any more and still
+holds a number's key that no person has. Such a key serves nothing and is in
+no count. Give a person the number's key: the next pass removes the account
+(or its key of the number), and then the ended key.
 
 A restore of the database brings back the keys deleted since its snapshot,
 and the next pass deletes them again. Rolling back below 0061 leaves them
@@ -1625,10 +1638,10 @@ on and tokens are on, and writes nothing then.
 
 **Run it again after M2L.** 12b's M2L revokes old local MCP tokens and
 may keep a token's service account while a number has no other human
-holder. A later run removes that account once one exists, but it finds
-the account by the revoked token only until the token is deleted, 13
-months after its revoke (ended API keys, above). So run `retire-keys`
-again after M2L ships, inside those 13 months (the platform's W46, Q5).
+holder. A later run removes that account once one exists, and so does the
+hourly pass; the revoked token stays as long as its account does (ended API
+keys, above). Run `retire-keys` again after M2L ships all the same (the
+platform's W46, Q5).
 A run that revokes nothing writes its row all the same.
 
 **What it keeps** (`key_retirements`, one row per apply): when it ran,

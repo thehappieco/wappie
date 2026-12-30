@@ -148,7 +148,8 @@ func (a *app) maintainOnce(ctx context.Context, grace time.Duration, objects obj
 		a.log.Info("api keys expired", "keys", keys)
 	}
 	// Before the ended keys go: a kept account is found through its old
-	// token's revoked key.
+	// token's revoked key, which waits for it past its 13 months and then
+	// goes in the same pass (store's accountsMark).
 	a.removeKeptLegacyAccounts(ctx)
 	a.retainAPIKeys(ctx, time.Now())
 	if a.cfg.MCP.Enabled {

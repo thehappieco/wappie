@@ -191,9 +191,9 @@ func TestMaintainOnceDeletesEndedKeys(t *testing.T) {
 }
 
 // TestMaintainOnceRemovesAKeptAccountBeforeItsKey: a kept account is found
-// only through its old token's revoked key, so the pass that deletes that
-// key at its 13 months removes the account first. The other way round, the
-// account would stay for good.
+// only through its old token's revoked key, which stays as long as the
+// account does. One pass removes the account first, and then the key; the
+// other way round, the key would wait for the next pass.
 func TestMaintainOnceRemovesAKeptAccountBeforeItsKey(t *testing.T) {
 	pool := pgtest.Fresh(t, migrate.Run)
 	ctx := context.Background()
