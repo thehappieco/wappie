@@ -196,6 +196,7 @@ func scanRow(rows pgx.Rows) (Row, error) {
 	); err != nil {
 		return Row{}, err
 	}
+	r.TS, r.ExpiresAt = writable(r.TS), writable(r.ExpiresAt)
 	r.TargetRel = domain.TargetRel(rel)
 	if keyID > 0 {
 		r.ContentKeyID = uint32(keyID)
@@ -471,6 +472,7 @@ func (m *Messages) chatRows(ctx context.Context, tenant, device uuid.UUID, limit
 				&c.LastUID, &c.LastBodySealed, &lastKeyID); err != nil {
 				return err
 			}
+			c.LastTS, c.GroupCreatedAt = writable(c.LastTS), writable(c.GroupCreatedAt)
 			if keyID > 0 {
 				c.NameKeyID = uint32(keyID)
 			}

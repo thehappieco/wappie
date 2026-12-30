@@ -446,6 +446,21 @@ func control(env domain.Envelope, pm *waE2E.ProtocolMessage) (domain.Envelope, e
 	}
 }
 
+// reactionTime is when a reaction was made: the sender's own time, held to
+// what the message around it says.
+//
+// The sender writes that time, so it is held to the same bound as every other
+// one. It is also never later than the message that carried it: a reaction
+// dated ahead would keep its conversation at the top of the list for as long
+// as the date lies ahead. Anything else keeps the message's time.
+func reactionTime(ms int64, carried time.Time) time.Time {
+	at := time.UnixMilli(ms)
+	if !validTimestamp(at) || !carried.IsZero() && at.After(carried) {
+		return carried
+	}
+	return at
+}
+
 // reaction handles both a reaction and its removal.
 func reaction(env domain.Envelope, r *waE2E.ReactionMessage) (domain.Envelope, error) {
 	target := r.GetKey().GetID()
@@ -466,9 +481,7 @@ func reaction(env domain.Envelope, r *waE2E.ReactionMessage) (domain.Envelope, e
 	// rows per party in order and marks the older ones superseded; the client,
 	// which can open them, sees that the newest is empty.
 	env.Content.Body = r.GetText()
-	if ts := r.GetSenderTimestampMS(); ts != 0 {
-		env.Timestamp = time.UnixMilli(ts)
-	}
+	env.Timestamp = reactionTime(r.GetSenderTimestampMS(), env.Timestamp)
 	return env, nil
 }
 

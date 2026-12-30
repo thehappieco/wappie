@@ -549,7 +549,7 @@ func expiresAt(in InsertMessage) *time.Time {
 		return nil
 	}
 	t := in.TS.Add(time.Duration(in.Expiration) * time.Second)
-	return &t
+	return writable(&t)
 }
 
 func insertMediaRow(ctx context.Context, tx pgx.Tx, in InsertMessage, uid uuid.UUID) error {
@@ -709,7 +709,22 @@ func nullableTime(t time.Time) *time.Time {
 	if t.IsZero() {
 		return nil
 	}
-	return &t
+	return writable(&t)
+}
+
+// writable returns t, or nil for a date outside the years 1 to 9998 (a time
+// zone may move the last hours of 9999 past it). The column holds such a date and an answer cannot: encoding/json refuses it, and
+// the whole answer with it, so one row would keep a conversation list from
+// ever being sent. No date is what the row has then, on the way in and on the
+// way out.
+func writable(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	if y := t.UTC().Year(); y < 1 || y >= 9999 {
+		return nil
+	}
+	return t
 }
 
 // nullableKeyID renders a content key id for the column, treating zero as

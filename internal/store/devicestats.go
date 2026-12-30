@@ -73,6 +73,7 @@ func (d *Devices) Stats(ctx context.Context, tenantID string) ([]DeviceStat, err
 				rows.Close()
 				return err
 			}
+			last = writable(last)
 			s := at(id)
 			s.Chats = n
 			if last != nil {
