@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -790,10 +791,14 @@ func TestAWaitingGrantIsJudgedOnceItsDocumentComes(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, 10*time.Second, "the grant waits for its giver's document", func() bool { return w.perms(t, id)[kc.CanSend] == "waiting" })
-	gen := w.state(t).Generation
-	if _, err := w.contract.StoreDocuments(ctx, store.ContractAnswer, store.ContractDoc{Sub: giver, Generation: *gen, Version: 1,
-		Status: kc.AccountActive, Raw: []byte(`{"v":1,"workspaces":[]}`)}); err != nil {
-		t.Fatal(err)
+	gen, home := w.state(t).Generation, uuid.New()
+	// Their own workspace alone, as an active account's document has it:
+	// one without is not stored.
+	stored, err := w.contract.StoreDocuments(ctx, store.ContractAnswer, store.ContractDoc{Sub: giver, Generation: *gen, Version: 1,
+		Status: kc.AccountActive, Workspaces: []store.ContractDocWorkspace{{ID: home, Kind: "personal", Role: "owner", Status: "open", WVersion: 1}},
+		Raw: fmt.Appendf(nil, `{"v":1,"workspaces":[{"id":%q,"kind":"personal","role":"owner","status":"open","wversion":1,"name":null}]}`, home)})
+	if err != nil || !slices.Equal(stored, []store.ContractDocOutcome{store.ContractDocStored}) {
+		t.Fatalf("the giver's document: %v, %v", stored, err)
 	}
 	// Judged: the giver is no owner or admin of the workspace here.
 	eventually(t, 5*time.Second, "the grant judged once the document came", func() bool {
