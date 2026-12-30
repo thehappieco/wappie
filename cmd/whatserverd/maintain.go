@@ -157,7 +157,7 @@ func (a *app) maintainOnce(ctx context.Context, grace time.Duration, objects obj
 	// The token part's: tokens past their expiry by Wappie's clock end, an
 	// ended token's content goes after 30 days (or at its until, if that
 	// comes first), and with it its items in the queues, its usage
-	// refusals on a number and its days of use; its selector, sticky row,
+	// refusals and its days of use; its selector, sticky row,
 	// pin, stops, queue entries and usage rows at created_at + 365 days, a
 	// stop of a selector Wappie never held 365 days after it was made (or
 	// at its valid record's created_at + 365 days), the usage rows 2 days

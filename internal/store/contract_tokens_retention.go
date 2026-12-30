@@ -366,13 +366,11 @@ func (t *Tokens) RetainTokens(ctx context.Context, now time.Time) (TokenRetentio
 // one that forgot it: its refusals, the items its held entries keep off
 // (an entry that then says nothing goes; one still told revoked, expiring
 // earlier or with a pinned key stays, which is its security record), its
-// usage refusals on a number, and its days of use, which wait for the
-// usage report until then. A token of a workspace whose row is gone
-// (gone) counts as forgotten: it ended with its workspace. Its refusals as
-// a token (presented revoked or expired), which name no item, keep their
-// own rule for now: 30 days after their day. No process counts uses yet
-// (only tests call AddTokenUse). The change that does makes them go here
-// too, as the platform ruled on 2026-11-08. These rows have no step of
+// usage refusals, on a number and of the token itself (presented revoked
+// or expired, however often a program still tries it), and its days of
+// use, which wait for the usage report until then (the platform's F1, of
+// 2026-11-08). A token of a workspace whose row is gone (gone) counts as
+// forgotten: it ended with its workspace. These rows have no step of
 // DB25: they come after the workspace's token rows, perms and removed
 // instances, as the applier writes its queues. It returns how many it
 // deleted or emptied.
@@ -391,7 +389,7 @@ func forgetQueuesTx(ctx context.Context, tx pgx.Tx, ws uuid.UUID, gone bool) (in
 		`DELETE FROM contract_token_refusals_out WHERE token_id = ANY ($1)`,
 		`UPDATE contract_token_held_out SET removed = '[]' WHERE token_id = ANY ($1) AND removed <> '[]'::jsonb`,
 		`DELETE FROM contract_token_held_out WHERE token_id = ANY ($1) AND NOT revoked AND expires_at IS NULL AND reading_key IS NULL`,
-		`DELETE FROM contract_token_refusals WHERE token_id = ANY ($1) AND device_id IS NOT NULL`,
+		`DELETE FROM contract_token_refusals WHERE token_id = ANY ($1)`,
 		`DELETE FROM contract_token_used WHERE token_id = ANY ($1)`,
 	} {
 		tag, err := tx.Exec(ctx, q, ids)

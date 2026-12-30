@@ -70,9 +70,9 @@ func (w *tokenWorld) fill(id, device uuid.UUID) {
 // what the acknowledgement and the usage report hold of it goes, sent or
 // reported or not: its refusals, the items its held entries keep off (an
 // entry that then says nothing goes; one still told revoked stays, its
-// queued_at as it was), its usage refusals on a number and its days of
-// use. Its refusals as a token stay to their own rule. A live token's
-// stay.
+// queued_at as it was), its usage refusals, on a number and as a token, and
+// its days of use. A refusal counted later goes at the next pass. A live
+// token's stay.
 func TestAForgottenTokensQueuesGoWithIt(t *testing.T) {
 	w := newTokenWorld(t)
 	device := w.number(uuid.Nil)
@@ -104,7 +104,7 @@ func TestAForgottenTokensQueuesGoWithIt(t *testing.T) {
 	if !w.token(ended).Forgotten || got.Forgotten != 1 {
 		t.Fatalf("the ended token was not forgotten: %+v", got)
 	}
-	want := queues{held: 1, tokenRefusals: 1}
+	want := queues{held: 1}
 	if q := w.queues(ended); q != want {
 		t.Errorf("a forgotten token's queues: %+v, want %+v", q, want)
 	}
@@ -118,8 +118,8 @@ func TestAForgottenTokensQueuesGoWithIt(t *testing.T) {
 	if after := queued(); !after.Equal(before) {
 		t.Errorf("the held entry's queued_at moved from %v to %v when its items went", before, after)
 	}
-	if got.Queues != 8 {
-		t.Errorf("the pass counted %d queue entries and usage rows, want 8", got.Queues)
+	if got.Queues != 9 {
+		t.Errorf("the pass counted %d queue entries and usage rows, want 9", got.Queues)
 	}
 	if q := w.queues(live); q != full {
 		t.Errorf("a live token's queues: %+v, want %+v", q, full)
@@ -127,6 +127,11 @@ func TestAForgottenTokensQueuesGoWithIt(t *testing.T) {
 	// Every pass after finds nothing more.
 	if got, err := w.tokens.RetainTokens(w.ctx(), w.now); err != nil || got.Queues != 0 {
 		t.Fatalf("the next pass: %+v %v", got, err)
+	}
+	// A program still tries it: the count is kept to the next pass only.
+	w.exec(`INSERT INTO contract_token_refusals (token_id, day, code, count) VALUES ($1, $2::date, 'revoked', 1)`, ended, w.now.UTC().Format(time.DateOnly))
+	if got, err := w.tokens.RetainTokens(w.ctx(), w.now); err != nil || got.Queues != 1 || w.queues(ended) != want {
+		t.Fatalf("the pass after a later refusal: %+v %+v %v", got, w.queues(ended), err)
 	}
 }
 
@@ -150,7 +155,7 @@ func TestAFinishedPassForgetsTheQueuesToo(t *testing.T) {
 	if res, err := w.tokens.FinishTokenPass(w.ctx(), w.gen, w.now); err != nil || len(res.Unlisted) != 1 {
 		t.Fatalf("the pass: %+v %v", res, err)
 	}
-	if q, want := w.queues(unlisted), (queues{held: 1, tokenRefusals: 1}); q != want {
+	if q, want := w.queues(unlisted), (queues{held: 1}); q != want {
 		t.Errorf("an unlisted token's queues after the pass: %+v, want %+v", q, want)
 	}
 	if q := w.queues(listed); q.refused != 2 || q.used != 1 || q.itemRefusals != 2 || q.tokenRefusals != 1 {
@@ -198,7 +203,7 @@ func TestANeverHeldTokensRefusalsGoByItsEnd(t *testing.T) {
 }
 
 // F1: the tokens of a workspace whose row Wappie deleted ended with it:
-// their items' queue entries, their usage refusals on a number and their
+// their items' queue entries, their usage refusals and their
 // days of use go at the next pass, as a forgotten token's.
 func TestADeletedWorkspacesTokensLoseTheirQueues(t *testing.T) {
 	w := newTokenWorld(t)
@@ -212,7 +217,7 @@ func TestADeletedWorkspacesTokensLoseTheirQueues(t *testing.T) {
 	}
 	w.exec(`DELETE FROM tenants WHERE id = $1`, gone)
 	w.retain(w.now)
-	if q, want := w.queues(there), (queues{held: 1, tokenRefusals: 1}); q != want {
+	if q, want := w.queues(there), (queues{held: 1}); q != want {
 		t.Errorf("a deleted workspace's token: %+v, want %+v", q, want)
 	}
 	if q, want := w.queues(live), (queues{refused: 2, held: 2, heldItems: 2, used: 1, itemRefusals: 2, tokenRefusals: 1}); q != want {

@@ -847,11 +847,9 @@ plus 365 days, and the stops, never before the database's clock either):
   report hold of it: its refusals (item, perm and code), the items its
   held entries keep off (an entry that then says nothing goes; one still
   told revoked, expiring earlier or with a pinned key stays, as its
-  security record), its usage refusals on a number, and its days of use
-  not yet reported. Its refusals as a token (presented revoked or
-  expired), which name no item, keep their own rule for now (below).
-  No process counts uses yet; the change that does makes these go at the
-  forget too, as the platform ruled on 2026-11-08.
+  security record), its usage refusals, on a number and as a token
+  (presented revoked or expired, however often a program still tries it),
+  and its days of use not yet reported.
 - **Its security record**, used only to keep it refused, at its
   `created_at` plus 365 days, when it would have expired anyway and its
   records have left the platform's feed: its selector and hash, its pinned
@@ -878,7 +876,7 @@ plus 365 days, and the stops, never before the database's clock either):
   sent or not.
 - **A workspace's row deleted:** its token rows go with it; their grant
   instances, hidden identities, their items' queue entries, their usage
-  refusals on a number and their days of use (as for a forgotten
+  refusals and their days of use (as for a forgotten
   token's) at the next pass; their pins and selectors at their date.
 - **Wappie's own stops** (the operator's and `apply_failed`): one of a
   selector Wappie holds goes with that selector, at its token's
