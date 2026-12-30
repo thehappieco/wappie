@@ -263,7 +263,9 @@ func TestASetupKeyWorksOnlyThroughItsConnection(t *testing.T) {
 // a connection took that account works unbound, as a renewal's does, only
 // until then: once a connection names the account and not the key,
 // VerifyClient refuses it. One issued acting as the account with keys not
-// narrowed yet is revoked by the retirement, which no consent issued.
+// narrowed yet has an assistant's shape, so the retirement keeps it, as it
+// does a setup's (DS69), and names it: it ends by itself within the
+// shape's 31 minutes.
 // Another admin's key for the fresh account is no setup's either: the
 // account's invitation is not theirs.
 func TestAConnectionsAccountIsNoNewKeysToActAs(t *testing.T) {
@@ -331,10 +333,21 @@ func TestAConnectionsAccountIsNoNewKeysToActAs(t *testing.T) {
 		}
 	}
 	w.tokensOn(t)
-	w.apply(t)
+	done := w.apply(t)
 	for _, key := range []string{late, soon} {
-		if s := w.keyState(t, key); s.revokedAt == nil || s.reason != store.RevokeReasonPlatformTokens {
-			t.Fatalf("the retirement left it: %+v", s)
+		if k := retireKeyLine(t, done, key); k.Retire || k.Keep != store.KeepSetup {
+			t.Fatalf("a setup's shape in the retirement: %+v", k)
+		}
+		if s := w.keyState(t, key); s.revokedAt != nil {
+			t.Fatalf("the retirement revoked it: %+v", s)
+		}
+		prefix, _, _ := strings.Cut(key, ".")
+		if n := w.count(t, `SELECT count(*) FROM api_keys WHERE prefix = $1 AND expires_at <= created_at + interval '31 minutes'`, prefix); n != 1 {
+			t.Fatal("a kept key with a setup's shape does not end by itself within 31 minutes")
+		}
+		w.exec(t, `UPDATE api_keys SET expires_at = clock_timestamp() WHERE prefix = $1`, prefix)
+		if _, err := w.apiKeys.VerifyClient(ctx, key); !errors.Is(err, store.ErrInvalidKey) {
+			t.Fatalf("past its end: %v", err)
 		}
 	}
 	if s := w.keyState(t, second); s.revokedAt != nil {
