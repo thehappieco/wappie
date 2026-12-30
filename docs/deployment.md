@@ -470,17 +470,25 @@ can read the uploader's records there. It opens no database.
 ```
 whatserverd backup-alert -newest 20261227T052000Z
 whatserverd backup-alert -none
+whatserverd backup-alert -newest 20261230T010000Z -missed 20261227T052000Z -low
 ```
 
 `-newest` is the stamp of the newest snapshot known to be whole off the host,
 and `-none` says that none is. A copy is late once it is over 8 days old: the
 week between two, and a day for the push and the prune.
 
+`-missed` is the stamp of a copy on the host, whole or cut, that did not go off
+it and will not any more, or `none`; `-low` says that the disk has no room for
+two more weekly copies. Either is mailed though the newest copy is young: a
+release's copy that went hides a weekly one that did not, and what stays fills
+the disk. The prune gives `-missed` for a copy of the last 8 days.
+
 | Exit | It prints | What happened |
 |---|---|---|
 | `0` | `backup-alert: the newest off-host copy is 6 days old` | it is not late |
 | `0` | `backup-alert: sent, the newest is 9 days old`, or `backup-alert: sent, no off-host copy is known` | the mail went |
-| `0` | `backup-alert: late, already mailed in the last 23 hours` | it is late, and no second mail went |
+| `0` | `backup-alert: sent, a copy did not go off the host`, or `backup-alert: sent, the disk has little room for copies`, or both | it is not late, and the mail went for that |
+| `0` | `backup-alert: late, already mailed in the last 23 hours` | it is late, and no second mail went; the others say the same of theirs |
 | `1` | why, on stderr | the mail is off, its state cannot be read or written, the mail did not go, or the stamp is over an hour in the future, which is never read as a fresh copy |
 | `2` | why, on stderr | bad arguments; a release without this command also ends in `2`, but says `unknown command "backup-alert` |
 
@@ -491,7 +499,9 @@ late, so the prune says so before a mail is needed.
 
 **The mail.** To `WS_SECURITY_ALERT_EMAIL` alone, at most once per 23 hours.
 The subject is `Wappie backup: the off-host copy is N days old` or `Wappie
-backup: no off-host copy is known`. It says when that copy was taken, its age,
+backup: no off-host copy is known`; when that is well, `Wappie backup: a copy
+did not go off the host` or `Wappie backup: the disk has little room for
+copies`. It says when that copy was taken, its age,
 the server's address and where to look (`journalctl --namespace=+wappie -u wappie-backup -u
 wappie-backup-push`), and never a bucket or a path on the host.
 
@@ -508,7 +518,7 @@ files it makes are root's and the prune's own run cannot use them:
 ```sh
 sudo systemd-run --wait --pipe --collect -p User=wappie \
   -p EnvironmentFile=/opt/wappie/runtime.env -p WorkingDirectory=/opt/wappie/release \
-  /opt/wappie/release/bin/whatserverd backup-alert -newest STAMP
+  /opt/wappie/release/bin/whatserverd backup-alert -newest STAMP -missed none
 ```
 
 **What it does not see.** A Sunday copy that fails is mailed on Tuesday: the

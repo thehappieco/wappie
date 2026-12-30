@@ -13,20 +13,28 @@ import (
 )
 
 // The backup-age alert says the copy's time and age, or that none is known,
-// and where to look; every plain line is one of those.
+// each other reason the host gives, and where to look; every plain line is one of those.
 func TestBackupAlertEmail(t *testing.T) {
 	const server = "https://app.example.test"
 	at := time.Date(2027, 1, 5, 0, 10, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name, subject string
 		newest        time.Time
+		late          bool
+		host          BackupHost
 		lines         []string
 	}{
-		{"late", "Wappie backup: the off-host copy is 8 days old", time.Date(2026, 12, 27, 2, 20, 0, 0, time.FixedZone("x", -3*3600)),
+		{"late", "Wappie backup: the off-host copy is 8 days old", time.Date(2026, 12, 27, 2, 20, 0, 0, time.FixedZone("x", -3*3600)), true, BackupHost{},
 			[]string{"newest off-host copy: 2026-12-27T05:20:00Z", "age: 8 days"}},
-		{"none", "Wappie backup: no off-host copy is known", time.Time{}, []string{"newest off-host copy: none known"}},
+		{"none", "Wappie backup: no off-host copy is known", time.Time{}, true, BackupHost{}, []string{"newest off-host copy: none known"}},
+		{"missed", "Wappie backup: a copy did not go off the host", at.Add(-30 * time.Hour), false, BackupHost{Missed: at.Add(-43 * time.Hour)},
+			[]string{"newest off-host copy: 2027-01-03T18:10:00Z", "age: 1 day", "copy that did not go: 2027-01-03T05:10:00Z"}},
+		{"low", "Wappie backup: the disk has little room for copies", at.Add(-50 * time.Hour), false, BackupHost{Low: true},
+			[]string{"newest off-host copy: 2027-01-02T22:10:00Z", "age: 2 days", "room for two more weekly copies: no"}},
+		{"all", "Wappie backup: the off-host copy is 9 days old", at.Add(-9 * 24 * time.Hour), true, BackupHost{Missed: at.Add(-43 * time.Hour), Low: true},
+			[]string{"newest off-host copy: 2026-12-27T00:10:00Z", "age: 9 days", "copy that did not go: 2027-01-03T05:10:00Z", "room for two more weekly copies: no"}},
 	} {
-		model, err := backupAlertEmail(server, tc.newest, at)
+		model, err := backupAlertEmail(server, tc.newest, at, tc.late, tc.host)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -48,7 +56,7 @@ func TestBackupAlertEmail(t *testing.T) {
 			}
 		}
 	}
-	if _, err := backupAlertEmail("https://x\r\nBcc: y", at, at); err == nil {
+	if _, err := backupAlertEmail("https://x\r\nBcc: y", at, at, true, BackupHost{}); err == nil {
 		t.Error("a header was accepted")
 	}
 }
@@ -71,7 +79,7 @@ func TestBackupAlertRefusedIsAnError(t *testing.T) {
 		c.Close() //nolint:errcheck,gosec // the refusal
 	}()
 	s := Sender{Config: config.SMTP{Address: listener.Addr().String(), TLSMode: "starttls", From: "a@example.test"}, AppURL: "https://app.example.test"}
-	if err := s.BackupAlert(context.Background(), "ops@example.test", time.Time{}, time.Now()); err == nil {
+	if err := s.BackupAlert(context.Background(), "ops@example.test", time.Time{}, time.Now(), true, BackupHost{}); err == nil {
 		t.Error("a mail the server refused was sent")
 	}
 	select {
