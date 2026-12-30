@@ -25,7 +25,8 @@ import (
 // mcp_connection_notices, mcp_revoke_links). An AI integration's derived
 // rows stay, with authorization_id NULL, which the pass sets first. The
 // service account a key acted as is not the key's (acts_as points from
-// the key), nor is a content connection's.
+// the key), nor is a content connection's. While such an account waits to
+// be removed and only the key says it does, the key stays (accountsMark).
 
 // apiKeyKeep is how long an ended key is kept after its end, in
 // PostgreSQL's months.
@@ -49,6 +50,25 @@ func liveConnection(cut string) string {
 		AND c.expires_at > ` + cut + `)`
 }
 
+// accountsMark lists the ended keys of workspace $1 (endedKey, $3 the cut)
+// that a sweep still needs to find a service account by, which would
+// otherwise stay for good, with its key envelopes:
+//
+//   - an old local MCP token ($2 its prefix) whose standing account is
+//     still a service member: RemoveKeptLegacyAccounts removes the account
+//     once a person holds the key of its numbers;
+//   - a key, or its connection, of a service account that is no member any
+//     more and still holds an envelope there: SweepOrphanServices deletes it
+//     once a person reads the number (orphanServiceSQL).
+//
+// The key goes in the first pass after its account, or the envelope, did.
+var accountsMark = `SELECT k.id FROM api_keys k WHERE k.tenant_id = $1 AND ` + endedKey("$3") + ` AND ` + legacyTokenSQL + `
+	  AND EXISTS (SELECT 1 FROM workspace_memberships m WHERE m.tenant_id = k.tenant_id AND m.user_id = k.acts_as AND m.role = 'service')
+	UNION
+	SELECT k.id FROM api_keys k LEFT JOIN mcp_connections mc ON mc.api_key_id = k.id
+	 WHERE k.tenant_id = $1 AND ` + endedKey("$3") + ` AND EXISTS (SELECT 1 FROM device_key_grants o
+	       WHERE o.tenant_id = $1 AND o.user_id IN (k.acts_as, mc.service_user_id) AND ` + orphanServiceSQL("o.user_id") + `)`
+
 // APIKeyRetention is what RetainAPIKeys did.
 type APIKeyRetention struct {
 	// Deleted counts the keys deleted, by origin ("" for a key an older
@@ -63,7 +83,8 @@ type APIKeyRetention struct {
 
 // RetainAPIKeys is the hourly deletion of ended keys (maintainOnce, right
 // after ExpireAPIKeys), whatever the token mode, on Wappie's clock now and
-// on the database's: a key goes once both say its end is 13 months past.
+// on the database's: a key goes once both say its end is 13 months past,
+// but one that a sweep still needs (accountsMark).
 // It lists the workspaces from api_keys alone, then, one workspace at a
 // time, in pg.InTenantTx under its row lock (lockWorkspaceAccess, DB25
 // step 3), deletes their keys in one statement, retried on a deadlock. One
@@ -95,6 +116,19 @@ func RetainAPIKeys(ctx context.Context, pool *pgxpool.Pool, now time.Time) (APIK
 				if err := lockWorkspaceAccess(ctx, tx, ws); err != nil {
 					return err
 				}
+				// The deleted numbers' envelopes count too: an owner may
+				// recover the number.
+				marks := []uuid.UUID{}
+				if err := withQuarantine(ctx, tx, func() error {
+					rows, err := tx.Query(ctx, accountsMark, ws, LegacyTokenPrefix, cut)
+					if err != nil {
+						return err
+					}
+					marks, err = pgx.AppendRows(marks, rows, pgx.RowTo[uuid.UUID])
+					return err
+				}); err != nil {
+					return err
+				}
 				if err := tx.QueryRow(ctx, `SELECT count(*) FROM api_keys k WHERE k.tenant_id = $1 AND `+endedKey("$2")+` AND `+liveConnection("$2"),
 					ws, cut).Scan(&held); err != nil {
 					return err
@@ -107,13 +141,13 @@ func RetainAPIKeys(ctx context.Context, pool *pgxpool.Pool, now time.Time) (APIK
 				if err := withQuarantine(ctx, tx, func() error {
 					_, err := tx.Exec(ctx, `UPDATE ai_derived SET authorization_id = NULL WHERE authorization_id IN (
 						SELECT c.id FROM mcp_connections c JOIN api_keys k ON k.id = c.api_key_id
-						WHERE k.tenant_id = $1 AND `+endedKey("$2")+` AND NOT `+liveConnection("$2")+`)`, ws, cut)
+						WHERE k.tenant_id = $1 AND `+endedKey("$2")+` AND NOT `+liveConnection("$2")+` AND k.id <> ALL ($3))`, ws, cut, marks)
 					return err
 				}); err != nil {
 					return err
 				}
 				rows, err := tx.Query(ctx, `DELETE FROM api_keys k WHERE k.tenant_id = $1 AND `+endedKey("$2")+` AND NOT `+liveConnection("$2")+`
-					RETURNING coalesce(k.origin, '')`, ws, cut)
+					  AND k.id <> ALL ($3) RETURNING coalesce(k.origin, '')`, ws, cut, marks)
 				if err != nil {
 					return err
 				}
