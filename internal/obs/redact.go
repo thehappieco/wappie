@@ -68,6 +68,10 @@ var (
 	// and ticket here is.
 	jwtRE         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
 	secretShapeRE = regexp.MustCompile(`[A-Za-z0-9_-]{43,}`)
+	// platformTokenRE is a platform token, whole or cut: its selector is no
+	// secret and names it in the logs, and whatever follows goes. By its
+	// shape alone, a secret with no digit in it would pass secretShapeRE.
+	platformTokenRE = regexp.MustCompile(`(?i)(thc_[0-9a-f]{1,16}\.)[A-Za-z0-9_-]+`)
 	// nodeRE is a WhatsApp node as whatsmeow's errors quote one, from its
 	// first tag to the last: names, subjects and tokens may be anywhere in
 	// it. Neither "<nil>" nor a tag's bare name is one.
@@ -122,6 +126,7 @@ func Redact(s string) string {
 		return m[1] + m[2] + "…"
 	})
 	s = jwtRE.ReplaceAllString(s, "…")
+	s = platformTokenRE.ReplaceAllString(s, "$1…")
 	s = secretShapeRE.ReplaceAllStringFunc(s, func(run string) string {
 		if len(run) == 43 && strings.ContainsAny(run, digits) && strings.ToLower(run) != run && strings.ToUpper(run) != run {
 			return "…"

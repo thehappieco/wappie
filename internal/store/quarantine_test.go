@@ -770,8 +770,10 @@ func TestScopeNeverOutlivesTx(t *testing.T) {
 }
 
 // The quarantine has one door in Go. The setting's name appears in
-// store/quarantine.go and in 0050 only, and only the functions decision
-// 0038's plan names (section 4.1) open the scope; tests reach it through
+// store/quarantine.go, in 0050, and in 0061's devices_ordinal, which opens
+// the scope for its one count of a workspace's ordinals (deleted numbers
+// keep theirs) and restores it; only the functions decision 0038's plan
+// names (section 4.1) open the scope; tests reach it through
 // WithQuarantineForTest. Test files are not scanned.
 func TestQuarantineScopeHasOneDoor(t *testing.T) {
 	// The callers of withQuarantine, by function name (with its receiver's
@@ -827,6 +829,11 @@ func TestQuarantineScopeHasOneDoor(t *testing.T) {
 		// A service account kept for its keys has Read alone on a deleted
 		// number too.
 		"keepServiceTx": true,
+		// The hourly deletion of ended API keys (step 7's plan, 7.6): an
+		// AI integration's derived rows lose their connection's id before
+		// its key goes, on a deleted number too, which 0036's ownership
+		// trigger checks against devices.
+		"RetainAPIKeys": true,
 	}
 	const guc = "app.device_quarantine"
 	var found []string
@@ -863,7 +870,7 @@ func TestQuarantineScopeHasOneDoor(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range migrations {
-		if strings.Contains(m.SQL, guc) && m.Version != 50 {
+		if strings.Contains(m.SQL, guc) && m.Version != 50 && m.Version != 61 {
 			t.Errorf("%04d_%s names %s", m.Version, m.Name, guc)
 		}
 	}

@@ -127,7 +127,7 @@ func NewMetrics() *Metrics {
 		ReceiptDecisions: counter("receipt_decisions_total", "Receipt policy outcomes. In incognito only the suppressed series should move.", "kind", "decision"),
 		WSConnections:    gauge("ws_connections", "Open websocket sessions."),
 		WSFramesSent:     counter("ws_frames_sent_total", "Frames written to websocket clients.", "type"),
-		WSLagEvents:      plain("ws_lag_total", "Times a slow consumer was sent a lag frame instead of being disconnected."),
+		WSLagEvents:      plain("ws_lag_total", "Times a client was sent a lag frame: a slow consumer, instead of being disconnected, or a token whose number is readable again."),
 		WSDisconnects:    counter("ws_disconnects_total", "Websocket sessions closed.", "reason"),
 		MediaDownloads:   counter("media_downloads_total", "Media fetches from the Meta CDN.", "status"),
 		MediaBytes:       plain("media_bytes_total", "Ciphertext bytes stored to object storage."),

@@ -159,15 +159,6 @@ func TestNumbersCanRelink(t *testing.T) {
 	}
 }
 
-func slicesContains(s []string, v string) bool {
-	for _, x := range s {
-		if x == v {
-			return true
-		}
-	}
-	return false
-}
-
 // TestRelinkResultsValidate: every result an item.relink's act writes
 // passes the kit's ValidateFor as the poster builds it: in_progress at a
 // seq, ran at one, each of its own codes and every kind's it answers, and

@@ -151,10 +151,11 @@ var signInRoutes = map[string]bool{
 	"POST /v1/auth/platform/step-up/finish": true,
 }
 
-// keyBearer reports whether r carries an API key as its bearer. A key is
-// its prefix, a dot and its secret (store.APIKeys.Issue); a person's
+// keyBearer reports whether r carries an API key or a platform token as its
+// bearer. A key is its prefix, a dot and its secret (store.APIKeys.Issue),
+// and so is a token (thc_, its selector, a dot, its secret); a person's
 // session token is base64url and has no dot, and no route takes anything
-// else as a bearer (the platform's tokens come in the body).
+// else as a bearer (the platform's sign-in tokens come in the body).
 func keyBearer(r *http.Request) bool {
 	for _, value := range r.Header.Values("Authorization") {
 		scheme, token, ok := strings.Cut(strings.TrimSpace(value), " ")
@@ -179,10 +180,11 @@ func (m *maintenance) lets(mux *http.ServeMux, r *http.Request) bool {
 }
 
 // gate is next behind a maintenance start's HTTP limits: every answer says
-// it is a maintenance start, and a request with an API key, or a write it
+// it is a maintenance start, and a request with an API key or a token, or a write it
 // does not let through, is refused 503 maintenance before any handler
-// runs. The key gets maintenance, as on the socket, and not the 401 of a
-// revoked key, so a client keeps a key that works again after the window.
+// runs. The key, or the token, gets maintenance, as on the socket, and not
+// the 401 of a revoked one, so a client keeps a credential that works again
+// after the window.
 // A nil m is next.
 func (m *maintenance) gate(mux *http.ServeMux, next http.Handler) http.Handler {
 	if m == nil {
@@ -205,7 +207,7 @@ func (m *maintenance) gate(mux *http.ServeMux, next http.Handler) http.Handler {
 }
 
 // maintenanceRefusal is a refused write's body, in the API's error shape.
-const maintenanceRefusal = `{"code":"` + wsapi.ErrCodeMaintenance + `","message":"this server is in maintenance: it answers a person's reads and sign-in only; API keys are off"}` + "\n"
+const maintenanceRefusal = `{"code":"` + wsapi.ErrCodeMaintenance + `","message":"this server is in maintenance: it answers a person's reads and sign-in only; API keys and tokens are off"}` + "\n"
 
 // logMaintenance says, once at the start, that this is a maintenance
 // start and what it leaves off, with the allowed writes by name.
@@ -218,7 +220,7 @@ func (a *app) logMaintenance() {
 		allowed = []string{}
 	}
 	a.log.Warn("MAINTENANCE START: no WhatsApp supervisor or resume, no attachment, picture or history worker, "+
-		"no janitor, no contract leader, MCP and API keys off, no object written; "+
+		"no janitor, no contract leader, MCP, API keys and tokens off, no object written; "+
 		"people may sign in and read, every other write is refused",
 		"maintenance", true, "allowed", allowed)
 }

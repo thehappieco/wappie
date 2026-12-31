@@ -1547,6 +1547,16 @@ func TestSweepOrphanServices(t *testing.T) {
 	standingKey := w.key(t, first.team, p.user, standing, at)
 	w.join(t, first.team, applyMember{gone.user, "member", ""})
 	theirs := w.key(t, first.team, gone.user, gone.user, at)
+	// A platform token's identity is no member anywhere, and its key is its
+	// token's: an old key made to act as it is not enough to call it one.
+	identity := uuid.New()
+	w.in(t, first.team, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO users (id, tenant_id, email, public_key, role, token_identity)
+			VALUES ($1, $2, $3, sha256('identity'), 'service', true)`, identity, first.team, identity.String()+"@token.test")
+		return err
+	})
+	w.key(t, first.team, p.user, identity, at)
+	w.grant(t, first.team, first.device, identity, 1)
 	for _, u := range []uuid.UUID{stranger, standing, gone.user} {
 		w.reads(t, first.team, first.device, u)
 	}
@@ -1580,7 +1590,8 @@ func TestSweepOrphanServices(t *testing.T) {
 			t.Fatalf("an orphan keeps %d keys", n)
 		}
 	}
-	for name, u := range map[string]uuid.UUID{"an unknown account": stranger, "a standing service": standing, "a person who left": gone.user, "a person": p.user} {
+	for name, u := range map[string]uuid.UUID{"an unknown account": stranger, "a standing service": standing, "a person who left": gone.user, "a person": p.user,
+		"a platform token's identity": identity} {
 		if n := w.count(t, first.team, `SELECT count(*) FROM device_key_grants WHERE user_id = $1`, u); n != 1 {
 			t.Errorf("%s lost its key", name)
 		}

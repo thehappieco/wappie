@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"whatserver2/internal/access"
 	"whatserver2/internal/blob"
 	"whatserver2/internal/browserorigin"
 	"whatserver2/internal/bus"
@@ -122,6 +123,15 @@ type Config struct {
 	// Relink links a logged-out number again (the pair frame's relink
 	// branch, relink.go). Nil answers that branch internal.
 	Relink *relink.Service
+	// Access authorizes every act on a number, and authenticates platform
+	// tokens; its Keys and Users are this config's own (Keys, and Sessions
+	// or Accounts by who is asking). Nil refuses every platform token.
+	Access *access.Checker
+	// TokenRecords fetches a platform token's record by a signed GET and
+	// applies it, for the grant page (token_grant.go): the contract's
+	// Members in a serving process. Nil asks nothing, so a grant then needs
+	// a GET made in the last minute.
+	TokenRecords TokenRecords
 	// Relinks are the process's console relinks (item.relink): a
 	// deletion and a transfer of the number cancel its relink too, which
 	// then ends state_changed. Nil cancels none.
@@ -143,6 +153,12 @@ type Config struct {
 	// transferHook, for tests, stands in for Devices.TransferPersonal: a
 	// move that fails, or one that commits and loses its answer.
 	transferHook func(ctx context.Context, source, actor, device, target uuid.UUID) (store.PersonalTransferPreview, error)
+	// tokenHook, for tests, runs in a token session: once a check of its
+	// sets has its number, before its query ("asked"), between its query
+	// and its store ("queried"), after the check ("checked"), before and
+	// after a reply read under its numbers is queued ("reply", "queued"),
+	// and after each frame is written ("wrote").
+	tokenHook func(stage string)
 }
 
 // LinkHooks are the contract's hooks on a link and a move
@@ -270,6 +286,7 @@ var features = []string{
 	"device.delete.check", "devices.deleted", "device.recover.check", "device.recover", "device.notice.seen",
 	"apikeys.list", "apikeys.create", "apikeys.revoke",
 	"grant.add", "grant.revoke", "grants.list",
+	"token.grant_context", "token.waiting", "token.grant",
 	"calls.list", "call.start", "call.answer", "call.reject", "call.hangup", "call.media", "call.invite",
 }
 
@@ -301,6 +318,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log:        s.log,
 		peer:       ratelimit.ClientIP(r, proxies),
 		accessWake: make(chan struct{}, 1),
+		readsBack:  make(chan struct{}, 1),
 	}
 	sess.run(r.Context())
 }
@@ -407,6 +425,11 @@ type actor struct {
 	// (docs/mcp-enclave.md §17.3). The only way a connection sends is the
 	// send route, behind its own checks.
 	assistant bool
+	// token is a platform token's, the zero value for anyone else. person,
+	// keyID, scope, service and assistant stay zero for a token, so every
+	// path that asks for one of them refuses it; tokenRules and its sets
+	// decide the rest (token.go).
+	token store.TokenAuth
 }
 
 // admin reports whether this actor may change the tenant's configuration.
@@ -420,7 +443,8 @@ func (a actor) admin() bool {
 // role, in requireAdmin. The two questions are kept apart because they have
 // different answers: "use an account" and "ask for a wider key".
 func (a actor) may(need store.KeyScope) bool {
-	if a.person {
+	// A token's scope is per number: tokenRules and its sets decide.
+	if a.person || a.isToken() {
 		return true
 	}
 	return a.scope.Covers(need)
@@ -446,6 +470,19 @@ type session struct {
 	who      actor
 	clientID string
 	closed   bool
+	// tokenLive is what a token session's token reaches, as the newest
+	// check kept it (refreshToken); tokenWake is its NOTIFY. tokenAsked
+	// numbers each check as it starts, and tokenStored is the number of the
+	// one tokenLive holds: three loops check, and a check never replaces
+	// one that started after it.
+	tokenLive               store.TokenLive
+	tokenWake               <-chan struct{}
+	tokenAsked, tokenStored uint64
+	// gaps is what the writer withheld of each number a token's
+	// subscription carries but the token cannot read now, and readsBack
+	// wakes the writer when one of them is readable again (token_gap.go).
+	gaps      map[uuid.UUID]gap
+	readsBack chan struct{}
 
 	callMu        sync.Mutex
 	callOwner     string
@@ -516,6 +553,10 @@ func (s *session) requireScope(reqID string, need store.KeyScope) bool {
 // act on, but a read-only key should still be refused.
 func (s *session) requireOperator(reqID string) (actor, bool) {
 	who := s.actor()
+	if who.isToken() {
+		s.replyError(reqID, ErrCodeNotAuthorized, tokenFrameRefused)
+		return actor{}, false
+	}
 	if !who.person {
 		if who.scope.Covers(store.ScopeFull) {
 			return who, true
@@ -563,6 +604,13 @@ func (s *session) run(ctx context.Context) {
 		return
 	}
 	s.initCallOwner()
+	if who := s.actor(); who.isToken() {
+		wake, cancel := s.srv.checker().Watch.Register(who.token.ID)
+		defer cancel()
+		s.mu.Lock()
+		s.tokenWake = wake
+		s.mu.Unlock()
+	}
 	s.srv.register(s)
 
 	go s.writeLoop(ctx)
@@ -610,24 +658,40 @@ func (s *session) handshake(ctx context.Context) (string, error) {
 		return ErrCodeVersion, fmt.Errorf("client speaks version %d, server speaks %d",
 			hello.Version, Version)
 	}
-	// A maintenance start serves people only: a key is refused before it
-	// is looked at, as an assistant's or a service's would otherwise read.
-	if s.srv.cfg.Maintenance != nil && hello.Session == "" {
-		return ErrCodeMaintenance, errors.New("this server is in maintenance: API keys are off; sign in as a person")
+	// A maintenance start serves people only: a key, or a platform token in
+	// either field, is refused before it is looked at, as an assistant's or
+	// a service's would otherwise read.
+	if s.srv.cfg.Maintenance != nil && (hello.Session == "" || access.TokenText(hello.Session)) {
+		return ErrCodeMaintenance, errors.New("this server is in maintenance: API keys and tokens are off; sign in as a person")
 	}
 
 	// Before the credentials are looked at, so a refused attempt costs this
 	// process nothing. The subject is the key's prefix — which is a selector,
 	// not a secret — so guesses against one key are bounded on their own.
+	// A platform token's hello spends the address alone: its selector's
+	// budget is the token failures' (access.TokenLimits), which never
+	// refuses a matching secret, and its text never becomes a bucket's key.
+	tokenHello := access.TokenText(hello.APIKey) || access.TokenText(hello.Session)
 	subject := ""
-	if hello.APIKey != "" {
+	if hello.APIKey != "" && !tokenHello {
 		subject, _, _ = strings.Cut(hello.APIKey, ".")
 	}
 	if ok, wait := s.srv.cfg.Limits.Allow(&http.Request{RemoteAddr: s.peer}, subject); !ok {
 		return ErrCodeRateLimited, fmt.Errorf("too many attempts from this address; try again in %s", wait)
 	}
 
-	who, err := s.credentials(ctx, hello)
+	var who actor
+	var err error
+	if tokenHello {
+		who, err = s.tokenCredentials(ctx, hello)
+	} else {
+		who, err = s.credentials(ctx, hello)
+	}
+	if err == nil && who.isToken() {
+		if _, live := s.refreshToken(ctx, who); !live {
+			err = errTokenHello
+		}
+	}
 	if err != nil {
 		// A fixed delay on failure. Without it, response time distinguishes a
 		// malformed key from a well-formed but wrong one.
@@ -642,6 +706,11 @@ func (s *session) handshake(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	s.tenant, s.who, s.clientID = tenant, who, hello.ClientID
 	s.mu.Unlock()
+	feats := features
+	if who.isToken() {
+		feats = tokenFeatures()
+		s.log = s.log.With("token", who.token.Selector)
+	}
 	s.log = s.log.With("tenant", tenant)
 	if loggedClient(hello.ClientID) {
 		s.log = s.log.With("client", hello.ClientID)
@@ -653,7 +722,7 @@ func (s *session) handshake(ctx context.Context) (string, error) {
 	welcome, err := encode(TypeWelcome, f.ReqID, Welcome{
 		Version:  Version,
 		TenantID: tenant,
-		Features: features,
+		Features: feats,
 		Account:  who.email,
 		Role:     who.role,
 		Scope:    string(who.scope),
@@ -699,7 +768,7 @@ func (s *session) credentials(ctx context.Context, hello Hello) (actor, error) {
 	if hello.APIKey == "" {
 		return actor{}, errors.New("no api key and no session")
 	}
-	key, err := s.srv.cfg.Keys.VerifyScoped(ctx, hello.APIKey)
+	key, err := s.srv.cfg.Keys.VerifyClient(ctx, hello.APIKey)
 	if err != nil {
 		return actor{}, errors.New("invalid api key")
 	}
@@ -754,6 +823,18 @@ func (s *session) readLoop(ctx context.Context) {
 }
 
 func (s *session) dispatch(ctx context.Context, f Frame) {
+	if s.actor().isToken() {
+		// Before anything else, a token's frame meets its rule: refused
+		// outright, or an action its sets and the per-number check decide.
+		if ruleOf(f.Type).refused {
+			s.replyError(f.ReqID, ErrCodeNotAuthorized, tokenFrameRefused)
+			return
+		}
+		if s.refusePaused(ctx, f) {
+			return
+		}
+		ctx = withTokenReq(ctx)
+	}
 	if s.initCallOwner() == "" {
 		return
 	}
@@ -900,6 +981,12 @@ func (s *session) dispatch(ctx context.Context, f Frame) {
 		go s.handleGrantRevoke(ctx, f)
 	case TypeGrantsList:
 		go s.handleGrantsList(ctx, f)
+	case TypeTokenGrantContext:
+		go s.handleTokenGrantContext(ctx, f)
+	case TypeTokenWaiting:
+		go s.handleTokenWaiting(ctx, f)
+	case TypeTokenGrant:
+		go s.handleTokenGrant(ctx, f)
 	default:
 		s.replyError(f.ReqID, ErrCodeBadRequest, fmt.Sprintf("unknown frame type %q", f.Type))
 	}
@@ -918,34 +1005,78 @@ func (s *session) dispatch(ctx context.Context, f Frame) {
 // accessLoop closes an idle one.
 func (s *session) writeLoop(ctx context.Context) {
 	batch := make([]Frame, 0, writeBatch)
+	var replay gap
 	for {
 		batch = batch[:0]
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.readsBack:
 		case f := <-s.out:
 			batch = append(batch, f)
 		case f := <-s.stream:
 			batch = append(batch, f)
 		}
 		batch = s.gather(batch)
-		if !s.validAccess(ctx) {
+		own, ok := s.checkAccess(ctx)
+		if !ok {
+			return
+		}
+		who := s.actor()
+		// Woken for a number a token reads again, with nothing queued: its
+		// client learns of the gap now, not at the next message.
+		if len(batch) == 0 && !s.tellGap(ctx, narrower(own, s.tokenSets())) {
+			s.closeQuietly()
 			return
 		}
 		// Read once per batch too, and only when a status frame needs it.
 		var viewable map[uuid.UUID]struct{}
 		for _, f := range batch {
+			var live store.TokenLive
+			if who.isToken() {
+				// Per frame, under the narrower of the writer's own check
+				// and the newest one kept: accessLoop renews that every
+				// second, and at once on the token's NOTIFY, while a slow
+				// client stretches the batch. A narrowing that bumps no
+				// version stops the frames still in it.
+				live = narrower(own, s.tokenSets())
+				// Before the first frame that passes again.
+				if !s.tellGap(ctx, live) {
+					s.closeQuietly()
+					return
+				}
+			}
 			// Checked per frame, as it is written, not per batch: a number
 			// the bus dropped after its frames were queued, or taken into
 			// this batch, stops here, so nothing of it is written once its
 			// deletion has committed (bus.DropDevice runs right after).
-			if f.device != uuid.Nil && !s.carries(f.device) {
-				continue
+			if f.device != uuid.Nil {
+				if !s.carries(f.device) {
+					continue
+				}
+				if _, reads := live.Reads[f.device]; who.isToken() && !reads {
+					s.withhold(f, &replay)
+					continue
+				}
 			}
-			if f.Type == TypeDeviceStatus {
+			if who.isToken() {
+				if f, ok = s.gapFrame(f, &replay); !ok {
+					continue
+				}
+				if f, ok = s.tokenWritable(f, live); !ok {
+					continue
+				}
+			}
+			// A token's own act is answered under device.status too: its
+			// reply is checked as any of its replies is (tokenWritable),
+			// and only the pushes meet the filter below.
+			if f.Type == TypeDeviceStatus && (!who.isToken() || f.ReqID == "") {
 				var status DeviceStatus
 				if err := json.Unmarshal(f.Payload, &status); err != nil {
 					continue
+				}
+				if who.isToken() {
+					viewable = live.Reads
 				}
 				if viewable == nil {
 					allowed, err := s.actionDevices(ctx, store.ActionView)
@@ -967,6 +1098,9 @@ func (s *session) writeLoop(ctx context.Context) {
 				s.closeQuietly()
 				return
 			}
+			if who.isToken() {
+				s.tokenHook("wrote")
+			}
 			if s.srv.cfg.Metrics != nil {
 				s.srv.cfg.Metrics.WSFramesSent.WithLabelValues(f.Type).Inc()
 			}
@@ -977,7 +1111,8 @@ func (s *session) writeLoop(ctx context.Context) {
 // carries reports whether the connection's subscription delivers a device
 // now, as the bus's filter has it (bus.Subscription.Allows): no database
 // read, so it costs a frame two uncontended locks. No subscription, as
-// after one ended, carries nothing.
+// after one ended, carries nothing. Whether a token still reads the number
+// is the writer's next question.
 func (s *session) carries(device uuid.UUID) bool {
 	s.subMu.Lock()
 	sub := s.sub
@@ -1076,20 +1211,20 @@ func (s *session) send(f Frame) {
 //
 // It reports false once the connection is going away, and the caller stops.
 func (s *session) push(ctx context.Context, frameType, reqID string, payload any) bool {
-	return s.pushOf(ctx, uuid.Nil, frameType, reqID, payload)
+	return s.pushOf(ctx, uuid.Nil, 0, frameType, reqID, payload)
 }
 
 // pushOf is push for a frame that carries one number's traffic: a message,
-// a receipt, a presence or a change to a chat, replayed or live. The writer
-// drops it if the subscription has stopped carrying that number by the
-// time it goes out.
-func (s *session) pushOf(ctx context.Context, device uuid.UUID, frameType, reqID string, payload any) bool {
+// a receipt, a presence or a change to a chat, replayed or live. seq is its
+// place in the archive, zero for what has none. The writer drops it if the
+// subscription has stopped carrying that number by the time it goes out.
+func (s *session) pushOf(ctx context.Context, device uuid.UUID, seq int64, frameType, reqID string, payload any) bool {
 	f, err := encode(frameType, reqID, payload)
 	if err != nil {
 		s.log.Error("encoding a frame failed", "type", frameType, "error", err)
 		return true
 	}
-	f.device = device
+	f.device, f.seq = device, seq
 	if ctx.Err() != nil {
 		return false
 	}

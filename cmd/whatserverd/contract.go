@@ -84,8 +84,8 @@ func newContractClient(cfg config.Contract, log *slog.Logger) *membership.Client
 // contract: mode=… transport=… secret=….
 func (a *app) startContract(ctx context.Context, hup <-chan os.Signal) {
 	if a.members == nil && a.pools != nil {
-		a.members = &membership.Members{Contract: store.NewContract(a.pools.API), Log: a.log, Trial: trialKeyConfig(a.cfg.Contract),
-			NoApply: a.maintenance != nil, Ledger: a.exportLedger}
+		a.members = &membership.Members{Contract: store.NewContract(a.pools.API), Tokens: store.NewTokens(a.pools.API),
+			Log: a.log, Trial: trialKeyConfig(a.cfg.Contract), NoApply: a.maintenance != nil, Ledger: a.exportLedger}
 	}
 	defer a.logContractStart(ctx)
 	if !a.cfg.Contract.Configured() {
@@ -171,8 +171,9 @@ func (a *app) logContractStart(ctx context.Context) {
 // contractCommand is whatserverd contract, as the service user runs it
 // (systemd-run with the platform-contract group and runtime.env as its
 // environment, the release as its working directory). check reads no .env
-// and no database; status, diff and mode read the database and never
-// migrate it (contract_status.go), and so do the operator's commands
+// and no database; status, diff, mode, settings and tokens read the
+// database and never migrate it (contract_status.go, contract_settings.go,
+// contract_tokens.go), and so do the operator's commands
 // (contract_apply.go, contract_operator.go). mode enforce is the only one
 // that puts the contract at enforce.
 func contractCommand(args []string, stdout io.Writer) error {
@@ -190,6 +191,8 @@ func contractCommand(args []string, stdout io.Writer) error {
 		return contractModeCommand(args[1:], stdout)
 	case "settings":
 		return contractSettingsCommand(args[1:], stdout)
+	case "tokens":
+		return contractTokensCommand(args[1:], stdout)
 	case "entitlements":
 		return contractEntitlementsCommand(args[1:], stdout)
 	case "trial-key":

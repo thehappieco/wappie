@@ -53,7 +53,7 @@ const (
 	checkRound = 15 * time.Minute
 	// checkParked: how long after the switch to the mode a park from
 	// before it is told. The leader's start releases every park for one
-	// try, within its retry (30 s) of the switch, twice it after a lost
+	// try, within its retry (5 s) of the switch, twice it after a lost
 	// lock; a park since the switch is told at once.
 	checkParked = 2 * time.Minute
 	// checkEvents: how long a workspace's queue of events may go without
@@ -101,6 +101,10 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	if err != nil {
 		return err
 	}
+	ts, err := c.Tokens().TokenStatus(ctx, st.Now.Add(-checkErrors))
+	if err != nil {
+		return err
+	}
 	// The settings part's state is a finding when it cannot be read, never
 	// the end of the daily job's look at the rest; the entitlements part's
 	// too.
@@ -109,17 +113,49 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	tst, terr := c.TrialKeyState(ctx)
 	cst, clerr := c.CloudStatus(ctx)
 	checks, cerr := c.LinkChecks(ctx)
-	terr = errors.Join(terr, cerr)
-	members := readMembers(ctx, c)
-	closings := t.readClosings(ctx, c, st.Now)
+	loaded, published, lerr := readLoaded(cfg.LoadedFile)
+	return statusReport(out, st, ts, statusParts{
+		settings: sst, settingsErr: serr,
+		entitlements: est, entitlementsErr: eerr,
+		trial: tst, checks: checks, trialErr: errors.Join(terr, cerr),
+		cloud: cst, cloudErr: clerr,
+		members: readMembers(ctx, c), closings: t.readClosings(ctx, c, st.Now),
+	}, cfg, loaded, published, lerr, sealedFiles(cfg), check)
+}
+
+// statusParts is what contract status read of the parts beside the
+// contract's own state and the token part's, each with why it could not:
+// a finding, never the end of the look at the rest.
+type statusParts struct {
+	settings        store.ContractSettingsStatus
+	settingsErr     error
+	entitlements    store.ContractEntStatus
+	entitlementsErr error
+	trial           store.TrialKeyState
+	checks          store.LinkCheckCounts
+	trialErr        error // the trial key's, or the link checks'
+	cloud           store.ContractCloudStatus
+	cloudErr        error
+	members         membersStatus
+	closings        closingsStatus
+}
+
+// statusReport is contract status's output from what it read: the lines the
+// kits read by their prefixes (mode:, transport:, feed:, generation:,
+// published_through:, subs:, the workspaces' and finding:), as they were
+// before the token part (settings: after mode: only when the settings part's
+// state could not be read), then the token part's, each starting with
+// "tokens ", then, with check, the findings of every part, with exit status
+// 1 when there is any.
+func statusReport(out io.Writer, st store.ContractStatus, ts store.TokenStatus, p statusParts, cfg config.Contract,
+	loaded membership.Loaded, published bool, lerr error, files sealed, check bool) error {
 	w := &lines{w: out}
 	s := st.State
 	w.f("mode: %s (since %s)", s.Mode, stamp(s.ModeChangedAt))
-	if serr != nil {
-		w.f("settings: unreadable: %v", serr)
+	if p.settingsErr != nil {
+		w.f("settings: unreadable: %v", p.settingsErr)
 	}
 	w.f("transport: %s", cfg.Transport())
-	loaded, published, lerr := readLoaded(cfg.LoadedFile)
 	switch {
 	case lerr != nil:
 		w.f("secrets (server): unreadable: %v", lerr)
@@ -129,7 +165,6 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 		w.f("secrets (server): pid=%d loaded_at=%s reloads=%d current=%s other=%s error=%s",
 			loaded.PID, stamp(loaded.LoadedAt), loaded.Reloads, loaded.Current, loaded.Other, loaded.Error)
 	}
-	files := sealedFiles(cfg)
 	w.f("secrets (files): state=%s current=%s other=%s", files.state, files.current, files.other)
 	if s.Generation != nil {
 		w.f("generation: %s confirmed=%t", s.Generation, s.GenerationConfirmed)
@@ -155,8 +190,8 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 	} else {
 		w.f("last error: none")
 	}
-	membersLines(w, st, members)
-	closings.line(w)
+	membersLines(w, st, p.members)
+	p.closings.line(w)
 	w.f("platform workspaces: %d", len(st.Workspaces))
 	for _, ws := range st.Workspaces {
 		state := ws.Status
@@ -191,23 +226,23 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 		w.f("  %s %s %s named %s, snapshot %s, events pending %d parked %d coalesced %d%s",
 			ws.ID, ws.Kind, state, ago(st.Now, &ws.NamedAt), ago(st.Now, ws.SnapshotOKAt), ws.Pending, ws.Parked, ws.Coalesced, extra)
 	}
-	if eerr != nil {
-		w.f("entitlements: unreadable: %v", eerr)
+	if p.entitlementsErr != nil {
+		w.f("entitlements: unreadable: %v", p.entitlementsErr)
 	} else {
-		entitlementsLines(w, est)
+		entitlementsLines(w, p.entitlements)
 	}
-	if terr != nil {
-		w.f("trial key: unreadable: %v", terr)
+	if p.trialErr != nil {
+		w.f("trial key: unreadable: %v", p.trialErr)
 	} else {
-		trialKeyLines(w, tst, cfg, checks)
+		trialKeyLines(w, p.trial, cfg, p.checks)
 	}
-	if clerr != nil {
-		w.f("cloud: unreadable: %v", clerr)
+	if p.cloudErr != nil {
+		w.f("cloud: unreadable: %v", p.cloudErr)
 	} else {
-		cloudLines(w, cst)
+		cloudLines(w, p.cloud)
 	}
-	if serr == nil {
-		assistantsLines(w, sst)
+	if p.settingsErr == nil {
+		assistantsLines(w, p.settings)
 	}
 	// Person invitations into a recorded team are paused (the plan's DB6):
 	// before the switch, B2b reads here how many of a team's will stop
@@ -228,31 +263,33 @@ func contractStatus(ctx context.Context, c *store.Contract, cfg config.Contract,
 		}
 		w.f("  %s pending %d %s", i.Team, i.Pending, state)
 	}
+	tokenStatusLines(w, st.Now, ts)
 	if w.err != nil || !check {
 		return w.err
 	}
 	found := statusFindings(st, cfg, loaded, published, lerr, files)
-	found = append(found, membersFindings(st, members)...)
-	found = append(found, closings.findings(st.Now, st.State.ModeChangedAt)...)
-	if serr != nil {
-		found = append(found, fmt.Sprintf("the settings part's state could not be read: %v", serr))
+	found = append(found, membersFindings(st, p.members)...)
+	found = append(found, p.closings.findings(st.Now, st.State.ModeChangedAt)...)
+	found = append(found, tokenFindings(st.Now, s.On(), ts)...)
+	if p.settingsErr != nil {
+		found = append(found, fmt.Sprintf("the settings part's state could not be read: %v", p.settingsErr))
 	} else {
-		found = append(found, settingsFindings(sst)...)
+		found = append(found, settingsFindings(p.settings)...)
 	}
-	if eerr != nil {
-		found = append(found, fmt.Sprintf("the entitlements part's state could not be read: %v", eerr))
+	if p.entitlementsErr != nil {
+		found = append(found, fmt.Sprintf("the entitlements part's state could not be read: %v", p.entitlementsErr))
 	} else {
-		found = append(found, entitlementsFindings(est)...)
+		found = append(found, entitlementsFindings(p.entitlements)...)
 	}
-	if terr != nil {
-		found = append(found, fmt.Sprintf("the trial key's state could not be read: %v", terr))
+	if p.trialErr != nil {
+		found = append(found, fmt.Sprintf("the trial key's state could not be read: %v", p.trialErr))
 	} else {
-		found = append(found, trialKeyFindings(tst)...)
+		found = append(found, trialKeyFindings(p.trial)...)
 	}
-	if clerr != nil {
-		found = append(found, fmt.Sprintf("Wappie Cloud's state could not be read: %v", clerr))
+	if p.cloudErr != nil {
+		found = append(found, fmt.Sprintf("Wappie Cloud's state could not be read: %v", p.cloudErr))
 	} else {
-		found = append(found, cloudFindings(cst)...)
+		found = append(found, cloudFindings(p.cloud)...)
 	}
 	for _, f := range found {
 		w.f("finding: %s", f)
@@ -773,6 +810,11 @@ func contractMode(ctx context.Context, c *store.Contract, mode string, ready fun
 	if change.From == store.ContractEnforce {
 		wayBackLines(ctx, w, c)
 	}
+	if change.To == store.ContractOff {
+		// The token mode goes off in the same transaction, always: B2b's
+		// undo runs this and must never see it refuse.
+		w.f("tokens mode: off (with the contract)")
+	}
 	if change.From == store.ContractOff {
 		w.f("events to send now: %d (undelivered from before the pause, and deletions, recoveries and purges while off)", change.ToSend)
 		w.f("events held back for good: %d (pauses, strandings and moves while off)", change.HeldBack)
@@ -807,19 +849,25 @@ func wayBackLines(ctx context.Context, w *lines, c *store.Contract) {
 // process still running (B2a's settings and restart, then the owner's
 // install).
 func observeReady(cfg config.Contract, alive func(pid int) bool) error {
+	return readyFor("contract mode observe", cfg, alive)
+}
+
+// readyFor is observeReady's check for the command cmd, which its refusal
+// names: contract tokens on asks it too.
+func readyFor(cmd string, cfg config.Contract, alive func(pid int) bool) error {
 	if !cfg.Configured() {
-		return errors.New("contract mode observe: not ready: no transport is configured (WS_CONTRACT_SOCKET); nothing changed")
+		return fmt.Errorf("%s: not ready: no transport is configured (WS_CONTRACT_SOCKET); nothing changed", cmd)
 	}
 	l, published, err := readLoaded(cfg.LoadedFile)
 	switch {
 	case err != nil:
-		return fmt.Errorf("contract mode observe: not ready: cannot read what the server published of its secrets: %w; nothing changed", err)
+		return fmt.Errorf("%s: not ready: cannot read what the server published of its secrets: %w; nothing changed", cmd, err)
 	case !published:
-		return errors.New("contract mode observe: not ready: the server published no secrets (is it running with the contract's settings?); nothing changed")
+		return fmt.Errorf("%s: not ready: the server published no secrets (is it running with the contract's settings?); nothing changed", cmd)
 	case l.Error != "none" || l.Current == "" || l.Current == "none":
-		return fmt.Errorf("contract mode observe: not ready: the server holds no secret (current=%s error=%s); nothing changed", l.Current, l.Error)
+		return fmt.Errorf("%s: not ready: the server holds no secret (current=%s error=%s); nothing changed", cmd, l.Current, l.Error)
 	case !alive(l.PID):
-		return fmt.Errorf("contract mode observe: not ready: the server that published its secrets (pid %d) is not running; nothing changed", l.PID)
+		return fmt.Errorf("%s: not ready: the server that published its secrets (pid %d) is not running; nothing changed", cmd, l.PID)
 	}
 	return nil
 }

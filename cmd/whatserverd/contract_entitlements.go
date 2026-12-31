@@ -21,7 +21,8 @@ import (
 // usage sender's own switch, the local brake, and the operator's view of
 // them. None of them calls the platform: they read and write the database.
 // This release observes only: enforce is refused, and nothing a document
-// says is enforced. Each change is reported to the platform's chat (Q54).
+// says is enforced, but for the api switch of a platform token
+// (docs/contract.md, "The api switch"). Each change is reported to the platform's chat (Q54).
 
 // The entitlements part's early warnings (--check): the platform's doctor
 // alerts on a document left unacknowledged for 10 minutes by an app that

@@ -119,7 +119,8 @@ func humanStrandedTx(ctx context.Context, tx pgx.Tx, tenant, user uuid.UUID, gon
 // everyGrantKeepsAHumanHolderTx reports whether an active person holds, with
 // Read, every key that account holds at an epoch not retired: whether a
 // service account can go without a number losing its last person. An account
-// with no such key has none to keep.
+// with no such key has none to keep. A platform token's identity is never a
+// member, so it never counts as a holder.
 func everyGrantKeepsAHumanHolderTx(ctx context.Context, tx pgx.Tx, tenant, account uuid.UUID) (bool, error) {
 	stranded, err := humanStrandedTx(ctx, tx, tenant, account, nil)
 	return err == nil && len(stranded) == 0, err

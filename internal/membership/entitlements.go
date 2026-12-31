@@ -30,7 +30,7 @@ import (
 //
 // A reset is the account side's too: a signed gone on the feed, a page of
 // another generation, or a GET's document of another generation resets
-// the account, command and entitlements state in one transaction
+// the account, token, command and entitlements state in one transaction
 // (Contract.RestartFromEntitlements), at most once a minute from this
 // side.
 
@@ -227,6 +227,11 @@ func (w *entitlementsWork) reset(ctx context.Context, seen uuid.UUID, gen *uuid.
 	l.log().Warn("contract: the platform's generation changed: every sub is subscribed again and the feed read from 0", attrs...)
 	if w.accounts != nil {
 		w.accounts.interrupt()
+		if w.accounts.tokens != nil {
+			// The reset restarted the token feed too (restartTx), and sends
+			// no notice from here (as the command feed's, commands.go).
+			w.accounts.tokens()
+		}
 		kick(w.accounts.round)
 	}
 	if w.settings != nil {

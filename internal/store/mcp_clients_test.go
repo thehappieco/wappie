@@ -947,55 +947,8 @@ func TestMigration0046(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 0052 (the settings) and 0051 (the contract) come down first, then
-	// 0050 (deleted numbers), 0049 (the end of the sign-in's rollback
-	// window, its ledger row only), 0048 (platform sign-in) and 0047 (fewer
-	// steps).
-	if _, err := f.pool.Exec(ctx, downStep(t, 60)); err != nil {
-		t.Fatalf("0060 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 59)); err != nil {
-		t.Fatalf("0059 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 58)); err != nil {
-		t.Fatalf("0058 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 57)); err != nil {
-		t.Fatalf("0057 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 56)); err != nil {
-		t.Fatalf("0056 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 55)); err != nil {
-		t.Fatalf("0055 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 54)); err != nil {
-		t.Fatalf("0054 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 53)); err != nil {
-		t.Fatalf("0053 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 52)); err != nil {
-		t.Fatalf("0052 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 51)); err != nil {
-		t.Fatalf("0051 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 50)); err != nil {
-		t.Fatalf("0050 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 49)); err != nil {
-		t.Fatalf("0049 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 48)); err != nil {
-		t.Fatalf("0048 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 47)); err != nil {
-		t.Fatalf("0047 down-step: %v", err)
-	}
-	if _, err := f.pool.Exec(ctx, downStep(t, 46)); err != nil {
-		t.Fatalf("down-step: %v", err)
-	}
+	// Every later migration comes down first, the newest first.
+	downAbove(t, f.pool, 45)
 	var version int
 	if err := f.pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&version); err != nil || version != 45 {
 		t.Fatalf("ledger at %d %v", version, err)

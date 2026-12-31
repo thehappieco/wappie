@@ -23,10 +23,13 @@ func personSQL(user string) string {
 
 // orphanServiceSQL holds for a user (a column) of the workspace $1 who is no
 // member there, is known as a service account, by a key acting as it, a
-// connection or a service invitation it redeemed, and is no person.
+// connection or a service invitation it redeemed, and is no person, nor a
+// platform token's identity, which is never a member and whose grants are
+// its token's (dropTokenIdentitiesTx).
 func orphanServiceSQL(user string) string {
 	return `NOT EXISTS (SELECT 1 FROM workspace_memberships m WHERE m.tenant_id = $1 AND m.user_id = ` + user + `)
 	AND NOT ` + personSQL(user) + `
+	AND NOT EXISTS (SELECT 1 FROM users tu WHERE tu.id = ` + user + ` AND tu.token_identity)
 	AND (EXISTS (SELECT 1 FROM api_keys ak WHERE ak.acts_as = ` + user + `)
 	     OR EXISTS (SELECT 1 FROM mcp_connections c WHERE c.service_user_id = ` + user + `)
 	     OR EXISTS (SELECT 1 FROM invites i WHERE i.claimed_by = ` + user + ` AND i.role = 'service'))`

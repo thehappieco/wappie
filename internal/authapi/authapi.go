@@ -495,6 +495,8 @@ func (h *Handler) signupError(w http.ResponseWriter, err error) bool {
 	switch {
 	case errors.Is(err, store.ErrInvitationsPaused), errors.Is(err, store.ErrMembershipHeld):
 		invitationsPaused(w)
+	case errors.Is(err, store.ErrTokensAreThePlatforms):
+		tokensAreThePlatforms(w)
 	case errors.Is(err, store.ErrManagedElsewhere):
 		managedElsewhere(w)
 	case errors.Is(err, store.ErrInviteEmailMismatch):

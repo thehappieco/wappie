@@ -828,6 +828,31 @@ func TestHeldGrantsAreShown(t *testing.T) {
 	}
 }
 
+// TestATokenIdentityIsNoReader: a grant sealed to a platform token's hidden
+// identity (0061) keeps no number from being an orphan, as for the start's
+// own read check: no person opens it.
+func TestATokenIdentityIsNoReader(t *testing.T) {
+	w := seed(t)
+	identity := uuid.New()
+	w.exec(t, w.tenant, `INSERT INTO users (id, tenant_id, email, public_key, role, token_identity)
+		VALUES ($1, $2, 'token-identity@example.test', sha256('identity'), 'service', true)`, identity, w.tenant)
+	// Token grants are written by their own path, not by PutGrant.
+	w.exec(t, w.tenant, `INSERT INTO device_key_grants (tenant_id, device_id, user_id, epoch, sealed_dsk, granted_by)
+		VALUES ($1, $2, $3, 1, 'sealed to the token', $4)`, w.tenant, w.device, identity, w.owner)
+	orphans := func() []string {
+		t.Helper()
+		m, _, _ := w.run(t, "", false)
+		return m.Workspaces[w.tenant.String()].ReadCheck.Orphan
+	}
+	if got := orphans(); len(got) != 0 {
+		t.Fatalf("with its people: orphan %v", got)
+	}
+	w.exec(t, w.tenant, `DELETE FROM device_key_grants WHERE user_id <> $1`, identity)
+	if got := orphans(); !slices.Equal(got, []string{w.device.String()}) {
+		t.Fatalf("with a token's identity alone: orphan %v", got)
+	}
+}
+
 // TestASchemaWithoutANewColumn: a split column the schema lacks (a binary
 // newer than the schema) is listed as absent and covered by no digest,
 // and the manifest after the column appears compares as a migration; a

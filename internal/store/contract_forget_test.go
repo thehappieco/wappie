@@ -792,6 +792,106 @@ func TestForgetKeepsWhatIsAnothers(t *testing.T) {
 	}
 }
 
+// The keys' retirement keeps its report for 13 months, with who made each
+// key. A person forgotten goes from it: by their sub, by their address, and
+// with every row of their personal workspace. Another's rows stay, and so
+// do the counts.
+func TestForgetTakesThePersonOutOfTheRetirements(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	owner, p := w.person(t), w.person(t)
+	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""})
+	w.exec(t, `INSERT INTO key_retirements (revoked, services_removed, services_kept, by, report) VALUES (4, 0, 2, 'wappie', jsonb_build_object(
+		'keys', jsonb_build_array(
+			jsonb_build_object('workspace', $1::text, 'prefix', 'aaaaaaaa', 'name', 'by sub', 'creator', $2::text),
+			jsonb_build_object('workspace', $1::text, 'prefix', 'bbbbbbbb', 'name', 'by address', 'creator', $3::text),
+			jsonb_build_object('workspace', $1::text, 'prefix', 'cccccccc', 'name', 'another person''s', 'creator', $4::text),
+			jsonb_build_object('workspace', $5::text, 'prefix', 'dddddddd', 'name', 'personal', 'creator', $2::text)),
+		'kept', jsonb_build_array(
+			jsonb_build_object('workspace', $1::text, 'user_id', $6::text, 'reason', 'sole_reader'),
+			jsonb_build_object('workspace', $5::text, 'user_id', $6::text, 'reason', 'sole_reader'))))`,
+		team.String(), p.sub.String(), p.user.String()[:8]+"@example.com", owner.sub.String(), p.personal.String(), uuid.NewString())
+	// One past its 13 months, with no keys left.
+	w.exec(t, `INSERT INTO key_retirements (applied_at, revoked, services_removed, services_kept, by, report)
+		VALUES (clock_timestamp() - interval '14 months', 0, 0, 0, 'wappie', '{"kept": []}')`)
+	w.purged(t, p)
+	w.cleans(t, p)
+	w.forgotten(t, p)
+	var keys, old string
+	var kept, revoked int
+	if err := w.pool.QueryRow(ctx, `SELECT (SELECT string_agg(concat_ws('=', e->>'name', e->>'creator'), ';' ORDER BY e->>'prefix')
+			FROM jsonb_array_elements(report->'keys') e), jsonb_array_length(report->'kept'), revoked,
+			(SELECT report::text FROM key_retirements ORDER BY applied_at LIMIT 1)
+		FROM key_retirements ORDER BY applied_at DESC LIMIT 1`).Scan(&keys, &kept, &revoked, &old); err != nil {
+		t.Fatal(err)
+	}
+	if want := "by sub=;by address=;another person's=" + owner.sub.String(); keys != want || kept != 1 || revoked != 4 || old != `{"kept": []}` {
+		t.Fatalf("the reports: %q, kept %d, revoked %d, the old one %s; want %q", keys, kept, revoked, old, want)
+	}
+}
+
+// A platform token of the personal workspace goes with it: its row, its
+// perms and its hidden identity in the forgetting, its dropped instances at
+// the next retention. Its selector stays until its created_at + 365 days: it
+// names a workspace that is no more, and no person. A token the person made
+// in a team stays the team's, with the ids its record names (the platform's
+// decision 0056 lets them last), and acts no more
+// (TestAtEnforceTheDocumentsDecideATokensPeople).
+func TestForgetTakesThePersonalTokens(t *testing.T) {
+	ctx := context.Background()
+	w := newApplyWorld(t)
+	owner, p := w.person(t), w.person(t)
+	team := w.team(t, "Vendas", applyMember{owner.user, "owner", ""})
+	token := func(tenant uuid.UUID) (id, identity uuid.UUID) {
+		t.Helper()
+		id, identity = uuid.New(), uuid.New()
+		w.in(t, tenant, func(tx pgx.Tx) error { //nolint:contextcheck // the world's helpers run on a context of their own
+			for _, q := range []struct {
+				sql  string
+				args []any
+			}{
+				{`INSERT INTO contract_token_selectors (selector, token_id, tenant_id, hash, until)
+					VALUES ($1, $2, $3, sha256('x'), clock_timestamp() + interval '1 year')`, []any{selectorOf(id), id, tenant}},
+				{`INSERT INTO users (id, tenant_id, email, public_key, role, token_identity) VALUES ($1, $2, $3, sha256('identity'), 'service', true)`,
+					[]any{identity, tenant, identity.String() + "@token.test"}},
+				{`INSERT INTO contract_tokens (id, tenant_id, name, created_by, created_at, expires_at, identity_user_id)
+					VALUES ($1, $2, 'Nightly', $3, clock_timestamp(), clock_timestamp() + interval '1 day', $4)`, []any{id, tenant, p.sub, identity}},
+				{`INSERT INTO contract_token_removed (token_id, tenant_id, item, perm, granted_at, cause)
+					VALUES ($1, $2, 'x', 'read', clock_timestamp(), 'dropped')`, []any{id, tenant}},
+			} {
+				if _, err := tx.Exec(ctx, q.sql, q.args...); err != nil {
+					return fmt.Errorf("%s: %w", q.sql, err)
+				}
+			}
+			return nil
+		})
+		return id, identity
+	}
+	mine, mineIs := token(p.personal)
+	theirs, theirsIs := token(team)
+	w.purged(t, p)
+	w.cleans(t, p)
+	w.forgotten(t, p)
+	left := func(when string, tenant, id, identity uuid.UUID, want [4]int) {
+		t.Helper()
+		got := [4]int{
+			w.count(t, tenant, `SELECT count(*) FROM contract_tokens WHERE id = $1`, id),
+			w.count(t, tenant, `SELECT count(*) FROM users WHERE id = $1`, identity),
+			w.count(t, tenant, `SELECT count(*) FROM contract_token_removed WHERE token_id = $1`, id),
+			w.count(t, tenant, `SELECT count(*) FROM contract_token_selectors WHERE token_id = $1`, id),
+		}
+		if got != want {
+			t.Errorf("%s: token, identity, dropped, selector %v, want %v", when, got, want)
+		}
+	}
+	left("the personal workspace's, forgotten", p.personal, mine, mineIs, [4]int{0, 0, 1, 1})
+	if _, err := store.NewTokens(w.pool).RetainTokens(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	left("the personal workspace's, after the retention", p.personal, mine, mineIs, [4]int{0, 0, 0, 1})
+	left("the team's", team, theirs, theirsIs, [4]int{1, 1, 1, 1})
+}
+
 // Every foreign key to users has its place in the closing.
 func TestEveryKeyToUsersIsListed(t *testing.T) {
 	w := newApplyWorld(t)
@@ -839,9 +939,14 @@ func TestEveryKeyToUsersIsListed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Each kept until its own time: 30 days, 13 months; the home of users
+	// Each kept until its own time: 30 days, 13 months; a token's selector and
+	// pin until its created_at + 365 days, whatever became of the workspace,
+	// so that no old token acts again (their guards refuse an earlier
+	// DELETE), and its dropped instances until RetainTokens finds the
+	// workspace gone (TestForgetTakesThePersonalTokens); the home of users
 	// and user_logins goes with them.
-	kept := append(store.ContractRowsForTest(), "contract_commands", "contract_operator_acts", "users", "user_logins")
+	kept := append(store.ContractRowsForTest(), "contract_commands", "contract_operator_acts",
+		"contract_token_pins", "contract_token_removed", "contract_token_selectors", "users", "user_logins")
 	slices.Sort(kept)
 	if !slices.Equal(tables, kept) {
 		t.Errorf("the tables no cascade reaches: %v, want %v", tables, kept)

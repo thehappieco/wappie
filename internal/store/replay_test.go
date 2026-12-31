@@ -13,6 +13,7 @@ import (
 
 	"whatserver2/internal/ledger"
 	"whatserver2/internal/store"
+	"whatserver2/internal/tokentest"
 	"whatserver2/internal/wa"
 )
 
@@ -166,6 +167,37 @@ func TestLedgerReplay(t *testing.T) {
 		if got := w.replayed(t, w.tenant, device); len(got["deleted"]) != 1 {
 			t.Fatalf("the second replay wrote rows: %+v", got)
 		}
+	})
+
+	// A copy older than a deletion has the number's place in each platform
+	// token too: its perms and its grants go, and each instance is kept off
+	// for good, so the recovery the copy lacks gives a token nothing.
+	t.Run("a number a platform token reads", func(t *testing.T) {
+		w := newDelWorld(t)
+		tw := tokentest.New(t, w.pool, w.tenant)
+		device, other := tw.Number("Vendas"), tw.Number("Suporte")
+		tok := tw.Token(tokentest.Read(device), tokentest.Send(device), tokentest.Read(other))
+		identity := identityOf(t, tw, tok)
+		has := func(what string, id uuid.UUID, perms, grants, removed int) {
+			t.Helper()
+			for q, want := range map[string]int{
+				`SELECT count(*) FROM contract_token_perms WHERE device_id = $1`:                                        perms,
+				`SELECT count(*) FROM device_key_grants WHERE device_id = $1 AND user_id = '` + identity.String() + `'`: grants,
+				`SELECT count(*) FROM contract_token_removed WHERE item = $1::text AND cause = 'item_deleted'`:          removed,
+			} {
+				if n := w.count(t, q, id); n != want {
+					t.Errorf("%s: %s: %d, want %d", what, q, n, want)
+				}
+			}
+		}
+		has("before", device, 2, 1, 0)
+		deletedAt, purgeAfter := w.window(t, "-1 hour")
+		if report, err := w.replay(t, []ledger.Line{w.line(ledger.TypeDeleted, device, &deletedAt, &purgeAfter, deletedAt)},
+			store.ReplayOptions{}); err != nil || len(report.Changes) != 1 {
+			t.Fatalf("the replay: %v\n%s", err, report)
+		}
+		has("the deleted number", device, 0, 0, 2)
+		has("the other number", other, 1, 1, 0)
 	})
 
 	// The ledger may be an off-host copy that lacks its recovery: an owner has 7

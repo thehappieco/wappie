@@ -21,7 +21,9 @@ import (
 // follower's mode and cursor, each workspace's last document, the bad
 // documents owed to an acknowledgement, and the local brake.
 // internal/membership speaks the contract and calls these; nothing here
-// calls the platform, and nothing here enforces a document.
+// calls the platform, and nothing here enforces a document. The one switch
+// of a document this release enforces is a platform token's
+// (contract_token_pause.go).
 //
 // One lock order for every writer of these rows, Restart's:
 // contract_state, contract_workspaces (id order), contract_ent_state,
@@ -899,8 +901,8 @@ func restartEntitlementsTx(ctx context.Context, tx pgx.Tx) error {
 
 // RestartFromEntitlements is a reset the entitlements feed or a GET asks
 // for (a gone, a page or a document of another generation than seen),
-// through Restart, so the account, command and entitlements state reset in
-// one transaction, as RestartFromCommands is. False when the generation
+// through Restart, so the account, token, command and entitlements state
+// reset in one transaction, as RestartFromCommands is. False when the generation
 // moved (another reset came first) or the cursor kept moving.
 func (c *Contract) RestartFromEntitlements(ctx context.Context, seen uuid.UUID, gen *uuid.UUID) (bool, error) {
 	return c.RestartFromCommands(ctx, seen, gen)

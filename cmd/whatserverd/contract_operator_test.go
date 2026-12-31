@@ -730,6 +730,7 @@ func TestOperatorAdoptFreesTheDownStep(t *testing.T) {
 	w.put(t, w.owner, "disabled", &at, opTeam{id: w.team, role: "owner", status: "closed"})
 	w.apply(t, w.owner)
 	w.observe(t)
+	execSQL(t, w.pool, downStep(t, 61))
 	execSQL(t, w.pool, downStep(t, 60))
 	execSQL(t, w.pool, downStep(t, 59))
 	execSQL(t, w.pool, downStep(t, 58))

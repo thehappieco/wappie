@@ -64,6 +64,11 @@ func SetStrandLockTimeoutForTest(t testing.TB, d time.Duration) {
 	t.Cleanup(func() { strandLockTimeout = old })
 }
 
+// SetAppForTest makes the token store apply another app's records, for the
+// kit's vectors of a record as that app receives it (wire-tokens.json's
+// Mailie case).
+func (t *Tokens) SetAppForTest(app string) { t.app = app }
+
 // SetSweepLockTimeoutForTest sets how long the start's check waits for
 // each lock in a workspace, until the test ends.
 func SetSweepLockTimeoutForTest(t testing.TB, d time.Duration) {
@@ -231,3 +236,10 @@ const TrimEventsSQLForTest = trimEventsSQL
 func TrimIdentityRecordsForTest(ctx context.Context, pool *pgxpool.Pool, batch int64, budget time.Duration) (pins, events int64, err error) {
 	return trimIdentityRecords(ctx, pool, batch, budget)
 }
+
+// TokenSuspendedSQLForTest is the stops of a workspace's tokens, as (token,
+// cause).
+const TokenSuspendedSQLForTest = tokenSuspendedSQL
+
+// APIPausedAtForTest is apiPausedAt.
+var APIPausedAtForTest = apiPausedAt

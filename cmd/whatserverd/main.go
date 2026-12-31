@@ -30,6 +30,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 
+	"whatserver2/internal/access"
 	"whatserver2/internal/aiapi"
 	"whatserver2/internal/authapi"
 	"whatserver2/internal/blob"
@@ -97,6 +98,7 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
        whatserverd contract check [--other|--only-current|--only-other] | status [--check] |
                    diff [--tenant T] | mode off|observe |
                    mode enforce -digest HEX -by NAME | settings off|read|on|status |
+                   tokens on|off|status |
                    entitlements off|observe|usage|hold|release|status |
                    trial-key init|check --probe|suspend|resume | cloud on|off|status |
                    assistants on|off|status |
@@ -111,6 +113,8 @@ const commandList = `usage: whatserverd [serve [-maintenance [-allow NAME]...]]
                    closings approve S [-numbers N -by NAME [-now]] |
                    closings cancel S -by NAME [-partly] | closings restart S -by NAME |
                    snapshot WORKSPACE | recovery-notice on|off [-all]|status|closed -sub S
+       whatserverd tokens suspend [-note N] SELECTOR|TOKEN|- | suspend -replay F |
+                   lift SELECTOR|TOKEN|- | list | retire-keys -dry-run|-apply -confirm N
        whatserverd contract-secret seal | promote | unpromote | drop | reset | capabilities ...
 `
 
@@ -183,6 +187,8 @@ func runCommand(args []string, serve func(serveOptions) error) error {
 		return deletionsCommand(rest, os.Stdout)
 	case "contract":
 		return contractCommand(rest, os.Stdout)
+	case "tokens":
+		return tokensCommand(rest, os.Stdin, os.Stdout)
 	case "contract-secret":
 		return contractSecret(rest, defaultSecretCommand())
 	case "reader-alert-test":
@@ -288,6 +294,11 @@ type app struct {
 	// the one process of the database that holds the contract's lock; nil
 	// unless a transport is configured, and in a maintenance start.
 	leader *membership.Leader
+	// checker authenticates and authorizes every request of REST, media,
+	// upload and the socket, platform tokens included: their switches,
+	// failure limits, usage counters and NOTIFY watch are its own
+	// (newChecker).
+	checker *access.Checker
 	// maintenance is a maintenance start's limits (serve -maintenance),
 	// nil on a normal start and in every other command.
 	maintenance *maintenance
@@ -386,8 +397,9 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 	// The contract's part in signing in and its freshness hook, in every
 	// configuration: the socket's acts ask it from the first frame
 	// (startContract gives it its transport).
-	a.members = &membership.Members{Contract: store.NewContract(pools.API), Log: lg, Trial: trialKeyConfig(cfg.Contract),
-		NoApply: maint != nil, Ledger: a.exportLedger}
+	a.members = &membership.Members{Contract: store.NewContract(pools.API), Tokens: store.NewTokens(pools.API), Log: lg,
+		Trial: trialKeyConfig(cfg.Contract), NoApply: maint != nil, Ledger: a.exportLedger}
+	a.checker = a.newChecker()
 	if cfg.Deletion.Ledger != "" {
 		a.ledger = &ledger.File{Path: cfg.Deletion.Ledger}
 	}
@@ -653,7 +665,7 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 		Groups:   a.groups,
 		Registry: registry, Bus: a.bus, Router: router, Metrics: a.metrics,
 		Blob: a.blob, Pool: pools.API,
-		Limits: a.limits, Log: lg,
+		Limits: a.limits, Log: lg, Access: a.checker,
 		// Wired whether or not the connector is mounted: a key a
 		// connection held never sends or manages here, and a draft is
 		// confirmed only while the switches allow it.
@@ -664,6 +676,9 @@ func setupOpts(ctx context.Context, withWA, migrations bool, maint *maintenance)
 		// Every act README 7.1 gates asks the contract's freshness first;
 		// below enforce the verdicts are only logged.
 		Membership: a.members,
+		// The grant page asks the platform for a token's record by a
+		// signed GET when its last one is over a minute old.
+		TokenRecords: a.members,
 		// A pairing's item.linked, placed_at and link check, and a move's
 		// check (E0 slice 19).
 		Links: a.members,
@@ -735,6 +750,9 @@ func runServe(ctx context.Context, hup <-chan os.Signal, opts serveOptions, list
 	// while the file cannot be written, and a refusal would crash-loop the
 	// unit and stop every workspace's sync over a file only a restore reads.
 	checkDeletionLedger(a.cfg, a.ledger, a.log)
+	// The stop record's likewise: a stop is made whether or not its line
+	// can be written, and the command says when it cannot.
+	checkTokenStopRecord(a.cfg, a.log)
 	a.startContract(ctx, hup)
 	a.log.Info("starting", "config", a.cfg.String())
 	a.logMaintenance()
@@ -883,6 +901,12 @@ func runServe(ctx context.Context, hup <-chan os.Signal, opts serveOptions, list
 	}()
 	wg.Wait()
 
+	// What the token counters hold goes before the process does.
+	flushCtx, flushCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	if err := a.checkerUse().Flush(flushCtx); err != nil {
+		a.log.Warn("could not add the last token usage counts", "error", err)
+	}
+	flushCancel()
 	if shutdownErr != nil {
 		a.log.Error("graceful shutdown timed out", "error", shutdownErr)
 		return shutdownErr
@@ -925,6 +949,11 @@ func (a *app) begin(ctx context.Context) error {
 	// A deletion in any process tells this one at its commit, so it lets go
 	// of the number before the next tick.
 	a.spawn(ctx, "excluded listener", a.listenExcluded)
+	// A token's narrowing in any process wakes this one's token sockets and
+	// streams at its commit; their one-second checks are the bound.
+	a.spawn(ctx, "token listener", a.listenTokens)
+	// The token usage counts go to the database every ten seconds.
+	a.spawn(ctx, "token use", a.checkerUse().Run)
 	// So do a reset and a new archive key, so ingest seals to the number's
 	// key as it is now, with no restart (DS49).
 	a.spawn(ctx, "archive key listener", a.listenArchiveKeys)
@@ -1097,6 +1126,27 @@ func (a *app) advertisedMCP() mcpEndpoints {
 	return advertisedMCP(a.cfg.MCP)
 }
 
+// newChecker is the one checker of every transport. Platform tokens read
+// the workspaces' own text and attachments switches in SQL, beneath the
+// operator's default and deny list, whether or not the connector is on:
+// nothing is loaded for them, so nothing can fail to load. A maintenance
+// start's takes a person's session only: with no Keys and no Tokens it
+// refuses every key and token, and with no Use it writes no usage row.
+func (a *app) newChecker() *access.Checker {
+	if a.maintenance != nil {
+		return &access.Checker{Users: a.users, Log: a.log}
+	}
+	tokens := store.NewTokens(a.pools.API)
+	return &access.Checker{
+		Keys: a.apiKeys, Users: a.users, Tokens: tokens,
+		Switches: store.TokenSwitches{Default: a.cfg.MCP.WorkspaceDefault, Deny: a.cfg.MCP.DenyTenants},
+		Use:      &access.TokenUse{Store: tokens, Log: a.log},
+		Limits:   access.NewTokenLimits(a.cfg.TrustedProxies, a.log),
+		Watch:    access.NewTokenWatch(),
+		Log:      a.log,
+	}
+}
+
 // routeKeys is the API keys the HTTP routes accept: none in a maintenance
 // start, whose REST and attachment routes take a person's session only.
 func (a *app) routeKeys() *store.APIKeys {
@@ -1149,8 +1199,13 @@ func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
 	mcpServers := a.advertisedMCP()
 	platform := a.platform.Discovery(a.cfg.Platform.LocalLogin)
-	mux.HandleFunc("GET /v1/discovery", discoveryIn(mcpServers, platform, a.maintenance != nil))
-	mux.HandleFunc("GET /.well-known/wappie", discoveryIn(mcpServers, platform, a.maintenance != nil))
+	// A maintenance start takes no token, so it advertises none.
+	var tokens *platformTokens
+	if a.apiKeys != nil && a.maintenance == nil {
+		tokens = &platformTokens{read: a.apiKeys.KeysNarrowed, log: a.log}
+	}
+	mux.HandleFunc("GET /v1/discovery", discoveryIn(mcpServers, platform, tokens, a.maintenance != nil))
+	mux.HandleFunc("GET /.well-known/wappie", discoveryIn(mcpServers, platform, tokens, a.maintenance != nil))
 	if a.cfg.MetricsAddr == "" {
 		a.probes(mux)
 	}
@@ -1160,7 +1215,7 @@ func (a *app) routes() http.Handler {
 	a.authHandler().Mount(mux)
 	(&restapi.Handler{
 		APIKeys: a.routeKeys(), Users: a.users, Keys: a.keys, Devices: a.devices,
-		Messages: a.messages, Contacts: a.contacts, Receipts: a.receipts, Log: a.log,
+		Messages: a.messages, Contacts: a.contacts, Receipts: a.receipts, Log: a.log, Access: a.checker,
 		Running: func(deviceID string) bool {
 			device, ok := a.registry.Get(deviceID)
 			return ok && device.Client().IsConnected()
@@ -1280,11 +1335,11 @@ func (a *app) routes() http.Handler {
 	mediaGate := mcpauth.MediaGate(store.NewMCPConnections(a.pools.API), a.switches.Media, a.switches.AI)
 	mux.Handle("GET /v1/media/{uid}", &media.Handler{
 		Keys: a.routeKeys(), Sessions: store.NewUsers(a.pools.API),
-		Media: a.media, Blob: a.blob, Gate: mediaGate, Log: a.log,
+		Media: a.media, Blob: a.blob, Gate: mediaGate, Access: a.checker, Log: a.log,
 	})
 	mux.Handle("HEAD /v1/media/{uid}", &media.Handler{
 		Keys: a.routeKeys(), Sessions: store.NewUsers(a.pools.API),
-		Media: a.media, Blob: a.blob, Gate: mediaGate, Log: a.log,
+		Media: a.media, Blob: a.blob, Gate: mediaGate, Access: a.checker, Log: a.log,
 	})
 
 	// Sending an attachment is two steps: the bytes come here, and the message
@@ -1304,6 +1359,7 @@ func (a *app) routes() http.Handler {
 			return dev.Client(), nil
 		},
 		MaxBytes: a.cfg.Storage.MaxMediaBytes,
+		Access:   a.checker,
 		Log:      a.log,
 	})
 
@@ -1389,6 +1445,32 @@ func listTenants() error {
 	return w.Flush()
 }
 
+// errCLIKeysNarrowed is the command line's refusal of a general key while
+// keys are narrowed (step 7's plan, 7.3).
+var errCLIKeysNarrowed = errors.New("this installation takes The Happie Co's API tokens (tokens on, or Wappie's own keys " +
+	"were retired): make a token in the platform's console. An installation that leaves the platform for good runs " +
+	"0061's down-step first")
+
+// cliKeysGate refuses key and bootstrap while keys are narrowed: the
+// token mode on, or the keys retired (store.KeyGate). -self-hosted says
+// the operator means an installation off the platform, and is refused
+// unless it is one: the contract off, tokens off, and no retirement. It
+// never lets a key through that the narrowing refuses.
+func cliKeysGate(ctx context.Context, keys *store.APIKeys, selfHosted bool) error {
+	g, err := keys.Gate(ctx)
+	if err != nil {
+		return err
+	}
+	if selfHosted && !g.OffThePlatform() {
+		return fmt.Errorf("-self-hosted: this installation is connected to The Happie Co (contract mode %s, tokens %s, keys retired %t)",
+			g.Contract, g.Tokens, g.Retired)
+	}
+	if g.Narrowed() {
+		return errCLIKeysNarrowed
+	}
+	return nil
+}
+
 // issueKey issues an additional API key for an existing tenant.
 func issueKey(args []string) error {
 	fs := flag.NewFlagSet("key", flag.ContinueOnError)
@@ -1397,6 +1479,8 @@ func issueKey(args []string) error {
 	scopeArg := fs.String("scope", "full",
 		"what the key may do: read (the archive as ciphertext), send (plus outbound "+
 			"messages), full (plus pairing, stopping devices and backfill)")
+	selfHosted := fs.Bool("self-hosted", false, "refuse unless this installation is off The Happie Co's platform "+
+		"(the contract off, tokens off, keys never retired)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1426,8 +1510,14 @@ func issueKey(args []string) error {
 	if !exists {
 		return fmt.Errorf("key: no tenant %s; run \"whatserverd tenants\" to list them", *tenant)
 	}
+	if err := cliKeysGate(ctx, a.apiKeys, *selfHosted); err != nil {
+		return fmt.Errorf("key: %w", err)
+	}
 
-	key, err := a.apiKeys.IssueScoped(ctx, *tenant, *name, scope, nil)
+	key, err := a.apiKeys.IssueAsked(ctx, *tenant, *name, scope, nil, nil, nil, nil)
+	if errors.Is(err, store.ErrTokensAreThePlatforms) {
+		return fmt.Errorf("key: %w", errCLIKeysNarrowed)
+	}
 	if err != nil {
 		return fmt.Errorf("key: %w", err)
 	}
@@ -1442,6 +1532,8 @@ func bootstrap(args []string) error {
 	name := fs.String("tenant", "", "tenant name (required)")
 	keyName := fs.String("key-name", "bootstrap", "label for the issued API key")
 	force := fs.Bool("force", false, "create the tenant even if one with this name exists")
+	selfHosted := fs.Bool("self-hosted", false, "refuse unless this installation is off The Happie Co's platform "+
+		"(the contract off, tokens off, keys never retired)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1458,7 +1550,6 @@ func bootstrap(args []string) error {
 		return err
 	}
 	defer closeAll()
-
 	// At enforce workspaces come from the platform. There is no row to lock:
 	// a tenant made as the contract switches is one no document names, which
 	// "whatserverd tenants" shows.
@@ -1468,6 +1559,10 @@ func bootstrap(args []string) error {
 	}
 	if contract.Enforcing() {
 		return errors.New("bootstrap: workspaces come from The Happie Co while the contract is at enforce; create it there")
+	}
+	// Before the tenant: a refused bootstrap leaves nothing behind.
+	if err := cliKeysGate(ctx, a.apiKeys, *selfHosted); err != nil {
+		return fmt.Errorf("bootstrap: %w", err)
 	}
 
 	// Names are not unique — two real companies may share one — but creating a
@@ -1487,14 +1582,9 @@ func bootstrap(args []string) error {
 			"Pass -force to create a second tenant with the same name anyway", *name)
 	}
 
-	var tenantID string
-	if err := a.pools.API.QueryRow(ctx,
-		`INSERT INTO tenants (name) VALUES ($1) RETURNING id::text`, *name).Scan(&tenantID); err != nil {
-		return fmt.Errorf("bootstrap: create tenant: %w", err)
-	}
-	key, err := a.apiKeys.Issue(ctx, tenantID, *keyName)
+	tenantID, key, err := bootstrapTenant(ctx, a, *name, *keyName)
 	if err != nil {
-		return fmt.Errorf("bootstrap: issue api key: %w", err)
+		return fmt.Errorf("bootstrap: %w", err)
 	}
 
 	// To stdout, not the logger: this is output, and it is the only time the
@@ -1502,6 +1592,28 @@ func bootstrap(args []string) error {
 	fmt.Printf("tenant   %s  (%s)\napi key  %s\n\nThis key is shown once and cannot be recovered. Store it now.\n",
 		tenantID, *name, key)
 	return nil
+}
+
+// bootstrapTenant creates a tenant named name and issues its first key,
+// keyName, full scope. Keys narrowed after cliKeysGate (tokens turned on
+// in between) refuse the key: the tenant, which has nothing in it yet,
+// goes, so a refused bootstrap leaves nothing behind.
+func bootstrapTenant(ctx context.Context, a *app, name, keyName string) (tenantID, key string, err error) {
+	if err := a.pools.API.QueryRow(ctx,
+		`INSERT INTO tenants (name) VALUES ($1) RETURNING id::text`, name).Scan(&tenantID); err != nil {
+		return "", "", fmt.Errorf("create tenant: %w", err)
+	}
+	key, err = a.apiKeys.IssueAsked(ctx, tenantID, keyName, store.ScopeFull, nil, nil, nil, nil)
+	if errors.Is(err, store.ErrTokensAreThePlatforms) {
+		if _, derr := a.pools.API.Exec(ctx, `DELETE FROM tenants WHERE id = $1`, tenantID); derr != nil {
+			return "", "", fmt.Errorf("%w; the tenant %s it made could not be removed: %w", errCLIKeysNarrowed, tenantID, derr)
+		}
+		return "", "", errCLIKeysNarrowed
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("issue api key: %w", err)
+	}
+	return tenantID, key, nil
 }
 
 // listTenantIDs returns every tenant, for commands that are given an identifier

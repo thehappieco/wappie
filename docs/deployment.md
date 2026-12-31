@@ -244,6 +244,12 @@ latest version. Store v16 (whatsmeow `f9f3b1a41006`) adds
 `whatsmeow_chat_settings.wasa_root_secret_id` with compat 8, so the previous
 build (store v15) opens it and ignores the column.
 
+Migration 0061 (the platform's tokens) is applied with `wappie-api` and
+`wappie-billing` both stopped, as 0057 was: it alters `users` and `devices`,
+and a request of the billing service that holds one while it asks for the
+other would deadlock with it, which fails the server's start or the request.
+Start the billing service again once the new server is up.
+
 ### Number offline alerts
 
 On 2026-12-07 at 23:23Z the owner's number went offline (WhatsApp answered
@@ -560,7 +566,7 @@ policy and is not charged Wappie storage. See [storage](storage.md).
 Retain a matching previous private artifact and database/object backups before
 rollout. Database migrations are forward-only, except for the documented
 down-steps, such as the [remote MCP one](#remote-mcp-connector),
-[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056), [0057's](#rolling-back-below-0057), [0058's](#rolling-back-below-0058), [0059's](#rolling-back-below-0059) and [0060's](#rolling-back-below-0060); verify old binary compatibility
+[0050's](#rolling-back-below-0050), [0051's](#rolling-back-below-0051), [0052's](#rolling-back-below-0052), [0053's](#rolling-back-below-0053), [0054's](#rolling-back-below-0054), [0055's](#rolling-back-below-0055), [0056's](#rolling-back-below-0056), [0057's](#rolling-back-below-0057), [0058's](#rolling-back-below-0058), [0059's](#rolling-back-below-0059), [0060's](#rolling-back-below-0060) and [0061's](#rolling-back-below-0061); verify old binary compatibility
 before reverting an executable. Do not restore an older archive over newer
 messages. Restore backups into separate storage when testing rollback. Never
 run two runtimes against the same WhatsApp session. No archive migration or
@@ -573,6 +579,32 @@ workspace keeps of a person who left it, 13 months after they last left
 ([a former member's address](accounts-workspaces.md#a-former-members-address)).
 There is nothing to configure. A pass that deletes any logs INFO "former
 members' addresses deleted" with the workspace and how many, never whose.
+
+## Ended API keys
+
+The hourly pass of every server process deletes an API key 13 months after
+its end: its revocation or its expiry, whichever came first. It does so on
+every installation, whatever the token mode, once Wappie's clock and the
+database's both say the 13 months have passed. The key's MCP connection goes
+with it, with the connection's chats, send ledger, usage counts and notices.
+An AI integration's results stay, and no longer name it. A key whose
+connection has not ended (its status live and its expiry ahead) is kept,
+and the pass logs the WARN "ended api keys kept: their connection has not
+ended" with a count; a key and its connection end together, so look into
+it. A connection past its expiry has ended, whatever its status says: where
+MCP is off, no pass marks it expired. The INFO line "api keys deleted"
+gives counts by origin, never a prefix.
+
+A key also stays while Wappie needs it to find a service account that waits to
+be removed: an old local MCP token's standing account, until a person holds
+the key of its numbers, or an account that is no member any more and still
+holds a number's key that no person has. Such a key serves nothing and is in
+no count. Give a person the number's key: the next pass removes the account
+(or its key of the number), and then the ended key.
+
+A restore of the database brings back the keys deleted since its snapshot,
+and the next pass deletes them again. Rolling back below 0061 leaves them
+deleted.
 
 ## Deleted numbers and the deletion ledger
 
@@ -961,6 +993,8 @@ A snapshot taken while a number was deleted keeps its `purge_after`, or gets
 the later one above from the replay, and the janitor purges it then. If the
 host is lost, what was done after the last off-host copy of the ledger is lost
 with everything else made after it. A deletion: its owner has to delete again.
+A token stop or lift made after the newest off-host copy of the stop record:
+it has to be made again ([Restoring with the contract](#restoring-with-the-contract)).
 A recovery: the number is deleted again, and purged on its date, 7 days
 from the replay at the earliest. So tell every owner to look through their
 deleted numbers within those 7 days, and to recover each one they want: neither
@@ -974,12 +1008,14 @@ A binary older than 0050 refuses a database at version 50, so its
 down-step comes first. No number may be left deleted through it: an older
 binary would show and sync it as live. And an older binary lets
 administrators delete a number at once, with no recovery. On a database at
-version 51 (the [contract's](#the-contract)), run `whatserverd contract mode
-off` before step 2, and 0051's down-step
-([Rolling back below 0051](#rolling-back-below-0051), its step 3) between
-steps 3 and 4: 0050's guard refuses while 51 is applied, and this release's
-commands refuse a database at 50, so the ledger's export comes first. In
-this order:
+version 51 or later (the [contract's](#the-contract)), run `whatserverd
+contract mode off` before step 2 (it turns the settings and token parts off
+with it), and the down-steps of 0061 to 0051, those applied, the newest
+first ([Rolling back below 0061](#rolling-back-below-0061), its step 3, and
+so on down to [0051's](#rolling-back-below-0051)) between steps 3 and 4:
+0050's guard refuses while 51 is applied, and this release's commands
+refuse a database at any other version than theirs, so the ledger's export
+comes first. In this order:
 
 1. `whatserverd devices list-deleted`. An owner recovers each deleted
    number in the console, or, with the owner's agreement,
@@ -1238,6 +1274,13 @@ says each one's rules):
   rebuild of the host's configuration must keep it, or a restore could
   bring an exposed key back.
 
+With `WS_CONTRACT_SOCKET` or `WS_CONTRACT_ADDR` set, platform tokens can
+reach the server, and each reads its workspace's switches. So the server
+then checks `WS_MCP_WORKSPACE_DEFAULT` and `WS_MCP_DENY_TENANTS`
+([MCP setup](mcp.md)) at start with MCP off too, and a value that does not
+parse stops it. An older binary skipped both with MCP off: check them
+before upgrading a server with the contract configured.
+
 The secret's value is never in `runtime.env`, a backup or an argument: it
 reaches the host only through a pipe from the platform's `platform-cli
 export-contract-secret wappie` into `whatserverd contract-secret seal`, at
@@ -1259,10 +1302,113 @@ release, which a rollback of the release keeps):
 - no `Requires=` or `Wants=` on the platform's units: without the platform
   Wappie is fail-static.
 
-Each start logs, after the deletion ledger's line and before "starting",
-the contract's line, which a deploy checks:
+Each start logs, after the deletion ledger's and the stop record's lines
+and before "starting", the contract's line, which a deploy checks:
 `contract: mode=off transport=none secret=missing` (the mode, `socket`,
 `tcp` or `none`, and `loaded`, `pending` or `missing`).
+
+**The stop record.** `WS_TOKEN_STOP_RECORD`, by default
+`/var/lib/wappie/token-stops.jsonl`, beside the deletion ledger: the
+operator's token stops and lifts (`tokens suspend` and `tokens lift`,
+below), outside the database, which `tokens suspend -replay` applies again
+after a restore of Wappie's database. Unset or empty, as for the ledger,
+is the default; a value of spaces alone (quoted, in an env file) means
+none. Put it on a persistent path that is in the host's backups and
+off-host copies, with the database's. A backup must copy it by its name,
+as it copies the deletion ledger. It goes off host with every off-host
+copy of the database, and at least daily, as the ledger does. Keep it
+writable by the server's user alone, and delete its copies before they
+are 90 days old, as the backups'. In `deploy/compose.yaml` it is on the
+`deletion-ledger` volume, with the ledger. Change or blank
+`WS_TOKEN_STOP_RECORD` and nothing trims the old file any more: move it
+to the new path with the servers stopped, before the change; otherwise
+trim it by hand (drop each line whose `at` is over 365 days old) or
+delete it once no restore will replay it. One JSON line per stop or lift:
+`{selector, at, lift}`, `lift` present only when true, `at` in UTC to the
+microsecond, the stop's `stopped_at` or its `lifted_at` in the database.
+A line holds only the selector, the time and whether it is a lift: never
+the note, the account that ran the command, a token or anything else, nor
+Wappie's own `apply_failed` stops, which stay in the database. A stop's
+times only go forward. A stop or a lift timed at or before the stop's last
+change (two commands at once, or a clock stepped back) is made a
+microsecond after that change. One timed at or before the mark of what retention let go is
+made just after the mark ([what Wappie keeps of a
+token](contract.md#the-token-feed)). Its line carries the time it was
+made, so a replay brings the stops back as they stood. A command takes
+the file's lock before its database write and holds it to its line, so
+two at once write their lines in the order of their changes.
+The file is created with mode 0600 and replaced whole at each write: a
+temporary file beside it, with its mode and owner, synced and renamed
+over it, the directory synced, under an exclusive lock of the file, so a
+command and the server at once lose no line.
+
+- **When it is written.** By `tokens suspend` and `tokens lift`, once the
+  stop or the lift is in the database: the configured file is the only
+  one they write. A command waits 5 seconds at most for the file's lock,
+  then makes the stop in the database all the same and says the record
+  lacks it, as below. A lift of a stop lifted already changes nothing and
+  writes nothing ("the operator's stop was lifted already; nothing changed
+  or recorded"): its line would carry that lift's time, and go sooner than
+  365 days after it was written. Record a lift whose write failed with
+  `tokens suspend` and then `tokens lift` of the selector, two new lines;
+  without them a restore brings the stop back, the safe side. A lift with
+  no operator's stop to lift writes nothing. With `WS_TOKEN_STOP_RECORD`
+  blank the command still makes the stop and says "no stop record
+  (WS_TOKEN_STOP_RECORD is empty), so a restore of Wappie's database would
+  lose it"; one that cannot write the file says the stop is in the
+  database but not in the record, and exits with status 1. A lift that
+  cannot write it says "the lift is in the database but not in the
+  record", names the `tokens suspend` and `tokens lift` that record it,
+  and exits with status 1. One whose write failed after it replaced the
+  file (at the sync of its directory) says "the stop is recorded in" or
+  "the lift is recorded in" the file, "but a crash of the host could lose
+  its line", names the same commands, and exits with status 1. Record a
+  stop the file lacks by running `tokens suspend` again with the same
+  `-note` (and one it may lose, the same way), as the message says: a re-stop
+  replaces the note, and its line carries the re-stop's time, which the
+  database then holds. Only two things hold the file's lock:
+  another `tokens suspend` or `tokens lift`, from before its database
+  write to its line (that write may wait on the database behind a
+  server's hourly retention), and a server's hourly trim, for
+  milliseconds. `-replay`, the start's check and a backup's copy take
+  none.
+- **When it is trimmed.** A line goes 365 days after its time, which is
+  when it was written, whatever became of its stop, in the hourly pass
+  (after its retention) and at each write. Decision 0056 sets this, and
+  requires it never to be less than the reach of the backups Wappie may
+  restore (the pilot's snapshots: 90 days). The pass logs INFO "token
+  stop record trimmed" with how many lines, never which. A trim that
+  fails logs ERROR "token stop record trim failed" with the path and the
+  error, and changes nothing; the next pass trims again. A trim never
+  creates the file.
+- **A line that is no stop's record** (a hand edit, a damaged disk, a
+  torn last line), blank or not, goes with the nearest stop's line before
+  it, at that line's 365 days. Lines are only added at the end, so it
+  goes at most 365 days after it was written. One with no stop's line
+  before it goes at the next trim. The trim's INFO counts those it
+  dropped (`unreadable`). Until then it is kept as it is, and every pass
+  logs ERROR "token stop record has unreadable lines" with the path and
+  how many, never what they say: `tokens suspend -replay` refuses a
+  record that holds one, so mend or remove it before a restore needs the
+  file. Such a line may have been a stop's line before it was damaged,
+  and once it goes a restore would lose that stop. A pass that drops one
+  logs WARN "token stop record dropped unreadable lines" with the path
+  and how many, never what they said; a `tokens suspend` or `tokens lift`
+  whose write dropped one says "dropped N unreadable lines; run tokens
+  list and suspend again any open stop they may have recorded". Then run
+  `tokens list`, and for each open operator's stop run `tokens suspend`
+  again with the same `-note`: its new line carries the re-stop's time.
+- **At start.** In prod, serve checks the file right after the deletion
+  ledger: it logs INFO "token stop record writable" with the path,
+  creating the file when it is missing (and a temporary file beside it,
+  which it removes, as every write needs), or ERROR "token stop record not
+  writable" with the path and the error (`WS_TOKEN_STOP_RECORD is empty`
+  when it is), and starts anyway: a stop is made in the database whether
+  or not its line can be written, and only a restore reads the file.
+- **The hosted unit** and the commands write it as the same user: the
+  commands run as `wappie` with `runtime.env` (below), and
+  `/var/lib/wappie` is the unit's `StateDirectory`, writable under
+  `ProtectSystem=strict`.
 
 ### Contract commands
 
@@ -1274,6 +1420,12 @@ whatserverd contract mode off|observe
 whatserverd contract mode enforce -digest HEX -by NAME
 whatserverd contract settings off|read [--platform-told]
 whatserverd contract settings status [--check]
+whatserverd contract tokens on|off|status
+whatserverd tokens suspend [-note N] SELECTOR|TOKEN|-
+whatserverd tokens suspend -replay F
+whatserverd tokens lift SELECTOR|TOKEN|-
+whatserverd tokens list
+whatserverd tokens retire-keys -dry-run|-apply -confirm N
 whatserverd contract apply -dry-run [-sub S]
 whatserverd contract ask [-wait 2m]
 whatserverd contract holds [-all] [-sub S]
@@ -1284,8 +1436,8 @@ whatserverd contract snapshot WORKSPACE
 
 Run them as the server's user, with the socket's group and its
 configuration, and from the server's own working directory, as the
-deletion commands above: `status`, `diff`, `mode` and `settings` read the
-`.env` of their working directory (a root-only one stops them before they do
+deletion commands above: `status`, `diff`, `mode`, `settings` and `tokens`
+read the `.env` of their working directory (a root-only one stops them before they do
 anything) and the database, which they never migrate, refusing a schema
 that is not exactly this binary's. `check` reads neither a `.env` nor the
 database, only its environment and the secret's files. For example:
@@ -1311,7 +1463,8 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
 - `contract mode observe` turns the contract on, and refuses (exit 3,
   "contract mode observe: not ready: …", nothing changed) until the
   running server has a transport and a loaded secret; `contract mode off`
-  stops it at once ([the mode](contract.md#the-mode)).
+  stops it at once, and the settings mode and the token mode with it
+  ([the mode](contract.md#the-mode)).
 - `contract mode enforce` makes the documents binding, by the digest of the
   dry run that was read, and `contract mode observe` is its way back, which
   needs only the database ([below](#turning-enforce-on-and-the-way-back)).
@@ -1324,6 +1477,25 @@ sudo systemd-run --uid=wappie --gid=wappie --pipe --wait --collect \
   prints the mode, the feed, the ledger and each section; its `--check`
   findings are `contract status --check`'s too
   ([the settings mode](contract.md#the-settings-mode)).
+- `contract tokens on` turns the contract's token part on, and refuses
+  (exit 3, "contract tokens on: not ready: …", nothing changed) until the
+  contract is on, the running server has a transport and a loaded secret,
+  and the platform's token feed answers with the stored generation;
+  `contract tokens off` refuses every token at once
+  ([the token feed](contract.md#the-token-feed)). After a retirement of
+  Wappie's keys, it leaves programs with no credential: the retired keys
+  stay revoked, and keys stay narrowed while the retirement's row exists
+  ([retiring Wappie's keys](#retiring-wappies-keys)).
+- `tokens suspend` stops a token here by its selector, with the platform
+  down too, until `tokens lift`; each appends to the stop record (above),
+  so `tokens suspend -replay /var/lib/wappie/token-stops.jsonl`, before
+  the server starts, brings back the stops made since the snapshot after
+  a restore of Wappie's database ([what Wappie keeps of a
+  token](contract.md#the-token-feed)). It leaves the lines the restored
+  database holds already, and those of stops retention let go before the
+  snapshot. `-note` is kept in Wappie's database only.
+- `tokens retire-keys` revokes Wappie's own general keys once tokens are
+  on ([retiring Wappie's keys](#retiring-wappies-keys)).
 - `contract apply -dry-run` prints what enforce would do to every person
   and workspace, and writes nothing ([the dry run](contract.md#the-dry-run-contract-apply));
   `contract ask` has the running server ask the platform about everyone
@@ -1409,20 +1581,159 @@ member remove`. What enforce did stays: `whatserverd contract holds` lists
 the held removals, and `holds lift`, `account lift` and `team lift` undo what
 was wrong ([by hand](contract.md#by-hand)).
 
+### Retiring Wappie's keys
+
+Once tokens are on, the platform's tokens replace Wappie's own general
+keys. `whatserverd tokens retire-keys` revokes those keys and removes the
+standing service accounts they acted as
+([Wappie's own keys under tokens](contract.md#wappies-own-keys-under-tokens)).
+It is an operator's command, never a migration, since a self-hosted
+installation runs the same migrations. It refuses unless the contract is
+on and tokens are on, and writes nothing then.
+
+1. **A fresh backup**, which holds the stop record. There is no other way
+   back: the keys stay revoked through every down-step. A restore of an
+   older snapshot brings the keys back live, so run the retirement again
+   then ([restoring with the contract](#restoring-with-the-contract),
+   step 7).
+2. **The programs that use the keys.** Each one has a platform token, with
+   its grants sealed on the grant page, or the owner accepts that it
+   stops working. After the apply, `contract tokens off` leaves programs
+   with no credential at all: the retired keys stay revoked, and
+   `whatserverd key` and `bootstrap` keep refusing while the retirement's
+   row exists. Only `contract tokens on` again, or 0061's down-step, gives
+   them one back.
+3. **The dry run.** `whatserverd tokens retire-keys -dry-run`, as the
+   server's user, in the `systemd-run` form above. It writes nothing. It
+   prints every live key by its name, with its numbers, who made it and its
+   last use, and every standing service account. Each row that stays out
+   says why ([what stays out](contract.md#wappies-own-keys-under-tokens)).
+   - The output goes to the owner only, through the platform in chat
+     (the platform's W46, Q4). Never write it to a file, a log or a
+     ticket, on either side. Do not redirect it or pipe it through
+     `tee`. `systemd-run --pipe` hands it to the terminal, not the
+     journal. Do not keep it after the apply.
+   - The command itself writes no file, and logs nothing in the dry run.
+4. **The owner's yes**, to the per-key list and the services to remove.
+5. **The apply**, while the contract's feeds are quiet:
+   `whatserverd tokens retire-keys -apply -confirm N`, with `N` the dry
+   run's count of keys to revoke. A different count refuses, and nothing
+   is written. Then the list has changed: run the dry run again, and get
+   the owner's yes to the new list, through the platform, before the
+   next apply.
+   - It is one transaction (the platform's W46, Q3). It holds the
+     contract's and the token mode's rows, and every workspace's row,
+     until it commits. While it runs, nothing of the contract commits:
+     no token page, so no revocation, narrowing or stop from the platform
+     applies, and no account feed page, so no disable, recovery or belt
+     change applies either. `contract mode` and `contract tokens` wait
+     for it, and a capture waits too. On the pilot it takes under a
+     second. `contract status` shows each feed's last page: run the apply
+     when they are caught up.
+   - It prints the same per-key list as the dry run, with `revoked` and
+     `kept`. Treat it as the dry run's: to the terminal only.
+   - Its INFO line "api keys retired" holds counts, key prefixes and
+     service names only, never a key's name or creator. A command writes
+     its log to its standard output, so under `systemd-run --pipe` the
+     line is printed with the apply's list, and is not kept either. Check
+     the run by `key_retirements`' counts (`revoked`, `services_removed`,
+     `services_kept`) or the printed summary, never by the journal.
+6. **The checks.** Revoked keys get 401, and their sockets close within a
+   second. MCP keys and old local MCP tokens still work.
+7. **The rows that stayed out.** A key kept as `last_reader` waits for a
+   person to have its number's key, and a read key in use for its program to
+   move to a platform token and 30 days without a use. Run the whole step
+   again then, from the dry run. One that is no assistant's can be revoked
+   by hand before (`apikeys.revoke`), by the owner's word.
+
+**Run it again after M2L.** 12b's M2L revokes old local MCP tokens and
+may keep a token's service account while a number has no other human
+holder. A later run removes that account once one exists, and so does the
+hourly pass; the revoked token stays as long as its account does (ended API
+keys, above). Run `retire-keys` again after M2L ships all the same (the
+platform's W46, Q5).
+A run that revokes nothing writes its row all the same.
+
+**What it keeps** (`key_retirements`, one row per apply): when it ran,
+the process's OS user (`wappie` in the `systemd-run` form above, never
+the person), its counts, and a report. The report names each
+key it revoked by workspace, prefix, name, class, its creator's
+platform sub or email address, and the service it acted as. Those
+entries go 13 months after the run, with the ended keys themselves. The
+counts, the OS user, and each service account it kept (by user id, so a
+later run finds it) stay. A person whose closed account is forgotten goes
+from the entries at once: the keys they made name no creator, and the rows of
+their personal workspace go. A restore brings the entries back until the
+next hourly pass. 0061's down-step drops the table. The site's privacy
+text must list this beside the ended keys before the first apply.
+
+**`-self-hosted`** on `whatserverd key` and `bootstrap` asserts that the
+installation is off the platform: the contract off, tokens off, and no
+retirement. It refuses otherwise, and never lets a key through that the
+narrowing refuses (the platform's W46, Q2). A self-hosted installation
+never turns tokens on, so its keys are never narrowed.
+
 ### Restoring with the contract
 
 A restore of Wappie's database brings back the contract's state as it was
-in the snapshot. After step 4 of [Restoring a backup](#restoring-a-backup),
-run `whatserverd contract status --check`:
+in the snapshot, and the token stops as they stood then. Restore the stop
+record as the ledger is restored (step 2 of [Restoring a
+backup](#restoring-a-backup)): never overwrite a record that survived on the host; use it, else the
+newest off-host copy, put back in `/var/lib/wappie` owned by the server's
+user, mode 0600 (a record root owns fails every later write, the hourly
+trims too). The commands below refuse a schema that is not exactly this
+binary's, so they come after step 3's migration. As the server's user, in
+this order:
 
-- `contract never observed but a secret is installed`: the snapshot is from
-  before the first observe, so the mode is `off` with homes of Wappie's
-  choosing. Run `whatserverd contract mode observe` again if the contract was
-  observing.
-- Otherwise the mode is the snapshot's. The follower reads the feed again
-  from the snapshot's cursor and keeps only newer documents; events the
-  snapshot had not delivered yet are sent again, and the platform answers
-  `duplicate` for those it holds (within its 30 days).
+1. the ledger's replay (step 4);
+2. `whatserverd contract tokens off`, so no token is accepted before the
+   stops stand again;
+3. `whatserverd tokens suspend -replay /var/lib/wappie/token-stops.jsonl`.
+   It says how many stops and lifts it applied, and how many lines it
+   left: those no later than what the database holds or with nothing to
+   lift, those no later than the last stop retention let go (the database
+   holds them already, or retention let their stops go before the
+   snapshot), and those over 365 days old;
+4. start the server (step 5);
+5. `whatserverd contract status --check`:
+   - `contract never observed but a secret is installed`: the snapshot is
+     from before the first observe, so the mode is `off` with homes of
+     Wappie's choosing. Run `whatserverd contract mode observe` again if
+     the contract was observing.
+   - Otherwise the mode is the snapshot's. The follower reads the feed
+     again from the snapshot's cursor and keeps only newer documents;
+     events the snapshot had not delivered yet are sent again, and the
+     platform answers `duplicate` for those it holds (within its 30 days).
+6. `whatserverd contract tokens on`, last, if tokens were on before the
+   restore. It refuses (exit 3, "contract tokens on: not ready: the
+   contract is off: turn it to observe first") while the contract is off,
+   and (exit 3, "… Wappie holds no generation of the platform's yet: wait
+   for the feed's first page") until the feed's first page is stored after
+   an observe; run it again then.
+7. If the snapshot is older than a retirement of Wappie's keys, run the
+   retirement again ([retiring Wappie's keys](#retiring-wappies-keys)),
+   once step 6 has turned tokens on. The snapshot holds the retired `rest`
+   and `cli` keys live, and the service accounts the apply removed, and
+   it has no `key_retirements` row. Those keys work again until then,
+   tokens on or not, and nobody is told. Run `tokens retire-keys
+   -dry-run`, get the owner's yes to the list through the platform, then
+   `-apply -confirm N`.
+
+A stop the replay brings back holds only its line: the selector and its
+times, with no note, as made by `wappie`, whoever ran the replay. Of a
+selector Wappie does not hold, it goes 365 days after its time, or earlier
+at its token's `created_at` plus 365 days once Wappie learns that date
+from a record of its selector (the token feed, while tokens are on) or
+from the leader's lookup by selector (while the contract is on) ([the
+token feed](contract.md#the-token-feed)).
+
+If the host is lost, a stop or lift made after the newest off-host copy of
+the record is lost with everything else made after it, and has to be made
+again, as a deletion made after the ledger's newest off-host copy is. A
+stop here is a stopgap: once the platform answers, have the token revoked
+in the console. A platform revocation comes back through the feed after
+any restore of Wappie's database; a stop comes back only through the
+record.
 
 **The recovery notice's switch comes back as it was too** ([the
 switch](contract.md#the-recovery-notices-switch)), and the record of whose
@@ -1501,14 +1812,61 @@ schema, but its janitor knows no approval: it purges a number on its date, at
 2. In an emergency set `WS_DELETED_NUMBER_PURGE=hold` first, which stops the
    older janitor, and not its `devices purge-deleted`.
 
+### Rolling back below 0061
+
+A binary older than 0061 (the contract's token part) refuses a database at
+version 61, so its down-step comes first, before 0060's. The `contract`
+commands refuse a database that is not at their binary's version, so after
+0061's down-step none of them runs. So to go below 58 too, first clear, with
+0061 still applied, everything 0058's and 0057's down-steps refuse for
+([Rolling back below 0058](#rolling-back-below-0058)), and for a release
+older still, run now step 1 of each rollback below, down to its version. In
+this order:
+
+1. `whatserverd contract tokens off`, as the server's user from its
+   working directory (`contract mode off` turns tokens off too, and is not
+   the way back at `enforce`: a rollback to 0060 leaves the contract's mode
+   as it is).
+2. Stop `wappie-billing`, then the server, and every other process that runs
+   this release's store code against the database.
+3. The down-step in the header of `0061_contract_tokens.sql`, after
+   checking the file's sha256 against the release's (`migration61_sha256`
+   in a hosted `RELEASE.json`), as the owner of the tables, in its one
+   transaction. Its guards run first, and a refusal changes nothing: `a
+   migration after 0061 is applied; run its down-step first`, and `tokens are
+   on: run whatserverd contract tokens off first`. It says what it drops
+   (`dropping N tokens, N token identities with N grants, N local stops
+   (re-apply them after a re-upgrade), N retirement rows; N keys revoked by
+   the retirement stay revoked`). Those keys lose the reason of their
+   revocation, and the ended keys the hourly pass deleted stay deleted. It
+   comes before 0060's down-step, whose guard refuses while 61 is applied.
+   Between step 1 and this step, after a retirement, programs have no
+   credential: no token is accepted, the retired keys stay revoked, and
+   `whatserverd key` and `bootstrap` refuse while the retirement's row
+   exists. Once this step has dropped the row, they issue keys again.
+4. 0060's down-step, if the release being restored is older than 0060
+   ([Rolling back below 0060](#rolling-back-below-0060), from its step 2),
+   and so on down.
+5. Switch back to the older binaries and start them.
+
+An older binary knows nothing of the stop record (`WS_TOKEN_STOP_RECORD`),
+so nothing trims it any more. Trim it by hand, dropping each line whose
+`at` is over 365 days old, or delete it, and its copies, once no
+re-upgrade will replay it. A re-upgrade re-applies the local stops from it
+(`tokens suspend -replay`); with no mark of what retention let go, a line
+of a stop retention let go before the down-step comes back too, as the
+stop of a selector Wappie does not hold.
+
 ### Rolling back below 0060
 
 A binary older than 0060 (the pause of a recovered number that [waits for a
 place](devices.md#a-number-that-waits-for-a-place)) refuses a database at
-version 60, so its down-step comes first. This release's `contract` commands
-refuse a schema at 59. So to go below 58 too, first clear, with 0060 still
-applied, everything 0058's and 0057's down-steps refuse for ([Rolling back
-below 0058](#rolling-back-below-0058)). In this order:
+version 60, so its down-step comes first, after 0061's ([Rolling back below
+0061](#rolling-back-below-0061)) where 61 is applied. The `contract` commands
+refuse a schema at 59, and this release's one at 60. So to go below 58 too,
+first clear, with the newest migration still applied, everything 0058's and
+0057's down-steps refuse for ([Rolling back below
+0058](#rolling-back-below-0058)). In this order:
 
 1. Stop `wappie-billing`, then the server.
 2. The down-step in the header of `0060_no_place.sql`, after checking the
@@ -1531,8 +1889,8 @@ A binary older than 0059 (the end of the platform's pins and of the security
 events, 13 months on: [the tables](platform-sign-in.md#the-tables-migration-0048))
 refuses a database at version 59, so its down-step comes first. The
 `contract` commands refuse a schema below their own release's. So to go below
-58 too, first clear, before any down-step (with 0060 still applied, where it
-is), everything 0058's and 0057's down-steps refuse for ([Rolling back below
+58 too, first clear, before any down-step (with the newest migration still
+applied), everything 0058's and 0057's down-steps refuse for ([Rolling back below
 0058](#rolling-back-below-0058)). Where 60 is applied its down-step comes
 before this one ([Rolling back below 0060](#rolling-back-below-0060)). In this
 order:
@@ -1556,7 +1914,7 @@ A binary older than 0058 (the switch of the recovery's notice, and when a
 session's sign-in was verified) refuses a database at version 58, so its
 down-step comes first. The `contract` commands refuse a schema below their
 own release's, the ones that clear what stops this down-step and 0057's
-included. So do step 1 before any down-step, 0060's and 0059's included. To go
+included. So do step 1 before any down-step, 0061's, 0060's and 0059's included. To go
 below 57 too, first clear then, with the newest migration still applied,
 everything [0057's down-step refuses for](#rolling-back-below-0057): the
 contract at `observe`, no open hold (`whatserverd contract holds`), and no
@@ -1601,7 +1959,7 @@ at version 57, so its down-step comes first, after 0058's ([Rolling back
 below 0058](#rolling-back-below-0058)) where 58 is applied. 0057 changes nothing by itself:
 the mode stays what it was. In this order:
 
-1. Before the first down-step (0060's, 0059's or 0058's, the newest applied),
+1. Before the first down-step (0061's, 0060's, 0059's or 0058's, the newest applied),
    since no `contract` command works after it: take a snapshot, which is what
    keeps the records the down-step loses. If the contract is at `enforce`,
    tell the platform, then `whatserverd contract mode observe`. Clear what
@@ -1809,7 +2167,9 @@ rises if the clock moved forward.
 A binary older than 0052 (the contract's settings part) refuses a database
 at version 52, so its down-step comes first, after 0053's
 ([Rolling back below 0053](#rolling-back-below-0053)) where 53 is applied.
-In this order:
+Step 1 then runs before the first down-step, the newest migration's, while
+this release's binary still matches the database: after it, `contract
+settings` refuses. In this order:
 
 1. Tell the platform: from the first read of the command feed it watches
    Wappie's feed for good, and alerts once it goes silent. Then
@@ -1842,9 +2202,12 @@ anew.
 ### Rolling back below 0051
 
 A binary older than 0051 refuses a database at version 51, so its
-down-step comes first, after 0052's
-([Rolling back below 0052](#rolling-back-below-0052)) where 52 is applied.
-In this order:
+down-step comes first, after 0053's and 0052's
+([Rolling back below 0053](#rolling-back-below-0053),
+[Rolling back below 0052](#rolling-back-below-0052)) where they are
+applied. Step 1 then runs before the first of those down-steps, while
+this release's binary still matches the database: after it, `contract
+mode` refuses. In this order:
 
 1. `whatserverd contract mode off`, as the server's user from its working
    directory. Tell the platform, which may unmap Wappie.

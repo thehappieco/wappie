@@ -34,6 +34,14 @@ func (s *session) handleDeviceRename(ctx context.Context, f Frame) {
 		s.replyError(f.ReqID, ErrCodeInternal, "could not rename the device")
 		return
 	}
+	if s.actor().isToken() {
+		// device.info needs Read: a Manage-only token's rename answers with
+		// what it changed (F9).
+		s.replyTokenAct(ctx, TypeDeviceDetail, f.ReqID, resolved, TokenAct{Label: &req.Label}, func(ctx context.Context) {
+			s.deviceDetail(ctx, f, resolved)
+		})
+		return
+	}
 	s.handleDeviceInfo(ctx, f)
 }
 
@@ -49,9 +57,19 @@ func (s *session) handleDeviceStart(ctx context.Context, f Frame) {
 	}
 	ref.DeviceID = resolved.String()
 	tenant := s.tenantID()
+	// refuse answers a start that failed. A token without Read on the
+	// number gets one answer for every failure: whether the number is
+	// linked, whether its session is gone and why a resume failed are the
+	// number's, which it cannot read, as device.stop hides its status.
+	refuse := func(code, message string) {
+		if s.actor().isToken() && !s.tokenReadsNow(ctx, resolved) {
+			code, message = ErrCodeConflict, tokenStartRefused
+		}
+		s.replyError(f.ReqID, code, message)
+	}
 	dev, err := s.srv.cfg.Devices.Get(ctx, tenant, ref.DeviceID)
 	if err != nil {
-		s.replyError(f.ReqID, ErrCodeNotFound, "no such device")
+		refuse(ErrCodeNotFound, "no such device")
 		return
 	}
 	// Lifting a pause is resuming, by role (store.ActionPause). resolveDevice
@@ -62,15 +80,15 @@ func (s *session) handleDeviceStart(ctx context.Context, f Frame) {
 		return
 	}
 	if !dev.Identity.Known() {
-		s.replyError(f.ReqID, ErrCodeConflict, "this number must be linked first")
+		refuse(ErrCodeConflict, "this number must be linked first")
 		return
 	}
 	if s.srv.cfg.Registry == nil {
-		s.replyError(f.ReqID, ErrCodeInternal, "WhatsApp connection is unavailable")
+		refuse(ErrCodeInternal, "WhatsApp connection is unavailable")
 		return
 	}
 	if dev.Status == wa.StatusLoggedOut || dev.Status == wa.StatusBanned {
-		s.replyError(f.ReqID, ErrCodeConflict, "the WhatsApp session is no longer available")
+		refuse(ErrCodeConflict, "the WhatsApp session is no longer available")
 		return
 	}
 	// A person's resume asks the freshness hook (freshness.go); an API key's
@@ -91,13 +109,13 @@ func (s *session) handleDeviceStart(ctx context.Context, f Frame) {
 	// connection it paused.
 	if dev.Paused {
 		if err = s.srv.cfg.Devices.SetPaused(ctx, tenant, ref.DeviceID, false); errors.Is(err, store.ErrNoReader) {
-			s.replyError(f.ReqID, ErrCodeConflict, "nobody holds this number's key, so it cannot be resumed; give a person access first")
+			refuse(ErrCodeConflict, "nobody holds this number's key, so it cannot be resumed; give a person access first")
 			return
 		} else if errors.Is(err, store.ErrCapacity) {
-			s.replyError(f.ReqID, ErrCodeCapacityReached, "the plan has no free place for this number to sync; delete another number or change the plan")
+			refuse(ErrCodeCapacityReached, "the plan has no free place for this number to sync; delete another number or change the plan")
 			return
 		} else if err != nil {
-			s.replyError(f.ReqID, ErrCodeInternal, "could not resume the device")
+			refuse(ErrCodeInternal, "could not resume the device")
 			return
 		}
 	}
@@ -118,14 +136,14 @@ func (s *session) handleDeviceStart(ctx context.Context, f Frame) {
 				s.log.Error("could not record missing WhatsApp session", "device", dev.ID, "error", statusErr)
 			}
 		}
-		s.replyError(f.ReqID, ErrCodeConflict, "could not resume this connection: "+err.Error())
+		refuse(ErrCodeConflict, "could not resume this connection: "+err.Error())
 		return
 	}
 	// Report the persisted state; connection may still be completing.
 	current, err := s.srv.cfg.Devices.Get(ctx, tenant, dev.ID)
 	if err != nil || current.Paused {
 		s.srv.cfg.Registry.Stop(context.WithoutCancel(ctx), dev.ID)
-		s.replyError(f.ReqID, ErrCodeConflict, "this connection was paused or removed while resuming")
+		refuse(ErrCodeConflict, "this connection was paused or removed while resuming")
 		return
 	}
 	// The readers' pause notices stay until each one sees them, now in the
@@ -135,6 +153,13 @@ func (s *session) handleDeviceStart(ctx context.Context, f Frame) {
 	defer cancel()
 	if err := s.srv.cfg.Devices.MarkResumed(resumedCtx, uuid.MustParse(tenant), resolved); err != nil {
 		s.log.Warn("could not mark the pause notices resumed", "device", dev.ID, "error", err)
+	}
+	if s.actor().isToken() {
+		paused := false
+		s.replyTokenAct(ctx, TypeDeviceStatus, f.ReqID, resolved, TokenAct{Paused: &paused}, func(ctx context.Context) {
+			s.replyRead(ctx, TypeDeviceStatus, f.ReqID, DeviceStatus{DeviceID: dev.ID, Status: string(current.Status)})
+		})
+		return
 	}
 	s.reply(TypeDeviceStatus, f.ReqID, DeviceStatus{DeviceID: dev.ID, Status: string(current.Status)})
 }

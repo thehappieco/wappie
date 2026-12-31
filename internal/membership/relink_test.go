@@ -673,7 +673,7 @@ func TestRelinkOrder(t *testing.T) {
 	put := &putRecorder{}
 	rig.cfg.Acts.PutPairing = put.put
 	l := w.settingsLeader(w.members, logs, rig.cfg)
-	sw := newSettingsWork(l, &follower{l: l, round: make(chan struct{}, 1)})
+	sw := newSettingsWork(l, &follower{l: l, round: make(chan struct{}, 1)}, newResetGate(l))
 	on := store.SettingsOn
 	sw.current.Store(&on)
 	docs := func() map[uuid.UUID]int64 {

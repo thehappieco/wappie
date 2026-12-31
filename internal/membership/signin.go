@@ -68,7 +68,10 @@ type Members struct {
 	Client *Client
 	// Contract is the contract's state in the database.
 	Contract *store.Contract
-	Log      *slog.Logger
+	// Tokens is the contract's token part in the database (step 7); nil
+	// leaves the leader's token part off whatever the token mode says.
+	Tokens *store.Tokens
+	Log    *slog.Logger
 	// Bound bounds each call made while a person waits: a sign-in's PUT,
 	// a freshness GET, a refused sign-up's DELETE (5 s when zero).
 	Bound time.Duration
@@ -106,6 +109,9 @@ type Members struct {
 	// are the GETs its acts share, by sub (fresh.go).
 	calls   *callBudget
 	flights map[uuid.UUID]*flight
+	// tokenMisses are the tokens a GET answered not_found for, by when
+	// (token_fetch.go).
+	tokenMisses map[uuid.UUID]time.Time
 	// pacing gives the leader's calls their turns (Pace).
 	pacing pacer
 	// trial is K_app as this process last opened it.

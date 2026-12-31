@@ -34,6 +34,8 @@ var timingsElsewhere = []string{
 	"check entitlements feed", "check acknowledgement", "check GET", "check freshness", "check usage", "usage kept",
 	"cloud fresh", "check cloud again", "check assistants again", "integrations ended",
 	"connections ended", "activity window",
+	"check token feed", "check token published", "check token held", "check token acks", "check token usage", "check token commit",
+	"stop record lock",
 }
 
 // docs/contract.md's timings and limits that this package sets (the rest
@@ -131,6 +133,19 @@ func TestContractTimingsMatchTheDocs(t *testing.T) {
 		"closing ask backoff": spoken(closingAskMax),
 		"closing end":         span(closingEndMin, closingEndMax),
 		"closing files":       spoken(closingFilesWait),
+		// The token part's (tokens.go).
+		"token long-poll":   spoken(time.Duration((&Leader{}).wait()) * time.Second),
+		"token backoff":     span(tokenBackoffMin, tokenBackoffMax),
+		"token stale start": spoken(tokenStaleAfter),
+		"token commit":      spoken(tokenCommitSlow),
+		"judge":             spoken(judgeEvery),
+		"token ack spacing": spoken(ackSpacing),
+		"token ack every":   spoken(ackEvery),
+		"token ack backoff": span(ackBackoffMin, ackBackoffMax),
+		"token usage":       spoken(tokenUsageEvery),
+		"lookup":            spoken(lookupEvery),
+		"lookup retry":      spoken(lookupRetry),
+		"lookup backoff":    span(lookupRetry, lookupBadMax),
 	}
 	for name, want := range ours {
 		if got := rows[name]; got != want {

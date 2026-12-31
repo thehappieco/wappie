@@ -16,6 +16,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	kc "github.com/thehappieco/kit/contract"
+
 	"whatserver2/internal/access"
 	"whatserver2/internal/store"
 )
@@ -31,7 +33,18 @@ type Handler struct {
 	Contacts *store.Contacts
 	Receipts *store.Receipts
 	Running  func(deviceID string) bool
-	Log      *slog.Logger
+	// Access authenticates and authorizes every request; nil is a Checker
+	// of APIKeys and Users alone, which refuses every platform token.
+	Access *access.Checker
+	Log    *slog.Logger
+}
+
+// checker is the Checker every request goes through.
+func (h *Handler) checker() *access.Checker {
+	if h.Access != nil {
+		return h.Access
+	}
+	return &access.Checker{Keys: h.APIKeys, Users: h.Users, Log: h.Log}
 }
 
 // Mount adds read-only routes; Go's mux refuses unsupported write methods.
@@ -55,6 +68,9 @@ type request struct {
 	actor  access.Actor
 	token  string
 	checks map[uuid.UUID]store.DeviceAction
+	// paused: the last refusal of a token was its workspace's api switched
+	// off, which the answer names.
+	paused bool
 }
 
 func (h *Handler) authenticated(next func(*request)) http.HandlerFunc {
@@ -65,12 +81,31 @@ func (h *Handler) authenticated(next func(*request)) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		r = r.WithContext(ctx)
+		// A platform token's request, decided on the raw header before
+		// anything else reads it: the token's text comes only from the
+		// kit's reading of the header, is never trimmed and never tried as a
+		// session or a key, and every refusal, from the header's shape to
+		// the token's state, is the one token 401 after a fixed wait.
+		if values := r.Header.Values("Authorization"); access.TokenRequest(values) {
+			text, err := kc.BearerToken(values)
+			var actor access.Actor
+			if err == nil {
+				actor, err = h.checker().AuthenticateToken(ctx, text, h.checker().Peer(r))
+			}
+			if err != nil {
+				access.Wait(ctx)
+				fail(w, http.StatusUnauthorized, "unauthorized", "credential expired, revoked or invalid")
+				return
+			}
+			next(&request{h: h, w: w, r: r, actor: actor, token: text, checks: map[uuid.UUID]store.DeviceAction{}})
+			return
+		}
 		parts := strings.Fields(r.Header.Get("Authorization"))
 		if len(r.Header.Values("Authorization")) != 1 || len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || len(parts[1]) > 4096 {
 			fail(w, http.StatusUnauthorized, "unauthorized", "a bearer session or API key is required")
 			return
 		}
-		actor, err := access.Authenticate(ctx, parts[1], h.APIKeys, h.Users)
+		actor, err := h.checker().Authenticate(ctx, parts[1])
 		if err != nil {
 			fail(w, http.StatusUnauthorized, "unauthorized", "credential expired, revoked or invalid")
 			return
@@ -86,7 +121,7 @@ func (h *Handler) authenticated(next func(*request)) http.HandlerFunc {
 // finish rechecks both the credential and every returned device immediately
 // before serialization. A revoked key/grant must not publish a stale query.
 func (q *request) finish(value any) {
-	actor, err := access.Authenticate(q.r.Context(), q.token, q.h.APIKeys, q.h.Users)
+	actor, err := q.h.checker().Recheck(q.r.Context(), q.token)
 	if err != nil {
 		fail(q.w, http.StatusUnauthorized, "unauthorized", "credential expired, revoked or invalid")
 		return
@@ -95,8 +130,12 @@ func (q *request) finish(value any) {
 		fail(q.w, http.StatusForbidden, "not_authorized", "workspace access changed; retry the request")
 		return
 	}
+	if actor.IsToken() {
+		q.finishToken(value)
+		return
+	}
 	for device, action := range q.checks {
-		allowed, err := access.Allows(q.r.Context(), actor, device, action, q.h.APIKeys, q.h.Users)
+		allowed, err := q.h.checker().Probe(q.r.Context(), actor, device, action)
 		if err != nil {
 			q.internal(err)
 			return
@@ -107,6 +146,50 @@ func (q *request) finish(value any) {
 		}
 	}
 	writeJSON(q.w, http.StatusOK, value)
+}
+
+// finishToken is finish's last check for a token: what it reaches now, in
+// one query and never counted (F4). Every number the answer holds must
+// still be in its set, and with the attachments switch off every row with
+// an attachment is withheld.
+func (q *request) finishToken(value any) {
+	live, err := q.h.checker().TokenSets(q.r.Context(), q.actor)
+	if err != nil {
+		q.internal(err)
+		return
+	}
+	if !live.Live {
+		fail(q.w, http.StatusForbidden, "not_authorized", "workspace access changed; retry the request")
+		return
+	}
+	if live.Paused {
+		q.apiPaused()
+		return
+	}
+	for device, action := range q.checks {
+		if !tokenReaches(live, device, action) {
+			fail(q.w, http.StatusForbidden, "not_authorized", "device access changed; retry the request")
+			return
+		}
+	}
+	if w, ok := value.(interface{ WithholdAttachments() }); ok && !live.MediaOn {
+		w.WithholdAttachments()
+	}
+	writeJSON(q.w, http.StatusOK, value)
+}
+
+// tokenReaches reports whether a token's sets hold device for action: read
+// and view are Reads, send Sends, manage and pause Manages.
+func tokenReaches(live store.TokenLive, device uuid.UUID, action store.DeviceAction) bool {
+	set := live.Reads
+	switch action {
+	case store.ActionSend:
+		set = live.Sends
+	case store.ActionManage, store.ActionPause:
+		set = live.Manages
+	}
+	_, ok := set[device]
+	return ok
 }
 
 func (q *request) query(allowed ...string) (url.Values, bool) {
@@ -129,7 +212,15 @@ func (q *request) query(allowed ...string) (url.Values, bool) {
 }
 
 func (q *request) permitted(device uuid.UUID, action store.DeviceAction) (bool, error) {
-	ok, err := access.Allows(q.r.Context(), q.actor, device, action, q.h.APIKeys, q.h.Users)
+	if q.actor.IsToken() {
+		v, err := q.h.checker().TokenAllows(q.r.Context(), q.actor, device, store.TokenNeed{Action: action})
+		q.paused = v.Paused
+		if v.OK && err == nil {
+			q.checks[device] = action
+		}
+		return v.OK, err
+	}
+	ok, err := q.h.checker().Allows(q.r.Context(), q.actor, device, action)
 	if ok && err == nil {
 		q.checks[device] = action
 	}
@@ -137,9 +228,13 @@ func (q *request) permitted(device uuid.UUID, action store.DeviceAction) (bool, 
 }
 
 func (q *request) device(action store.DeviceAction) (store.Device, bool) {
-	id, ok := q.uuid(q.r.PathValue("device"))
+	raw := q.r.PathValue("device")
+	id, ok := q.uuid(raw)
 	if !ok {
 		return store.Device{}, false
+	}
+	if q.actor.IsToken() {
+		return q.tokenDevice(raw, id, action)
 	}
 	device, err := q.h.Devices.Get(q.r.Context(), q.actor.Tenant.String(), id.String())
 	if err != nil {
@@ -156,6 +251,51 @@ func (q *request) device(action store.DeviceAction) (store.Device, bool) {
 		return store.Device{}, false
 	}
 	return device, true
+}
+
+// tokenDevice is device for a token: a full canonical id only, and the
+// check before any lookup, so a number that does not exist, one deleted,
+// another workspace's and one refused all get the same answer, which holds
+// no id.
+func (q *request) tokenDevice(raw string, id uuid.UUID, action store.DeviceAction) (store.Device, bool) {
+	if id.String() != raw {
+		q.bad("a complete, nonzero UUID is required")
+		return store.Device{}, false
+	}
+	allowed, err := q.permitted(id, action)
+	if err != nil {
+		q.internal(err)
+		return store.Device{}, false
+	}
+	var device store.Device
+	if allowed {
+		device, err = q.h.Devices.Get(q.r.Context(), q.actor.Tenant.String(), id.String())
+		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, pgx.ErrNoRows) {
+			q.internal(err)
+			return store.Device{}, false
+		}
+	}
+	if !allowed || err != nil {
+		q.refuseToken("this credential cannot access the device")
+		return store.Device{}, false
+	}
+	return device, true
+}
+
+// refuseToken is the one answer to a token's act on something named: 403
+// not_authorized with message, or api_paused while its workspace's api is
+// off, which says nothing of what was named either.
+func (q *request) refuseToken(message string) {
+	if q.paused {
+		q.apiPaused()
+		return
+	}
+	fail(q.w, http.StatusForbidden, "not_authorized", message)
+}
+
+// apiPaused answers a token whose workspace's api is off.
+func (q *request) apiPaused() {
+	fail(q.w, http.StatusForbidden, kc.UseAPIPaused, "API access is paused for this workspace")
 }
 
 func (q *request) uuid(raw string) (uuid.UUID, bool) {
