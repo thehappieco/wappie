@@ -581,8 +581,10 @@ func TestHoldDateIsNeverPublished(t *testing.T) {
 		say("notices and events", device, rows, nil)
 	}
 	for _, s := range all {
-		got := asJSON(t, s.v)
-		if s.err != nil || strings.Contains(got, "2999-01-01") || !strings.Contains(got, until[s.want].UTC().Format("2006-01-02")) {
+		got, day := asJSON(t, s.v), until[s.want]
+		// The database writes the day in UTC and Go in the machine's zone.
+		if s.err != nil || strings.Contains(got, "2999-01-01") ||
+			!strings.Contains(got, day.UTC().Format("2006-01-02")) && !strings.Contains(got, day.Local().Format("2006-01-02")) {
 			t.Errorf("%s: %s %v, want %s", s.where, got, s.err, until[s.want])
 		}
 	}

@@ -1221,7 +1221,10 @@ func TestAIUsage(t *testing.T) {
 	if err != nil || total.ChargedTokens != 3600 || total.ItemsToday != 3 {
 		t.Fatalf("total = %+v %v", total, err)
 	}
-	if last, err := f.ai.AIMonthUsage(ctx, f.tenant, conn.ID, time.Now().AddDate(0, -1, 0)); err != nil || last.ChargedTokens != 0 || last.ItemsToday != 3 {
+	// The last day of the month before: "a month ago" can fall in this month,
+	// as the 31st's does after a month of 30 days.
+	now := time.Now().UTC()
+	if last, err := f.ai.AIMonthUsage(ctx, f.tenant, conn.ID, now.AddDate(0, 0, -now.Day())); err != nil || last.ChargedTokens != 0 || last.ItemsToday != 3 {
 		t.Fatalf("last month = %+v %v", last, err)
 	}
 	// Yesterday's items are not today's. Both authorizations' rows move, so

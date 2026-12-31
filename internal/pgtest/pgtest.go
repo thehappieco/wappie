@@ -11,8 +11,10 @@
 // fail together are worse than no tests, because they teach the team to rerun
 // until green.
 //
-// Tests skip when no database is reachable, so `go test ./...` still works on a
-// machine without one. CI sets WS_TEST_POSTGRES_REQUIRED and treats a skip as a
+// The database is the one WS_TEST_POSTGRES_DSN names, and no other: port 5432
+// of a developer's machine often holds another project's. Tests skip when none
+// is named or reachable, so `go test ./...` still works on a machine without
+// one. CI sets WS_TEST_POSTGRES_REQUIRED and treats a skip as a
 // failure, so the coverage cannot quietly evaporate.
 package pgtest
 
@@ -20,6 +22,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -33,28 +36,27 @@ import (
 	"whatserver2/internal/config"
 )
 
-// This is a local development credential for a throwaway database, matching
-// docker-compose.dev.yml. It grants nothing anywhere else.
-//
-//nolint:gosec // G101: local dev DSN, not a secret
-const defaultDSN = "postgres://whatserver2_app:dev@localhost:5432/whatserver2_test?sslmode=disable"
+var errNoDSN = errors.New("WS_TEST_POSTGRES_DSN is not set")
 
 // Migrator applies migrations. Taken as a parameter rather than imported so
 // that internal/migrate can use this package without an import cycle.
 type Migrator func(context.Context, *pgxpool.Pool, *slog.Logger) error
 
-// DSN returns the test database DSN.
-func DSN() string {
-	if v := os.Getenv("WS_TEST_POSTGRES_DSN"); v != "" {
-		return v
+// DSN returns the test database's DSN, and skips or fails the test without one.
+func DSN(t testing.TB) string {
+	t.Helper()
+	dsn := os.Getenv("WS_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		skipOrFail(t, errNoDSN)
 	}
-	return defaultDSN
+	return dsn
 }
 
 // Config returns a pool configuration sized for tests.
-func Config() config.Postgres {
+func Config(t testing.TB) config.Postgres {
+	t.Helper()
 	return config.Postgres{
-		DSN:              DSN(),
+		DSN:              DSN(t),
 		LiveConns:        4,
 		HistoryConns:     2,
 		APIConns:         4,
@@ -73,7 +75,7 @@ func Connect(t *testing.T) *pgxpool.Pool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := pgxpool.New(ctx, DSN())
+	pool, err := pgxpool.New(ctx, DSN(t))
 	if err == nil {
 		err = pool.Ping(ctx)
 	}
@@ -122,12 +124,12 @@ func newIsolated(t *testing.T, configure func(*pgxpool.Config)) *pgxpool.Pool {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	schema := schemaName(t)
+	dsn, schema := DSN(t), schemaName(t)
 	if !safeSchemaName.MatchString(schema) {
 		t.Fatalf("pgtest: generated an unsafe schema name %q", schema)
 	}
 
-	cfg, err := pgxpool.ParseConfig(DSN())
+	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		t.Fatalf("pgtest: parse dsn: %v", err)
 	}
@@ -167,7 +169,7 @@ func newIsolated(t *testing.T, configure func(*pgxpool.Config)) *pgxpool.Pool {
 		// dropping the schema through it would be a use-after-close.
 		dropCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		dropper, err := pgxpool.New(dropCtx, DSN())
+		dropper, err := pgxpool.New(dropCtx, dsn)
 		if err != nil {
 			return
 		}
@@ -221,13 +223,12 @@ func Reset(t *testing.T, pool *pgxpool.Pool) {
 	}
 }
 
-func skipOrFail(t *testing.T, err error) {
+func skipOrFail(t testing.TB, err error) {
 	t.Helper()
 	if os.Getenv("WS_TEST_POSTGRES_REQUIRED") != "" {
 		t.Fatalf("pgtest: Postgres is required in this environment but unreachable: %v", err)
 	}
-	t.Skipf("pgtest: no Postgres at %s (%v); set WS_TEST_POSTGRES_DSN or run `make dev-up`",
-		DSN(), err)
+	t.Skipf("pgtest: no Postgres (%v); set WS_TEST_POSTGRES_DSN to a database for tests", err)
 }
 
 // testWriter routes migration logs into the test output.

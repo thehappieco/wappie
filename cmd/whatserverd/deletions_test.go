@@ -804,7 +804,7 @@ func TestServeChecksLedgerBeforeStarting(t *testing.T) {
 func testDSN(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
 	schema := pool.Config().ConnConfig.RuntimeParams["search_path"]
-	dsn := pgtest.DSN()
+	dsn := pgtest.DSN(t)
 	sep := "?"
 	if strings.Contains(dsn, "?") {
 		sep = "&"

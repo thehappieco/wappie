@@ -204,7 +204,7 @@ func TestConcurrentRunsAreSafe(t *testing.T) {
 			defer wg.Done()
 			// Each racer gets its own pool but the same private schema, so
 			// they genuinely contend for the advisory lock.
-			racer, err := poolOn(ctx, schemaOf(ctx, t, pool))
+			racer, err := poolOn(ctx, t, schemaOf(ctx, t, pool))
 			if err != nil {
 				errs[i] = err
 				return
@@ -237,8 +237,8 @@ func schemaOf(ctx context.Context, t *testing.T, pool *pgxpool.Pool) string {
 }
 
 // poolOn opens an independent pool scoped to the same schema.
-func poolOn(ctx context.Context, schema string) (*pgxpool.Pool, error) {
-	cfg, err := pgxpool.ParseConfig(pgtest.DSN())
+func poolOn(ctx context.Context, t *testing.T, schema string) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(pgtest.DSN(t))
 	if err != nil {
 		return nil, err
 	}

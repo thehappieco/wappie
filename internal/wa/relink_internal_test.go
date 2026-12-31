@@ -185,7 +185,7 @@ func sessionStore(t *testing.T) (*sqlstore.Container, *sql.DB) {
 	if err := pool.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
 		t.Fatal(err)
 	}
-	dsn, err := url.Parse(pgtest.DSN())
+	dsn, err := url.Parse(pgtest.DSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
