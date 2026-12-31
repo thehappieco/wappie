@@ -1,6 +1,7 @@
 package normalize_test
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -314,6 +315,36 @@ func TestReaction(t *testing.T) {
 	}
 	if env.TargetID != "LIKED123" || env.Content.Body != "\U0001F44D" {
 		t.Errorf("target/body = %q/%q", env.TargetID, env.Content.Body)
+	}
+}
+
+// The sender writes a reaction's time. One no calendar has, or one after the
+// message that carried it, is not taken: the message's own time stands.
+func TestAReactionsTimeIsHeldToItsMessage(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ms   int64
+		want time.Time
+	}{
+		"its own time":        {sentAt.Add(-time.Minute).UnixMilli(), sentAt.Add(-time.Minute)},
+		"none":                {0, sentAt},
+		"a minute ahead":      {sentAt.Add(time.Minute).UnixMilli(), sentAt},
+		"the year 2150":       {time.Date(2150, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(), sentAt},
+		"the year 10000":      {253_402_300_800_000, sentAt},
+		"the largest number":  {math.MaxInt64, sentAt},
+		"before the epoch":    {-1, sentAt},
+		"before WhatsApp":     {time.Date(2008, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(), sentAt},
+		"before year 1":       {-99_999_999_999_999, sentAt},
+		"the smallest number": {math.MinInt64, sentAt},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := live(t, &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
+				Key: &waCommon.MessageKey{ID: proto.String("LIKED123")}, Text: proto.String("x"),
+				SenderTimestampMS: proto.Int64(tc.ms),
+			}})
+			if !env.Timestamp.Equal(tc.want) {
+				t.Errorf("time = %v, want %v", env.Timestamp, tc.want)
+			}
+		})
 	}
 }
 

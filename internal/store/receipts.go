@@ -200,8 +200,8 @@ func unknownIDs(ctx context.Context, tx pgx.Tx, in InsertReceipt) ([]string, err
 	return fresh, nil
 }
 
-const receiptColumns = `seq, device_id, chat_key, wa_id, reader_key,
-	coalesce(reader_lid,''), coalesce(reader_pn,''), is_from_me, kind, ts`
+var receiptColumns = `seq, device_id, chat_key, wa_id, reader_key,
+	coalesce(reader_lid,''), coalesce(reader_pn,''), is_from_me, kind, ` + whenSQL("receipts")
 
 func scanReceipt(rows pgx.Rows) (ReceiptRow, error) {
 	var r ReceiptRow
@@ -312,7 +312,7 @@ func (r *Receipts) ForMessages(ctx context.Context, tenant, device uuid.UUID,
 			SELECT `+receiptColumns+`
 			  FROM receipts
 			 WHERE device_id = $1 AND wa_id = ANY($2::text[])
-			 ORDER BY ts, wa_id`, device, waIDs)
+			 ORDER BY `+whenSQL("receipts")+`, wa_id`, device, waIDs)
 		if err != nil {
 			return err
 		}

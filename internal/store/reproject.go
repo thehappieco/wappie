@@ -36,6 +36,12 @@ type Reprojection struct {
 	Unsupported  string
 }
 
+// MaxReprojectBytes is the largest sealed message Unsupported offers. The
+// browser hands each one back opened, in base64 and in one frame, and the
+// socket takes frames of 1 MiB (internal/wsapi's readLimit). A larger one
+// stays unsupported: offered, it would close the connection at every opening.
+const MaxReprojectBytes = 700_000
+
 // Unsupported lists messages this build might now classify.
 //
 // Newest first, and pageable, and both were learned the hard way. Oldest first
@@ -58,9 +64,10 @@ func (m *Messages) Unsupported(ctx context.Context, tenant, device uuid.UUID,
 			       raw_sealed, coalesce(unsupported_field,'')
 			  FROM messages
 			 WHERE device_id = $1 AND type = $2 AND raw_sealed IS NOT NULL
+			   AND octet_length(raw_sealed) <= $5
 			   AND ($4 = 0 OR seq < $4)
 			 ORDER BY seq DESC
-			 LIMIT $3`, device, string(domain.TypeUnsupported), limit, beforeSeq)
+			 LIMIT $3`, device, string(domain.TypeUnsupported), limit, beforeSeq, MaxReprojectBytes)
 		if err != nil {
 			return err
 		}

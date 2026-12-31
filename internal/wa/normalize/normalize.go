@@ -261,28 +261,18 @@ func historyInfo(chat types.JID, webMsg *waWeb.WebMessageInfo, opts Options) (ty
 	return info, nil
 }
 
-// maxPlausibleTimestamp is the year 2200 in Unix seconds. History blobs are
-// attacker-adjacent data: they arrive from the network, and a corrupt or
-// hostile one could carry a value that wraps to a negative time when narrowed
-// to int64. A message dated in the distant past sorts to the top of every
-// conversation and is a cheap way to vandalise an archive.
-const maxPlausibleTimestamp = 7_258_118_400
-
-// unixSeconds converts a reported timestamp, refusing implausible values.
+// unixSeconds converts a reported timestamp, refusing one after the year 2200.
+// History blobs arrive from the network, and one could carry a value that
+// wraps to a negative time when narrowed to int64.
 //
 // Zero is returned rather than a wrapped date. The row is still stored; it just
-// carries no usable time, which is honest about what was received.
+// carries no usable time, which is honest about what was received. A message's
+// date is held to the time of receipt too, by ingest (domain.When).
 func unixSeconds(secs uint64) time.Time {
-	if secs == 0 || secs > maxPlausibleTimestamp {
+	if secs == 0 || secs > domain.LatestUnix {
 		return time.Time{}
 	}
 	return time.Unix(int64(secs), 0)
-}
-
-// validTimestamp applies the same plausibility bound to a time that arrived
-// already parsed, which is how whatsmeow hands over receipt timestamps.
-func validTimestamp(t time.Time) bool {
-	return !t.IsZero() && t.Unix() > 0 && t.Unix() <= maxPlausibleTimestamp
 }
 
 // classify is the single dispatch point.
@@ -446,6 +436,24 @@ func control(env domain.Envelope, pm *waE2E.ProtocolMessage) (domain.Envelope, e
 	}
 }
 
+// reactionTime is when a reaction was made: the sender's own time, held to
+// what the message around it says.
+//
+// The sender writes that time, so it is held to the same bound as every other
+// one. It is also never later than the message that carried it, which is the
+// one of the two that WhatsApp dates. Anything else keeps the message's time;
+// one that carries none leaves a plausible time of the sender's.
+func reactionTime(ms int64, carried time.Time) time.Time {
+	at := time.UnixMilli(ms)
+	if carried.IsZero() && domain.Plausible(at, time.Now()) {
+		return at
+	}
+	if at.After(carried) {
+		return carried
+	}
+	return domain.When(at, carried)
+}
+
 // reaction handles both a reaction and its removal.
 func reaction(env domain.Envelope, r *waE2E.ReactionMessage) (domain.Envelope, error) {
 	target := r.GetKey().GetID()
@@ -466,9 +474,7 @@ func reaction(env domain.Envelope, r *waE2E.ReactionMessage) (domain.Envelope, e
 	// rows per party in order and marks the older ones superseded; the client,
 	// which can open them, sees that the newest is empty.
 	env.Content.Body = r.GetText()
-	if ts := r.GetSenderTimestampMS(); ts != 0 {
-		env.Timestamp = time.UnixMilli(ts)
-	}
+	env.Timestamp = reactionTime(r.GetSenderTimestampMS(), env.Timestamp)
 	return env, nil
 }
 

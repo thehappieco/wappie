@@ -78,9 +78,8 @@ func (r *Router) recordGroup(ctx context.Context, tenant, device uuid.UUID,
 		n := int32(min(participants, 1<<31-1))
 		meta.ParticipantCount = &n
 	}
-	if !created.IsZero() {
-		at := created
-		meta.GroupCreatedAt = &at
+	if domain.Plausible(created, time.Now()) {
+		meta.GroupCreatedAt = &created
 	}
 	// A pointer, so that "the group says the timer is off" and "this caller
 	// knows nothing about the timer" stay different facts. UpsertChatMeta
@@ -202,10 +201,7 @@ func (r *Router) handleGroupInfo(ctx context.Context, deviceID string, evt *even
 	if evt.SenderPN != nil {
 		actor = actor.Merge(domain.AddressOf(*evt.SenderPN))
 	}
-	at := evt.Timestamp
-	if at.IsZero() {
-		at = time.Now()
-	}
+	at := domain.When(evt.Timestamp, time.Now())
 
 	write := func(action string, subject types.JID, detail string) {
 		addr := domain.AddressOf(subject)

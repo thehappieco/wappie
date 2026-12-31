@@ -1105,6 +1105,10 @@ func (s *session) reply(frameType, reqID string, payload any) {
 	f, err := encode(frameType, reqID, payload)
 	if err != nil {
 		s.log.Error("encoding a frame failed", "type", frameType, "error", err)
+		// The client waits for this request's answer, and would for ever.
+		if frameType != TypeError {
+			s.replyError(reqID, ErrCodeInternal, "the server could not write its answer")
+		}
 		return
 	}
 	s.send(f)

@@ -143,18 +143,22 @@ func TestAReceiptWithNoSenderFallsBackToTheChat(t *testing.T) {
 	}
 }
 
-// TestAnImplausibleReceiptTimestampIsRefused. The timestamp drives version
+// TestAnImplausibleReceiptTimestampIsReplaced. The timestamp drives version
 // attribution, so a value from the year 20000 would place a read after every
-// edit that will ever exist.
-func TestAnImplausibleReceiptTimestampIsRefused(t *testing.T) {
-	evt := receipt(types.ReceiptTypeRead, "A1")
-	evt.Timestamp = time.Date(20000, 1, 1, 0, 0, 0, 0, time.UTC)
-	if _, err := normalize.ReceiptFrom(evt, normalize.Options{}); err == nil {
-		t.Fatal("a timestamp in the year 20000 was accepted")
-	}
-
-	evt.Timestamp = time.Time{}
-	if _, err := normalize.ReceiptFrom(evt, normalize.Options{}); err == nil {
-		t.Fatal("a zero timestamp was accepted")
+// edit that will ever exist. The read itself is kept, as of its receipt.
+func TestAnImplausibleReceiptTimestampIsReplaced(t *testing.T) {
+	for _, at := range []time.Time{
+		{}, time.Unix(0, 0), time.Date(20000, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2090, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(-1199, 1, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		evt := receipt(types.ReceiptTypeRead, "A1")
+		evt.Timestamp = at
+		got, err := normalize.ReceiptFrom(evt, normalize.Options{})
+		if err != nil {
+			t.Fatalf("%v: %v", at, err)
+		}
+		if since := time.Since(got.TS); since < 0 || since > time.Minute {
+			t.Errorf("%v reads %v, want now", at, got.TS)
+		}
 	}
 }

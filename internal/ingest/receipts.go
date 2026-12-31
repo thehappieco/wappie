@@ -30,6 +30,10 @@ func (r *Router) ingestReceipt(ctx context.Context, tenant uuid.UUID, rec domain
 		return fmt.Errorf("ingest: device id %q: %w", rec.DeviceID, err)
 	}
 
+	for i, id := range rec.MessageIDs {
+		rec.MessageIDs[i] = storable(id)
+	}
+
 	res, err := r.cfg.Receipts.Insert(ctx, store.InsertReceipt{
 		TenantID:  tenant,
 		DeviceID:  deviceID,

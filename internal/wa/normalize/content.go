@@ -3,6 +3,7 @@ package normalize
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -206,26 +207,29 @@ func content(env domain.Envelope, in input) (domain.Envelope, error) {
 		loc := m.GetLocationMessage()
 		env.Type = domain.TypeLocation
 		env.Content.Body = loc.GetComment()
-		env.Content.Location = &domain.Location{
+		env.Content.Location = placeOf(domain.Location{
 			Latitude:       loc.GetDegreesLatitude(),
 			Longitude:      loc.GetDegreesLongitude(),
 			Name:           loc.GetName(),
 			Address:        loc.GetAddress(),
 			AccuracyMeters: loc.GetAccuracyInMeters(),
 			Speed:          loc.GetSpeedInMps(),
+		})
+		if env.Content.Location == nil {
+			env.Content.Body = stack(loc.GetComment(), loc.GetName(), loc.GetAddress())
 		}
 
 	case m.GetLiveLocationMessage() != nil:
 		loc := m.GetLiveLocationMessage()
 		env.Type = domain.TypeLiveLocation
 		env.Content.Body = loc.GetCaption()
-		env.Content.Location = &domain.Location{
+		env.Content.Location = placeOf(domain.Location{
 			Latitude:       loc.GetDegreesLatitude(),
 			Longitude:      loc.GetDegreesLongitude(),
 			AccuracyMeters: loc.GetAccuracyInMeters(),
 			Speed:          loc.GetSpeedInMps(),
 			SequenceNumber: loc.GetSequenceNumber(),
-		}
+		})
 
 	case m.GetContactMessage() != nil:
 		c := m.GetContactMessage()
@@ -354,11 +358,15 @@ func content(env domain.Envelope, in input) (domain.Envelope, error) {
 // preview says whatever the sender wrote rather than naming a message type.
 func inviteInto(env domain.Envelope, in *waE2E.GroupInviteMessage) domain.Envelope {
 	env.Type = domain.TypeGroupInvite
+	expiration := in.GetInviteExpiration()
+	if expiration < 0 || expiration > domain.LatestUnix {
+		expiration = 0
+	}
 	env.Content.Body = in.GetCaption()
 	env.Content.GroupInvite = &domain.GroupInvite{
 		GroupJID:   in.GetGroupJID(),
 		Code:       in.GetInviteCode(),
-		Expiration: in.GetInviteExpiration(),
+		Expiration: expiration,
 		Name:       in.GetGroupName(),
 		Caption:    in.GetCaption(),
 		Thumbnail:  in.GetJPEGThumbnail(),
@@ -493,15 +501,33 @@ func eventInto(env domain.Envelope, ev *waE2E.EventMessage) domain.Envelope {
 		out.EndTime = unixSeconds(uint64(t))
 	}
 	if loc := ev.GetLocation(); loc != nil {
-		out.Location = &domain.Location{
+		out.Location = placeOf(domain.Location{
 			Latitude:  loc.GetDegreesLatitude(),
 			Longitude: loc.GetDegreesLongitude(),
 			Name:      loc.GetName(),
 			Address:   loc.GetAddress(),
+		})
+		if out.Location == nil {
+			// As a venue with no coordinates is kept (send.SendEvent).
+			out.Location = &domain.Location{Name: loc.GetName(), Address: loc.GetAddress()}
 		}
 	}
 	env.Content.Event = out
 	return env
+}
+
+// placeOf is a place, or nil when its coordinates are no numbers. A sender may
+// write NaN or infinity, which JSON has no way to carry: the whole message
+// would be lost with them.
+func placeOf(l domain.Location) *domain.Location {
+	number := func(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+	if !number(l.Latitude) || !number(l.Longitude) {
+		return nil
+	}
+	if !number(float64(l.Speed)) {
+		l.Speed = 0
+	}
+	return &l
 }
 
 func pollInto(env domain.Envelope, p *waE2E.PollCreationMessage) domain.Envelope {

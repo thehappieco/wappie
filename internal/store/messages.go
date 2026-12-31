@@ -549,7 +549,7 @@ func expiresAt(in InsertMessage) *time.Time {
 		return nil
 	}
 	t := in.TS.Add(time.Duration(in.Expiration) * time.Second)
-	return &t
+	return writable(&t)
 }
 
 func insertMediaRow(ctx context.Context, tx pgx.Tx, in InsertMessage, uid uuid.UUID) error {
@@ -613,11 +613,12 @@ func upsertChat(ctx context.Context, tx pgx.Tx, in InsertMessage, seq int64, res
 			-- message from last year overwrote the projection with its own
 			-- timestamp and preview -- and the chat list is ordered by exactly
 			-- this. GREATEST ignores nulls, which is what a message with no
-			-- timestamp should do here: nothing.
-			last_ts   = GREATEST(chats.last_ts, EXCLUDED.last_ts),
-			last_kind = CASE WHEN chats.last_ts IS NULL OR EXCLUDED.last_ts > chats.last_ts
+			-- timestamp should do here: nothing. A date ahead of now, from an
+			-- older build, gives way (dates.go).
+			last_ts   = GREATEST(`+newestSQL("chats")+`, EXCLUDED.last_ts),
+			last_kind = CASE WHEN chats.last_ts IS NULL OR chats.last_ts > `+lastDate+` OR EXCLUDED.last_ts > chats.last_ts
 			                 THEN EXCLUDED.last_kind ELSE chats.last_kind END,
-			last_type = CASE WHEN chats.last_ts IS NULL OR EXCLUDED.last_ts > chats.last_ts
+			last_type = CASE WHEN chats.last_ts IS NULL OR chats.last_ts > `+lastDate+` OR EXCLUDED.last_ts > chats.last_ts
 			                 THEN EXCLUDED.last_type ELSE chats.last_type END,
 			-- Learned from the messages themselves. Every message in a chat
 			-- with disappearing messages on carries the timer, which is how a
@@ -709,7 +710,7 @@ func nullableTime(t time.Time) *time.Time {
 	if t.IsZero() {
 		return nil
 	}
-	return &t
+	return writable(&t)
 }
 
 // nullableKeyID renders a content key id for the column, treating zero as
