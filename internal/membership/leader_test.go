@@ -1500,7 +1500,8 @@ func signedFeed(t *testing.T, fake *membershiptest.Fake, secret string, calls *a
 
 // A signed page that does not move the cursor as README 6.3 describes,
 // which the kit does not check (more with no items, or ending at or before
-// the cursor, or before its last item's seq; a next_after behind the
+// the cursor, or before its last item's seq; a final page with an item at
+// or before the cursor, or past its next_after; a next_after behind the
 // cursor), is no page: nothing commits, and the follower backs off as for
 // any answer it cannot take, never asking again at once in a loop.
 func TestFollowerRefusesPagesThatDoNotMove(t *testing.T) {
@@ -1527,6 +1528,9 @@ func TestFollowerRefusesPagesThatDoNotMove(t *testing.T) {
 		{"more ending at the cursor", func(after int64) kc.Feed { return page(after, after, true, doc(after)) }},
 		{"more ending before its last item", func(after int64) kc.Feed { return page(after, after+1, true, doc(after+1), doc(after+2)) }},
 		{"next_after behind the cursor", func(after int64) kc.Feed { return page(after, after-1, false) }},
+		{"a final page with an item at the cursor", func(after int64) kc.Feed { return page(after, after, false, doc(after)) }},
+		{"a final page starting at the cursor", func(after int64) kc.Feed { return page(after, after+1, false, doc(after), doc(after+1)) }},
+		{"a final page ending before its last item", func(after int64) kc.Feed { return page(after, after, false, doc(after+1)) }},
 	} {
 		logs := &membershiptest.Logs{}
 		var calls atomic.Int64
@@ -1542,6 +1546,46 @@ func TestFollowerRefusesPagesThatDoNotMove(t *testing.T) {
 		}
 		if s := w.state(t); s.FeedCursor != cursor || s.FeedReadAt != nil || s.FeedError != "unverified" {
 			t.Fatalf("%s: the state %+v, want the cursor at %d, never read, unverified", c.name, s, cursor)
+		}
+	}
+}
+
+// TestPageMoves: an account feed page of the generation held is one README
+// 6.3 describes only when its next_after is not behind the cursor, its items
+// come after the cursor and none past next_after, and a page with more ends
+// at its last item; an empty final page is one.
+func TestPageMoves(t *testing.T) {
+	page := func(next int64, more bool, seqs ...int64) kc.Feed {
+		p := kc.Feed{NextAfter: next, More: more, Items: []kc.FeedItem{}}
+		for _, seq := range seqs {
+			p.Items = append(p.Items, kc.FeedItem{Seq: seq})
+		}
+		return p
+	}
+	const cursor = 5
+	for _, c := range []struct {
+		name string
+		page kc.Feed
+		want bool
+	}{
+		{"an empty final page", page(5, false), true},
+		{"an empty final page past the cursor", page(9, false), true},
+		{"a page of two", page(7, false, 6, 7), true},
+		{"a final page past its last item", page(9, false, 6), true},
+		{"more at its last item", page(6, true, 6), true},
+		{"next_after behind the cursor", page(4, false), false},
+		{"more with no item", page(5, true), false},
+		{"more past its last item", page(9, true, 6), false},
+		{"more before its last item", page(6, true, 6, 7), false},
+		{"more with an item at the cursor", page(6, true, 5, 6), false},
+		// A broken platform's page, served whatever the cursor: taken, it
+		// would be asked again at once and taken again, without end.
+		{"an item at the cursor, next_after there", page(5, false, 5), false},
+		{"items at or before the cursor", page(6, false, 4, 5, 6), false},
+		{"next_after before its last item", page(6, false, 6, 7), false},
+	} {
+		if got := pageMoves(c.page, cursor); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
 }
