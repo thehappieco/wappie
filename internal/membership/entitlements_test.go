@@ -440,10 +440,17 @@ func TestEntitlementsUnreadableWorkspaceGETsPaced(t *testing.T) {
 		due, err := w.contract.EntGetsDue(context.Background(), 10)
 		return err == nil && len(due) == 0
 	})
+	// A GET takes its turn before it goes, and the turn it took says when the
+	// next may go. Turns are compared, not arrivals: a first GET slow on its
+	// way arrives closer to the second than the pace.
 	w.fake.Before(contracttest.CallEntitlementsDoc, func(string) {
+		var next time.Time
+		if err := w.pool.QueryRow(context.Background(), `SELECT unreadable_get_next_at FROM contract_ent_state`).Scan(&next); err != nil {
+			t.Errorf("the pace of a GET: %v", err)
+		}
 		mu.Lock()
 		defer mu.Unlock()
-		at = append(at, time.Now())
+		at = append(at, next)
 	})
 	if _, err := w.fake.PublishRawEntitlements(App, uuid.NewString(), json.RawMessage(`{"v":1}`)); err != nil {
 		t.Fatal(err)
@@ -455,8 +462,8 @@ func TestEntitlementsUnreadableWorkspaceGETsPaced(t *testing.T) {
 	})
 	mu.Lock()
 	defer mu.Unlock()
-	if gap := at[1].Sub(at[0]); gap < cfg.GetPace-50*time.Millisecond {
-		t.Fatalf("two GETs %v apart, under the pace %v", gap, cfg.GetPace)
+	if gap := at[1].Sub(at[0]); gap < cfg.GetPace {
+		t.Fatalf("the turns of two GETs %v apart, under the pace %v", gap, cfg.GetPace)
 	}
 	for _, ws := range []uuid.UUID{w.team, w.home} {
 		eventually(t, soon, "the hold released by its GET", func() bool {
