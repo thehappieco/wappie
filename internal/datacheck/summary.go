@@ -91,6 +91,10 @@ func WriteSummary(w io.Writer, m *Manifest) error {
 			fmt.Fprintf(&b, "  %s: %d objects, %d bytes; %d hash mismatches, %d unchecked, %d unrecognised, %d not in the database, %d missing, %d size mismatches, %d media keys without a storage row, %d storage rows without media, %d keys outside the prefix\n",
 				name, s.Count, s.Bytes, s.HashMismatch, s.Unchecked, s.Unrecognised, s.NotInDatabase, s.Missing,
 				s.SizeMismatch, s.NoStorageRow, s.NoMediaRow, s.OutsidePrefix)
+			if s.NamedElsewhere+s.OutsideRecorded > 0 {
+				fmt.Fprintf(&b, "    of recorded moves, no problem: %d objects here named by the workspace a number moved to, %d keys under the prefix of one it came from\n",
+					s.NamedElsewhere, s.OutsideRecorded)
+			}
 		}
 		fmt.Fprintf(&b, "objects: %d problems\n", o.Problems())
 	}

@@ -96,7 +96,15 @@ const keyBatch = 1000
 // cross-checks the listing with the storage_objects and media.object_key
 // rows of tx both ways. Its memory is bounded: the listing streams page by
 // page, each object streams through the hash, and the database's keys
-// stream through a cursor in the same transaction, merged in key order.
+// stream through cursors in the same transaction, merged in key order.
+//
+// A number's move leaves its objects under the prefix of the workspace it
+// left (docs/object-prefixes.md). Where device_transfers records a move from
+// S to T, T's keys under S's prefix take part in S's merge: they are looked
+// for, hashed and measured like any other, counted in both sets
+// (NamedElsewhere, OutsideRecorded), and are no problem of either. A key
+// under another workspace's prefix with no such record stays one.
+//
 // It fills m.Objects and writes out's files; it writes nothing else.
 func CheckObjects(ctx context.Context, tx pgx.Tx, src ObjectStore, m *Manifest, out ObjectOutput) error {
 	prefix := ""
@@ -126,7 +134,19 @@ func CheckObjects(ctx context.Context, tx pgx.Tx, src ObjectStore, m *Manifest, 
 	for ws := range m.Workspaces {
 		set(ws + "/")
 	}
-	keys := newDBKeys(tx, m, set)
+	moved, err := recordedMoves(ctx, tx, m)
+	if err != nil {
+		return err
+	}
+	// named is the set of a workspace whose row names a key: its own, or,
+	// out of the scope, that of the key's prefix.
+	named := func(ws, key string) *ObjectSet {
+		if _, known := m.Workspaces[ws]; known {
+			return set(ws + "/")
+		}
+		return set(key)
+	}
+	keys := newDBKeys(tx, m, moved, set)
 	head, err := keys.next(ctx)
 	if err != nil {
 		return err
@@ -136,10 +156,15 @@ func CheckObjects(ctx context.Context, tx pgx.Tx, src ObjectStore, m *Manifest, 
 		head, err = keys.next(ctx)
 		return err
 	}
+	missing := func() error {
+		for _, ws := range head.workspaces {
+			named(ws, head.key).Missing++
+		}
+		return advance()
+	}
 	err = listResuming(ctx, src, prefix, func(obj blob.ObjectInfo) error {
 		for head != nil && head.key < obj.Key {
-			set(head.key).Missing++
-			if err := advance(); err != nil {
+			if err := missing(); err != nil {
 				return err
 			}
 		}
@@ -173,6 +198,10 @@ func CheckObjects(ctx context.Context, tx pgx.Tx, src ObjectStore, m *Manifest, 
 			if head.sizeDiffers(n) {
 				s.SizeMismatch++
 			}
+			if !head.own {
+				s.NotInDatabase++
+				s.NamedElsewhere++
+			}
 			if err := advance(); err != nil {
 				return err
 			}
@@ -185,9 +214,13 @@ func CheckObjects(ctx context.Context, tx pgx.Tx, src ObjectStore, m *Manifest, 
 		return fmt.Errorf("datacheck: objects: %w", err)
 	}
 	for head != nil {
-		set(head.key).Missing++
-		if err := advance(); err != nil {
+		if err := missing(); err != nil {
 			return err
+		}
+	}
+	if m.Scope != "all" {
+		if err := checkMovedIn(ctx, tx, src, m.Scope, moved, set(prefix)); err != nil {
+			return fmt.Errorf("datacheck: objects: %w", err)
 		}
 	}
 	for s, d := range digests {
@@ -277,6 +310,90 @@ func writeLines(out ObjectOutput, sum, size, key string) error {
 	return nil
 }
 
+// checkMovedIn reads the objects one workspace's rows name under the
+// prefix of a workspace its numbers came from. A one-workspace listing does
+// not reach them, and a key is accepted as moved only when its object was
+// read: one gone, altered or of another size is counted in s.
+func checkMovedIn(ctx context.Context, tx pgx.Tx, src ObjectStore, ws string, moved []move, s *ObjectSet) error {
+	for _, mv := range moved {
+		if mv.target != ws {
+			continue
+		}
+		keys := &keyStream{tx: tx, tenant: ws, prefix: mv.source, cursor: "datacheck_moved_in"}
+		for {
+			k, err := keys.peek(ctx)
+			if err != nil {
+				return err
+			}
+			if k == nil {
+				break
+			}
+			keys.pop()
+			sum, n, err := hashObject(ctx, src, k.key)
+			if errors.Is(err, blob.ErrNotFound) {
+				s.Missing++
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if addressed(k.key) == keyHashed && !strings.HasSuffix(k.key, "/"+sum) {
+				s.HashMismatch++
+			}
+			if k.sizeDiffers(n) {
+				s.SizeMismatch++
+			}
+		}
+	}
+	return nil
+}
+
+// move is a recorded move of one or more numbers: from source to target.
+type move struct{ source, target string }
+
+// recordedMoves are the pairs of workspaces device_transfers records a move
+// between, each workspace in scope being one side of it, in order. The
+// record is per number and goes with it; the pair is what matters here, since
+// a workspace stores a file once: another of its numbers that receives the
+// same file names the object the move brought (store.Media.AdoptExisting).
+func recordedMoves(ctx context.Context, tx pgx.Tx, m *Manifest) ([]move, error) {
+	var out []move
+	for _, id := range sortedKeys(m.Workspaces) {
+		if err := scopeTo(ctx, tx, id); err != nil {
+			return nil, err
+		}
+		rows, err := tx.Query(ctx, `SELECT DISTINCT source_workspace_id::text, target_workspace_id::text FROM device_transfers
+			WHERE $1::uuid IN (source_workspace_id, target_workspace_id) AND source_workspace_id <> target_workspace_id`, id)
+		if err != nil {
+			return nil, fmt.Errorf("datacheck: objects: moves: %w", err)
+		}
+		pairs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (move, error) {
+			var mv move
+			err := row.Scan(&mv.source, &mv.target)
+			return mv, err
+		})
+		if err != nil {
+			return nil, fmt.Errorf("datacheck: objects: moves: %w", err)
+		}
+		for _, mv := range pairs {
+			if !slices.Contains(out, mv) {
+				out = append(out, mv)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b move) int {
+		return strings.Compare(a.source+a.target, b.source+b.target)
+	})
+	return out, nil
+}
+
+func scopeTo(ctx context.Context, tx pgx.Tx, tenant string) error {
+	if _, err := tx.Exec(ctx, `SELECT set_config($1, $2, true)`, pg.TenantGUC, tenant); err != nil {
+		return fmt.Errorf("datacheck: objects: scope: %w", err)
+	}
+	return nil
+}
+
 // dbKey is one object key the database names, with what names it.
 type dbKey struct {
 	key                string
@@ -294,28 +411,129 @@ func (k *dbKey) sizeDiffers(n int64) bool {
 	return false
 }
 
-// dbKeys streams the database's object keys in key order: workspace by
-// workspace in id order (each workspace's keys start with its id and a
-// slash, so that is the listing's order too), each through a cursor.
-type dbKeys struct {
-	tx      pgx.Tx
-	tenants []string
-	at      int
-	open    bool
-	buf     []dbKey
-	set     func(string) *ObjectSet
+// namedKey is one object key and every workspace whose rows name it.
+type namedKey struct {
+	key        string
+	workspaces []string
+	// own is whether the workspace the key's prefix names is one of them.
+	own  bool
+	rows []dbKey
 }
 
-func newDBKeys(tx pgx.Tx, m *Manifest, set func(string) *ObjectSet) *dbKeys {
-	d := &dbKeys{tx: tx, set: set}
-	for id := range m.Workspaces {
-		d.tenants = append(d.tenants, id)
+func (k *namedKey) sizeDiffers(n int64) bool {
+	return slices.ContainsFunc(k.rows, func(r dbKey) bool { return r.sizeDiffers(n) })
+}
+
+// dbKeys streams the database's object keys in key order: prefix by prefix
+// in id order (every key under one starts with its id and a slash, so that
+// is the listing's order too). Under each prefix it merges the workspace's
+// own keys with those of the workspaces its numbers moved to.
+type dbKeys struct {
+	tx       pgx.Tx
+	m        *Manifest
+	moved    []move
+	prefixes []string
+	at       int
+	open     []*keyStream
+	set      func(string) *ObjectSet
+}
+
+func newDBKeys(tx pgx.Tx, m *Manifest, moved []move, set func(string) *ObjectSet) *dbKeys {
+	d := &dbKeys{tx: tx, m: m, moved: moved, set: set, prefixes: sortedKeys(m.Workspaces)}
+	// A workspace deleted since its number moved still names a prefix.
+	for _, mv := range moved {
+		if m.Scope == "all" && !slices.Contains(d.prefixes, mv.source) {
+			d.prefixes = append(d.prefixes, mv.source)
+		}
 	}
-	slices.Sort(d.tenants)
+	slices.Sort(d.prefixes)
 	return d
 }
 
-const keysCursor = `DECLARE datacheck_keys NO SCROLL CURSOR FOR
+// next returns the next key, or nil after the last.
+func (d *dbKeys) next(ctx context.Context) (*namedKey, error) {
+	for {
+		var out *namedKey
+		var from []*keyStream
+		for _, s := range d.open {
+			k, err := s.peek(ctx)
+			if err != nil {
+				return nil, err
+			}
+			switch {
+			case k == nil || out != nil && k.key > out.key:
+				continue
+			case out == nil || k.key < out.key:
+				out, from = &namedKey{key: k.key}, nil
+			}
+			from = append(from, s)
+			out.workspaces = append(out.workspaces, s.tenant)
+			out.own = out.own || s.tenant == s.prefix
+			out.rows = append(out.rows, *k)
+		}
+		if out != nil {
+			for _, s := range from {
+				s.pop()
+			}
+			return out, nil
+		}
+		if d.at >= len(d.prefixes) {
+			return nil, nil
+		}
+		d.openPrefix(d.prefixes[d.at])
+		d.at++
+	}
+}
+
+// openPrefix starts the streams of one prefix; those before it have ended.
+func (d *dbKeys) openPrefix(prefix string) {
+	d.open = nil
+	add := func(tenant string, seen func(dbKey, bool)) {
+		d.open = append(d.open, &keyStream{tx: d.tx, tenant: tenant, prefix: prefix,
+			cursor: "datacheck_keys_" + strconv.Itoa(len(d.open)), seen: seen})
+	}
+	if _, known := d.m.Workspaces[prefix]; known {
+		s := d.set(prefix + "/")
+		add(prefix, func(k dbKey, inside bool) {
+			if !inside {
+				s.OutsidePrefix++
+				source, _, _ := strings.Cut(k.key, "/")
+				if !slices.Contains(d.moved, move{source: source, target: prefix}) {
+					return
+				}
+				s.OutsideRecorded++
+			}
+			if !k.storage {
+				s.NoStorageRow++
+			}
+			if !k.media {
+				s.NoMediaRow++
+			}
+		})
+	}
+	for _, mv := range d.moved {
+		if mv.source == prefix {
+			add(mv.target, nil)
+		}
+	}
+}
+
+// keyStream streams the keys tenant's rows name under prefix, in key order,
+// through a cursor of its own. Several are open at once, and a plan that
+// streams its rows applies the policies at each FETCH, so each statement
+// runs under the tenant's own scope.
+type keyStream struct {
+	tx             pgx.Tx
+	tenant, prefix string
+	cursor         string
+	// seen, when set, is told every key of the tenant, and whether it is
+	// under prefix: only such keys are streamed.
+	seen         func(k dbKey, inside bool)
+	opened, done bool
+	buf          []dbKey
+}
+
+const keysQuery = ` NO SCROLL CURSOR FOR
 	SELECT k, bool_or(s), bool_or(md), max(sb), min(ms), max(ms) FROM (
 		SELECT object_key AS k, true AS s, false AS md, bytes AS sb, NULL::bigint AS ms FROM storage_objects
 		 WHERE tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
@@ -324,39 +542,34 @@ const keysCursor = `DECLARE datacheck_keys NO SCROLL CURSOR FOR
 		 WHERE tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid AND object_key IS NOT NULL) x
 	GROUP BY k ORDER BY k COLLATE "C"`
 
-// next returns the next key, or nil after the last.
-func (d *dbKeys) next(ctx context.Context) (*dbKey, error) {
-	for {
-		if len(d.buf) > 0 {
-			k := d.buf[0]
-			d.buf = d.buf[1:]
-			return &k, nil
+// peek returns the next key without taking it, or nil after the last.
+func (s *keyStream) peek(ctx context.Context) (*dbKey, error) {
+	for len(s.buf) == 0 && !s.done {
+		if err := s.fetch(ctx); err != nil {
+			return nil, err
 		}
-		if d.open {
-			if err := d.fetch(ctx); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if d.at >= len(d.tenants) {
-			return nil, nil
-		}
-		if _, err := d.tx.Exec(ctx, `SELECT set_config($1, $2, true)`, pg.TenantGUC, d.tenants[d.at]); err != nil {
-			return nil, fmt.Errorf("datacheck: objects: scope: %w", err)
-		}
-		if _, err := d.tx.Exec(ctx, keysCursor); err != nil {
-			return nil, fmt.Errorf("datacheck: objects: keys: %w", err)
-		}
-		d.open = true
 	}
+	if len(s.buf) == 0 {
+		return nil, nil
+	}
+	return &s.buf[0], nil
 }
 
-// fetch reads the next batch of the open cursor, closing it at its end.
-// A key outside its workspace's prefix cannot take part in the merge: it is
-// counted and left out.
-func (d *dbKeys) fetch(ctx context.Context) error {
-	tenant := d.tenants[d.at]
-	rows, err := d.tx.Query(ctx, `FETCH `+strconv.Itoa(keyBatch)+` FROM datacheck_keys`)
+func (s *keyStream) pop() { s.buf = s.buf[1:] }
+
+// fetch reads the next batch of the cursor, opening it first and closing it
+// at its end.
+func (s *keyStream) fetch(ctx context.Context) error {
+	if err := scopeTo(ctx, s.tx, s.tenant); err != nil {
+		return err
+	}
+	if !s.opened {
+		if _, err := s.tx.Exec(ctx, `DECLARE `+s.cursor+keysQuery); err != nil {
+			return fmt.Errorf("datacheck: objects: keys: %w", err)
+		}
+		s.opened = true
+	}
+	rows, err := s.tx.Query(ctx, `FETCH `+strconv.Itoa(keyBatch)+` FROM `+s.cursor)
 	if err != nil {
 		return fmt.Errorf("datacheck: objects: keys: %w", err)
 	}
@@ -368,29 +581,23 @@ func (d *dbKeys) fetch(ctx context.Context) error {
 			rows.Close()
 			return fmt.Errorf("datacheck: objects: keys: %w", err)
 		}
-		s := d.set(tenant + "/")
-		if !strings.HasPrefix(k.key, tenant+"/") {
-			s.OutsidePrefix++
-			continue
+		inside := strings.HasPrefix(k.key, s.prefix+"/")
+		if s.seen != nil {
+			s.seen(k, inside)
 		}
-		if !k.storage {
-			s.NoStorageRow++
+		if inside {
+			s.buf = append(s.buf, k)
 		}
-		if !k.media {
-			s.NoMediaRow++
-		}
-		d.buf = append(d.buf, k)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("datacheck: objects: keys: %w", err)
 	}
 	if n == 0 {
-		if _, err := d.tx.Exec(ctx, `CLOSE datacheck_keys`); err != nil {
+		if _, err := s.tx.Exec(ctx, `CLOSE `+s.cursor); err != nil {
 			return fmt.Errorf("datacheck: objects: keys: %w", err)
 		}
-		d.open = false
-		d.at++
+		s.done = true
 	}
 	return nil
 }
