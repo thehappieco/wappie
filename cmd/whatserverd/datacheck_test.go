@@ -74,7 +74,7 @@ func TestDatacheckCompareExits(t *testing.T) {
 func TestDatacheckConnectionIsReadOnly(t *testing.T) {
 	pgtest.Connect(t) // skips without a database
 	ctx := context.Background()
-	conn, err := openReadOnly(ctx, pgtest.DSN(), time.Minute)
+	conn, err := openReadOnly(ctx, pgtest.DSN(t), time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

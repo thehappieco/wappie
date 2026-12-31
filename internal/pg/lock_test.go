@@ -32,7 +32,7 @@ func TestAdvisoryLockIsExclusive(t *testing.T) {
 	}
 
 	// A second attempt from a different connection must be refused, not block.
-	other, err := pgxpool.New(ctx, pgtest.DSN())
+	other, err := pgxpool.New(ctx, pgtest.DSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestConcurrentLockAttempts(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			p, err := pgxpool.New(ctx, pgtest.DSN())
+			p, err := pgxpool.New(ctx, pgtest.DSN(t))
 			if err != nil {
 				return
 			}
@@ -457,7 +457,7 @@ func TestAdvisoryHeld(t *testing.T) {
 func TestTryLockShared(t *testing.T) {
 	pool := pgtest.Connect(t)
 	ctx := context.Background()
-	other, err := pgxpool.New(ctx, pgtest.DSN())
+	other, err := pgxpool.New(ctx, pgtest.DSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +505,7 @@ func TestTryLockShared(t *testing.T) {
 func TestTryLockSharedKeys(t *testing.T) {
 	pool := pgtest.Connect(t)
 	ctx := context.Background()
-	other, err := pgxpool.New(ctx, pgtest.DSN())
+	other, err := pgxpool.New(ctx, pgtest.DSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}

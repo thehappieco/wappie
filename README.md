@@ -113,7 +113,8 @@ make cover
 make fuzz
 ```
 
-Tests skip when no database is reachable. CI sets `WS_TEST_POSTGRES_REQUIRED`
+Tests use the database that `WS_TEST_POSTGRES_DSN` names, and skip when none is
+named or reachable. CI sets `WS_TEST_POSTGRES_REQUIRED`
 so a skip there is a failure. Each test runs in its own Postgres schema, because
 `go test ./...` runs packages in parallel and a shared schema means one package
 can drop tables out from under another.

@@ -248,7 +248,7 @@ func TestOpenAndPingAllPools(t *testing.T) {
 	ctx := context.Background()
 	pgtest.Connect(t) // reachability check only; Open uses the shared DSN
 
-	pools, err := pg.Open(ctx, pgtest.Config())
+	pools, err := pg.Open(ctx, pgtest.Config(t))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -264,7 +264,7 @@ func TestOpenAndPingAllPools(t *testing.T) {
 }
 
 func TestOpenFailsClosedOnBadDSN(t *testing.T) {
-	cfg := pgtest.Config()
+	cfg := pgtest.Config(t)
 	cfg.DSN = "postgres://nobody:nobody@127.0.0.1:1/nope?sslmode=disable&connect_timeout=1"
 	pools, err := pg.Open(context.Background(), cfg)
 	if err == nil {
